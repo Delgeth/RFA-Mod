@@ -1631,6 +1631,8 @@ def convert_model(context, game_folder, sources, name, front="AUTO", length=0.0,
     meshes = _model_meshes(sources)
     if not meshes:
         raise ValueError("select the model's objects (meshes, or what they are under)")
+    left_out = vi.variants([o.name for o in meshes])
+    meshes = [o for o in meshes if o.name not in left_out]
     coll = bpy.data.collections.new(name)
     context.scene.collection.children.link(coll)
     col = bpy.data.collections.new(f"{name} collision")
@@ -1638,6 +1640,8 @@ def convert_model(context, game_folder, sources, name, front="AUTO", length=0.0,
     pts = bpy.data.collections.new(f"{name} points")
     coll.children.link(pts)
     found = {"meshes": len(meshes), "notes": []}
+    if left_out:
+        found["notes"].append(f"{len(left_out)} other versions of pieces (damage states, levels of detail, collision) left out")
 
     # Copies, in the world where the originals are (sharing their meshes until one is split).
     copies = []
@@ -1748,6 +1752,9 @@ def convert_model(context, game_folder, sources, name, front="AUTO", length=0.0,
                 mod.ratio = ratio
         found["notes"].append(f"{total:,} vertices: Decimate ({ratio:.2f}) added to the meshes (change or remove it there)")
     found["vertices"] = total
+    if not any(n.type == "TEX_IMAGE" and n.image for c in copies for sl in c.material_slots if sl.material and sl.material.use_nodes
+               for n in sl.material.node_tree.nodes):
+        found["notes"].append("the materials have no image textures: the game shows their plain colours")
     glass = {s.material.name for c in copies for s in c.material_slots
              if s.material and re.search(r"glass|window|windscreen|windshield", s.material.name, re.I)}
     if glass:

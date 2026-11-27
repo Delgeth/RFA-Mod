@@ -14,6 +14,18 @@ WHEEL_NAMES = re.compile(r"wheel|tire|tyre|rim\b|rims\b|_rim|rim_|whl|reifen|fel
 NOT_WHEEL_NAMES = re.compile(r"steering|arch|well|fender|guard|spare|cover|mud", re.IGNORECASE)
 FRONT_NAMES = re.compile(r"front|(^|[^a-z])f[lr]([^a-z]|$)|(^|[^a-z])[lr]f([^a-z]|$)", re.IGNORECASE)
 REAR_NAMES = re.compile(r"rear|back|(^|[^a-z])r[lr]([^a-z]|$)|(^|[^a-z])[lr]r([^a-z]|$)|(^|[^a-z])b[lr]([^a-z]|$)", re.IGNORECASE)
+# Other versions of a piece some models carry, all in place at once: damage states (base / minor / medium /
+# major / destroyed), lower levels of detail, collision and shadow stand-ins. Left out when the model also has
+# the piece itself.
+VARIANT_NAMES = re.compile(r"(^|[._ -])(minor|medium|major|destroyed|damaged|broken|wreck|lod_?[1-9]|lod[1-9]|collision|coll|phys|physics|shadow)([._ -]|\d|$)", re.IGNORECASE)
+
+
+def variants(names):
+    """The names among these that are another version of a piece (see VARIANT_NAMES), when not all are."""
+    out = {n for n in names if VARIANT_NAMES.search(n)}
+    return out if len(out) < len(names) else set()
+
+
 AXLE_LETTERS = {1: "f", 2: "fb", 3: "fcb", 4: "fgcb"}  # as the from-nothing kit names them: wheel_fl, wheel_br, ...
 
 
