@@ -721,6 +721,13 @@ class _Materials:
         name = f"{stem}_{suffix}.tga"
         if name.lower() in self.added:
             return name
+        # One of the game's textures (picked from its list: blender_game_textures): its data copied as the game has it.
+        if img.get("rfa_game_texture"):
+            from . import blender_game_textures as bgt
+            _, w, h, fmt, flags, mips, data = bgt.raw(bpy.path.abspath(bpy.context.preferences.addons[__package__].preferences.game_folder), img)
+            self.textures.add_raw(name, w, h, fmt, flags, mips, data)
+            self.added.add(name.lower())
+            return name
         # An image of the kind's own textures, unchanged: copied as it is.
         if self.peg is not None and not img.is_dirty and not flip_green and self.peg.find(img.name) is not None:
             self._keep(img.name)
@@ -859,6 +866,8 @@ def _add_geometry(context, obj, frame, materials, sm, blocks):
         if not hasattr(me, "corner_normals") and hasattr(me, "calc_normals_split"):
             me.calc_normals_split()  # before Blender 4.1
         corner_normals = getattr(me, "corner_normals", None)
+        if corner_normals is not None and len(corner_normals) != len(me.loops):
+            corner_normals = None  # (not computed for this mesh: a mesh made from a bmesh; each loop's own then)
         index = {}
         for tri in me.loop_triangles:
             mat = me.materials[tri.material_index] if tri.material_index < len(me.materials) else None
