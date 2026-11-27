@@ -385,9 +385,15 @@ def setup(context, game_folder, mod_folder, vehicle, report):
         root = next((o for o in context.scene.objects if o.get("rfa_vehicle", "").lower() == container.lower()
                      and o.get("rfa_vehicle_name", "").lower() == vehicle.lower() and o.parent is None), None)
         if root is None:
+            # A vehicle of the mod's own (built in the vehicle builder: its model is a file in overrides, not in the
+            # game's vehicle archive): its builder kit in the scene is the kit.
+            root = next((o for o in context.scene.objects if "rfa_vehicle" in o and o.parent is None
+                         and o.get("rfa_vehicle_name", "").lower() == vehicle.lower()), None)
+        if root is None:
             if not bio.GameFiles.archive(game_folder, bv.VEHICLES) or \
                     container.lower() not in {n.lower() for n in bio.GameFiles.archive(game_folder, bv.VEHICLES).names()}:
-                raise ValueError(f"the game has no {container} (the model {vehicle} names)")
+                raise ValueError(f"the game has no {container} (the model {vehicle} names); for a vehicle made in the "
+                                 f"vehicle builder, have its kit in this scene")
             container = next(n for n in bio.GameFiles.archive(game_folder, bv.VEHICLES).names() if n.lower() == container.lower())
             root, _ = bv.make_kit(context, game_folder, container, vehicle)
         root["rfa_people_vehicle"] = vehicle

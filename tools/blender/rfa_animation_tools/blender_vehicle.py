@@ -1515,6 +1515,12 @@ def set_role(obj, role):
 FRONTS = {"+Y": 0.0, "-Y": math.pi, "+X": math.pi / 2, "-X": -math.pi / 2}
 
 
+def _is_marker(o):
+    """A model's attachment point brought in as an object (some importers make each a small sphere named
+    "#driver", "#engine", ...): not geometry."""
+    return o.name.startswith("#")
+
+
 def _model_meshes(sources):
     out, seen_ = [], set()
     stack = list(sources)
@@ -1524,9 +1530,41 @@ def _model_meshes(sources):
             continue
         seen_.add(o.name)
         stack += list(o.children)
-        if o.type == "MESH" and kit_root(o) is None and o.visible_get() and len(o.data.polygons):
+        if o.type == "MESH" and not _is_marker(o) and kit_root(o) is None and o.visible_get() and len(o.data.polygons):
             out.append(o)
     return out
+
+
+def _model_markers(sources):
+    """{marker name without "#" and Blender's .001, lower case: its centre (world)}, visible ones first."""
+    out, seen_ = {}, set()
+    stack = list(sources)
+    found = []
+    while stack:
+        o = stack.pop()
+        if o.name in seen_:
+            continue
+        seen_.add(o.name)
+        stack += list(o.children)
+        if _is_marker(o) and kit_root(o) is None:
+            found.append(o)
+    for o in sorted(found, key=lambda o: not o.visible_get()):
+        key = re.sub(r"\.\d+$", "", o.name[1:]).strip().lower()
+        if key in out:
+            continue
+        if o.type == "MESH":
+            pts = [o.matrix_world @ Vector(c) for c in o.bound_box]
+            out[key] = sum(pts, Vector()) / 8
+        else:
+            out[key] = o.matrix_world.to_translation()
+    return out
+
+
+# A model's markers that give the kit's points (its seats first).
+MARKER_POINTS = (("driver", ("driver", "seat_driver", "driver_seat")),
+                 ("passenger_1", ("passenger", "seat_passenger", "passenger_seat")),
+                 ("passenger_2", ("gunner", "seat_gunner", "gunner_seat")),
+                 ("engine", ("engine",)), ("exhaust", ("exhaust",)), ("gas_tank", ("gas_tank", "fuel")))
 
 
 def _box(obj, m):
@@ -1760,7 +1798,8 @@ def convert_model(context, game_folder, sources, name, front="AUTO", length=0.0,
     if glass:
         found["notes"].append(f"glass ({', '.join(sorted(glass)[:3])}) is built as paint: opaque in game")
 
-    # Seats and points, where a vehicle this size has them (move them to the model's own).
+    # Seats and points: at the model's own markers where it has them, else where a vehicle this size has them
+    # (move those to the model's own).
     width, vlength = hi[0] - lo[0], hi[1] - lo[1]
     side = max(0.25, 0.22 * width)
     places = [("driver", (-side, -0.05 * vlength, 0.0))]
@@ -1768,6 +1807,19 @@ def convert_model(context, game_folder, sources, name, front="AUTO", length=0.0,
         places.append((f"passenger_{n}", (side if n % 2 else -side, -0.05 * vlength - 0.9 * ((n + 1) // 2), 0.0)))
     places += [("engine", (0.0, 0.33 * vlength, -0.1)), ("gas_tank", (0.25 * width, -0.3 * vlength, -0.3)),
                ("exhaust", (0.3 * width, -0.5 * vlength, -0.55))]
+    markers = _model_markers(sources)
+    placed = dict(places)
+    from_markers = []
+    for point, keys in MARKER_POINTS:
+        key = next((k for k in keys if k in markers), None)
+        if key is None:
+            continue
+        placed[point] = tuple(t @ markers[key])
+        from_markers.append(point)
+    places = list(placed.items())
+    if markers:
+        found["notes"].append(f"{len(markers)} marker objects (#...) left out of the model"
+                              + (f"; {', '.join(from_markers)} placed at the model's own markers" if from_markers else ""))
     for pname, loc in places:
         e = _new_object(pts, pname, None, root, loc)
         e.empty_display_type = "ARROWS"

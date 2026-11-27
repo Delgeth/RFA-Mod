@@ -118,7 +118,11 @@ def find_wheels(boxes):
     wheels = []
     for b in candidates:
         r = max(b.size[1], b.size[2]) / 2
-        home = next((w for w in wheels if sum((p - q) ** 2 for p, q in zip(w.centre, b.centre)) ** 0.5 < 0.5 * max(r, w.radius)), None)
+        # One wheel: close together seen from the side (y, z), and within about a radius along the axle (x): a tyre and
+        # its hub or rim sit side by side on the axle, their centres apart across the vehicle.
+        home = next((w for w in wheels
+                     if ((w.centre[1] - b.centre[1]) ** 2 + (w.centre[2] - b.centre[2]) ** 2) ** 0.5 < 0.5 * max(r, w.radius)
+                     and abs(w.centre[0] - b.centre[0]) < 1.1 * max(r, w.radius)), None)
         if home is not None:
             home.boxes.append(b)
         else:
