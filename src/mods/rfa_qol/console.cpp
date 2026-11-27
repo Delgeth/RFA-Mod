@@ -1736,6 +1736,10 @@ struct GameObject {
 //   editor_rescan                              has the loader look for new files in overrides\ and edits\;
 //   editor_reload_table <file.xtbl>            reads a table again that the game has no reload_ command
 //       for (below);
+//   editor_reload_anim <stem>                  mods\animations\<stem>.anim_pc read again into the animation
+//       library (animations.cpp);
+//   editor_reload_anim_table <stem>...         the triggers and sounds of anim_files.xtbl read again for
+//       those animations (animations.cpp);
 //   editor_remove <handle>                     removes it (0x6D56A0, thiscall on the world: the handle, 0).
 //   editor_create <handle>                     makes an object the game hasn't, from its block as a
 //       zone file holds it (header, then properties), which the editor put in
@@ -3088,6 +3092,14 @@ void EditorReloadTable(const std::string& line) {
 }
 
 bool RunEditorEdit(const std::string& line) {
+    if (line.rfind("editor_reload_anim_table", 0) == 0) {
+        animations::ReloadTable(line.c_str() + strlen("editor_reload_anim_table"));
+        return true;
+    }
+    if (line.rfind("editor_reload_anim ", 0) == 0) {
+        animations::ReloadClip(line.c_str() + strlen("editor_reload_anim "));
+        return true;
+    }
     if (line.rfind("editor_reload_table ", 0) == 0) {
         EditorReloadTable(line);
         return true;

@@ -12,7 +12,7 @@ Part of RFA-Mod (tools/blender/rfa_animation_tools). See README.md.
 bl_info = {
     "name": "RFA Animation Tools",
     "author": "RFA-Mod",
-    "version": (1, 6, 0),
+    "version": (1, 8, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > RFA Anim; File > Import / Export",
     "description": "Red Faction: Armageddon skeletons, characters and animations (.rig_pc, .ccmesh_pc, .anim_pc), and new vehicles",
@@ -31,7 +31,7 @@ import sys
 # Blender reloads only this file when the add-on is installed again or re-enabled; the other files stay
 # as first loaded unless reloaded here (in dependency order), so a new version would run old code.
 for _name in ("rfa_formats", "rfa_textures", "rfa_vehicle", "rfa_sounds", "rfa_vehicle_params", "blender_io", "blender_vehicle", "blender_vehicle_anim",
-              "blender_sounds", "blender_vehicle_params", "blender_live"):
+              "blender_sounds", "blender_vehicle_params", "blender_live", "rfa_vehicle_import"):
     _module = sys.modules.get(f"{__name__}.{_name}")
     if _module is not None:
         importlib.reload(_module)
@@ -433,7 +433,10 @@ class RFA_OT_export_anim_override(bpy.types.Operator, _ExportSettings):
         if _export(self, context, path) is None:
             return {"CANCELLED"}
         rel, container = bio.Animations.find(game_folder(context), name)
-        if rel is None:
+        if blive.enabled(context):
+            blive.send(context, f"editor_reload_anim {name}")
+            self.report({"INFO"}, f"Written to {path} and sent to the running game")
+        elif rel is None:
             self.report({"INFO"}, f"Written to {path}: a new animation, which plays where an anim set names it "
                                   f"({name}.animx), from the game's next start")
         else:
@@ -566,6 +569,109 @@ class RFA_OT_vehicle_scratch(bpy.types.Operator):
         return {"FINISHED"}
 
 
+_FRONT_ITEMS = [("AUTO", "Find it", "From the wheels' names, else the way importers leave models (glTF: -Y)"),
+                ("-Y", "-Y", "The model faces Blender's -Y"), ("+Y", "+Y", "The model faces Blender's +Y"),
+                ("+X", "+X", "The model faces Blender's +X"), ("-X", "-X", "The model faces Blender's -X")]
+
+
+def _safe_vehicle_name(text):
+    import re
+    name = re.sub(r"[^A-Za-z0-9_\-]+", "_", text).strip("_")[:40]
+    return name or "my_vehicle"
+
+
+class _ModelSettings:
+    name: StringProperty(name="Name", default="my_vehicle", description="The new vehicle's name (letters, digits, _ and -)")
+    front: EnumProperty(name="Front", items=_FRONT_ITEMS, default="AUTO", description="Which way the model faces")
+    length: FloatProperty(name="Length", default=0.0, min=0.0, max=60.0, unit="LENGTH",
+                          description="Its length in the game (metres); 0 keeps it, unless far off a vehicle's (then 4.5 m)")
+    max_vertices: IntProperty(name="Most Vertices", default=60000, min=0, max=500000,
+                              description="Above this, a Decimate modifier is added to the meshes (0: never)")
+    seats: IntProperty(name="Seats", default=1, min=1, max=8, description="The driver and passengers")
+
+    def convert(self, context, sources):
+        if not _vehicle_name_ok(self.name):
+            self.report({"ERROR"}, "Name the vehicle with letters, digits, _ and - (up to 40)")
+            return {"CANCELLED"}
+        try:
+            root, found = bv.convert_model(context, game_folder(context), sources, self.name, self.front, self.length,
+                                           self.max_vertices, self.seats, self.report)
+        except Exception as ex:
+            import traceback
+            traceback.print_exc()
+            self.report({"ERROR"}, str(ex))
+            return {"CANCELLED"}
+        msg = f"{self.name}: {found['meshes']} meshes, {found.get('wheels', 0)} wheels on {found.get('axles', 0)} axles, " \
+              f"{found.get('length', 0):.2f} m long"
+        if found.get("front"):
+            msg += f"; front {found['front']}"
+        self.report({"INFO"}, msg + ". Check it, then Export to Game")
+        for note in found["notes"]:
+            self.report({"WARNING"}, note)
+        return {"FINISHED"}
+
+
+class RFA_OT_vehicle_from_model(bpy.types.Operator, _ModelSettings):
+    """Make the selected model (made elsewhere: an imported car, truck, ...) a vehicle: its wheels found and
+    made wheels, the rest the body, turned, sized and centred, with seats and points to check. The originals
+    are hidden, not changed"""
+    bl_idname = "rfa.vehicle_from_model"
+    bl_label = "Make Vehicle from Selected Model"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return any(bv.kit_root(o) is None for o in context.selected_objects)
+
+    def invoke(self, context, event):
+        top = context.active_object or context.selected_objects[0]
+        while top.parent is not None:
+            top = top.parent
+        self.name = _safe_vehicle_name(top.name)
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def execute(self, context):
+        return self.convert(context, [o for o in context.selected_objects if bv.kit_root(o) is None])
+
+
+class RFA_OT_vehicle_import_model(bpy.types.Operator, ImportHelper, _ModelSettings):
+    """Import a vehicle model (.fbx, .glb/.gltf, .obj, .dae) and make it a vehicle at once"""
+    bl_idname = "rfa.vehicle_import_model"
+    bl_label = "Import Model as Vehicle"
+    bl_options = {"REGISTER", "UNDO"}
+    filter_glob: StringProperty(default="*.fbx;*.glb;*.gltf;*.obj;*.dae", options={"HIDDEN"})
+
+    def execute(self, context):
+        path = self.filepath
+        ext = os.path.splitext(path)[1].lower()
+        before = set(bpy.data.objects)
+        try:
+            if ext == ".fbx":
+                bpy.ops.import_scene.fbx(filepath=path)
+            elif ext in (".glb", ".gltf"):
+                bpy.ops.import_scene.gltf(filepath=path)
+            elif ext == ".obj":
+                if hasattr(bpy.ops.wm, "obj_import"):
+                    bpy.ops.wm.obj_import(filepath=path)
+                else:
+                    bpy.ops.import_scene.obj(filepath=path)
+            elif ext == ".dae":
+                bpy.ops.wm.collada_import(filepath=path)
+            else:
+                self.report({"ERROR"}, f"{ext} isn't a model kind this imports (.fbx, .glb, .gltf, .obj, .dae)")
+                return {"CANCELLED"}
+        except (RuntimeError, AttributeError) as ex:
+            self.report({"ERROR"}, f"Blender couldn't import {os.path.basename(path)}: {ex}")
+            return {"CANCELLED"}
+        new = [o for o in bpy.data.objects if o not in before and context.scene in o.users_scene]
+        if not new:
+            self.report({"ERROR"}, f"{os.path.basename(path)} brought in nothing")
+            return {"CANCELLED"}
+        if self.name == "my_vehicle":
+            self.name = _safe_vehicle_name(os.path.splitext(os.path.basename(path))[0])
+        return self.convert(context, new)
+
+
 class RFA_OT_vehicle_role(bpy.types.Operator):
     """Make the selected meshes of a from-nothing vehicle wheels (the front pair steers), separate
     pieces, or part of the body"""
@@ -685,8 +791,14 @@ class RFA_OT_vehicle_export(bpy.types.Operator):
             self.report({"ERROR"}, f"{self.name}: {ex}")
             return {"CANCELLED"}
         size = sum(len(d) for _, d in files)
-        self.report({"INFO"}, f"{name}: {len(files)} files ({size:,} bytes) into the game, {len(written)} files written; "
-                              f"spawn it as {name} from the game's next start")
+        if blive.vehicles_changed(context, None, None):
+            # The table entry goes live; the model doesn't: the game registers each vehicle container (with its
+            # size and where its parts are) from the asset list at its start, so a changed one is read from there.
+            self.report({"INFO"}, f"{name}: {len(files)} files ({size:,} bytes) written; its table entry is sent to the "
+                                  f"running game, the model itself is used from the game's next start")
+        else:
+            self.report({"INFO"}, f"{name}: {len(files)} files ({size:,} bytes) into the game, {len(written)} files written; "
+                                  f"spawn it as {name} from the game's next start")
         return {"FINISHED"}
 
 
@@ -717,6 +829,9 @@ class RFA_PT_vehicle(bpy.types.Panel):
         layout = self.layout
         layout.operator(RFA_OT_vehicle_new.bl_idname, icon="AUTO")
         layout.operator(RFA_OT_vehicle_scratch.bl_idname, icon="MESH_CUBE")
+        row = layout.row(align=True)
+        row.operator(RFA_OT_vehicle_import_model.bl_idname, icon="IMPORT")
+        row.operator(RFA_OT_vehicle_from_model.bl_idname, text="From Selected", icon="AUTOMERGE_ON")
         root = bv.kit_root(context.active_object)
         if root is None:
             layout.label(text="Select a vehicle kit to export it", icon="INFO")
@@ -918,7 +1033,11 @@ class RFA_OT_people_export(bpy.types.Operator):
             return {"CANCELLED"}
         for p in written:
             print("RFA Animation Tools: wrote", p)
-        self.report({"INFO"}, f"{root['rfa_people_vehicle']}: {len(written)} files written; the game plays them from its next start")
+        done = bva.last_export or {}
+        if blive.animations_changed(context, done.get("stems", []), root["rfa_people_vehicle"], done.get("new_set", False), self.report):
+            self.report({"INFO"}, f"{root['rfa_people_vehicle']}: {len(written)} files written and sent to the running game")
+        else:
+            self.report({"INFO"}, f"{root['rfa_people_vehicle']}: {len(written)} files written; the game plays them from its next start")
         return {"FINISHED"}
 
 
@@ -1038,6 +1157,8 @@ classes = (
     RFA_OT_export_anim_override,
     RFA_OT_vehicle_new,
     RFA_OT_vehicle_scratch,
+    RFA_OT_vehicle_from_model,
+    RFA_OT_vehicle_import_model,
     RFA_OT_vehicle_role,
     RFA_OT_vehicle_hull,
     RFA_OT_refresh_materials,

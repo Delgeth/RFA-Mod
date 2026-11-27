@@ -150,6 +150,201 @@ void __cdecl EmptyLibraryThenLoad() {
 
 }  // namespace
 
+// ---- Live (the editor link: the Blender add-on's Push live) -----------------------------------------------
+// editor_reload_anim <stem>: mods\animations\<stem>.anim_pc read again into the running game's library. A place
+// holds its data while it is kept (+0x0C bit 0) or has data (+0x1C), so both are cleared first and the new file put
+// there kept, as at the start (0xD8C000 resolves its offsets). The old buffer is never freed: whatever plays the
+// clip now keeps its pointers into it, and the next play takes the new one.
+//
+// editor_reload_anim_table <stem>...: the triggers and sounds of anim_files.xtbl read again for those animations.
+// At its start (0x979C20) each Anim_file gets a record (0x2597D30, 0x34 bytes each, the count at 0x25CD738):
+// +0 its name, +8 its library place, +0x12 how many sounds, +0x28 where they are (16 bytes each, in 0x261D2D0, the
+// next free at 0x2632188, no check of room); then its triggers are added to its place (0x97ACD0 (node, record):
+// each through 0xD877B0 into the place's list, +0x10 how many, +0x14 where: 8 bytes each in 0x34BB9B8, the next free
+// at 0x34C6D68, room for 0x1676, appended only when the place's are the last) and its sounds read (0x97B640 (node,
+// record): appended at the next free, the count and where set). For each Anim_file of the table read again, its
+// record is found by its place, the place's trigger count set to 0 and both read again: they go at the end of the
+// lists (the old entries stay where they were, unused).
+namespace {
+
+constexpr DWORD kRecords = 0x2597D30, kRecordCount = 0x25CD738, kRecordSize = 0x34;
+constexpr DWORD kSoundPool = 0x261D2D0, kSoundsUsed = 0x2632188;
+constexpr DWORD kSoundRoom = (kSoundsUsed - kSoundPool) / 16;
+constexpr DWORD kTriggersUsed = 0x34C6D68, kTriggerRoom = 0x1676;
+constexpr DWORD kLibrary = 0x34C7570, kLibraryPlaces = 4500;
+constexpr DWORD kReadTable = 0xC8C4D0;      // cdecl (file, 0, 1) -> document
+constexpr DWORD kChild = 0xC8C710;          // cdecl (node, tag) -> node
+constexpr DWORD kFirst = 0xC8F730;          // cdecl (node, tag) -> first child of that tag
+constexpr DWORD kNext = 0xC8F780;           // cdecl (parent, child, tag) -> the next of that tag
+constexpr DWORD kChildIfAny = 0xC8C7A0;    // cdecl (node, tag) -> node, or null (as the trigger and sound readers look)
+constexpr DWORD kNextIfAny = 0xC8C7C0;     // cdecl (parent, child, tag) -> the next of that tag, or null
+constexpr DWORD kAnimationFile = 0xC8D510;  // cdecl (node, "Animation") -> its Filename
+constexpr DWORD kReleaseTable = 0xC8C700;   // cdecl (document)
+constexpr DWORD kReadTriggers = 0x97ACD0, kReadSounds = 0x97B640;  // cdecl (Anim_file node, record)
+
+using NodeFn = void*(__cdecl*)(void*, const char*);
+using NextFn = void*(__cdecl*)(void*, void*, const char*);
+
+BYTE* Place(int place) { return reinterpret_cast<BYTE*>(kLibrary + static_cast<DWORD>(place) * 32); }
+
+void LibraryName(const char* file, char* name, size_t room) {  // "stem.animx" -> "stem.anim", lower case
+    strncpy_s(name, room, file, _TRUNCATE);
+    if (char* dot = strrchr(name, '.')) *dot = 0;
+    for (char* c = name; *c; ++c) *c = static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+    strcat_s(name, room, ".anim");
+}
+
+int GuardedOverlay(const char* name, void* data, DWORD size) {
+    __try {
+        int place = reinterpret_cast<FindAnimationFn>(kFindAnimation)(name);
+        const bool had = place >= 0;
+        if (!had) place = reinterpret_cast<NewAnimationFn>(kNewAnimation)(name);
+        if (place < 0 || static_cast<DWORD>(place) >= kLibraryPlaces) return -1;
+        BYTE* entry = Place(place);
+        *reinterpret_cast<DWORD*>(entry + 0x0C) &= ~1u;
+        *reinterpret_cast<void**>(entry + 0x1C) = nullptr;
+        *reinterpret_cast<DWORD*>(entry + 0x18) = 0;
+        if (reinterpret_cast<OverlayAnimationFn>(kOverlayAnimation)(name, data, size, true) < 0) return -1;
+        return had ? 1 : 2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -2;
+    }
+}
+
+struct TableResult { int read, named, triggers, sounds, missing, full; };
+
+int CountSounds(void* node) {
+    void* sounds = reinterpret_cast<NodeFn>(kChildIfAny)(node, "Sounds");
+    int n = 0;
+    if (sounds)
+        for (void* s = reinterpret_cast<NodeFn>(kChildIfAny)(sounds, "Sound"); s; s = reinterpret_cast<NextFn>(kNextIfAny)(sounds, s, "Sound")) ++n;
+    return n;
+}
+
+BYTE* RecordOf(int place) {
+    const int count = *reinterpret_cast<int*>(kRecordCount);
+    for (int i = 0; i < count; ++i) {
+        BYTE* record = reinterpret_cast<BYTE*>(kRecords + static_cast<DWORD>(i) * kRecordSize);
+        if (*reinterpret_cast<int*>(record + 8) == place) return record;
+    }
+    return nullptr;
+}
+
+// Is "stem.anim" one of the list's stems (space-separated, lower case, each without extension)?
+bool Wanted(const char* list, const char* name) {
+    const size_t stem = strlen(name) - 5;  // without ".anim"
+    for (const char* p = list; *p;) {
+        while (*p == ' ') ++p;
+        const char* end = p;
+        while (*end && *end != ' ') ++end;
+        if (static_cast<size_t>(end - p) == stem && strncmp(p, name, stem) == 0) return true;
+        p = end;
+    }
+    return false;
+}
+
+bool GuardedReloadTable(const char* list, TableResult& r) {
+    __try {
+        void* doc = reinterpret_cast<void*(__cdecl*)(const char*, int, int)>(kReadTable)("anim_files.xtbl", 0, 1);
+        if (!doc) return false;
+        void* files = reinterpret_cast<NodeFn>(kChild)(doc, "Files");
+        if (files) files = reinterpret_cast<NodeFn>(kChild)(files, "Anim_files");
+        for (void* node = files ? reinterpret_cast<NodeFn>(kFirst)(files, "Anim_file") : nullptr; node;
+             node = reinterpret_cast<NextFn>(kNext)(files, node, "Anim_file")) {
+            ++r.read;
+            const char* file = static_cast<const char*>(reinterpret_cast<NodeFn>(kAnimationFile)(node, "Animation"));
+            if (!file || !*file) continue;
+            char name[96];
+            LibraryName(file, name, sizeof(name));
+            if (!Wanted(list, name)) continue;
+            ++r.named;
+            const int place = reinterpret_cast<FindAnimationFn>(kFindAnimation)(name);
+            BYTE* record = place >= 0 ? RecordOf(place) : nullptr;
+            if (!record) {
+                ++r.missing;
+                continue;
+            }
+            DWORD& triggers = *reinterpret_cast<DWORD*>(Place(place) + 0x10);
+            if (reinterpret_cast<NodeFn>(kChildIfAny)(node, "Triggers") || triggers) {
+                if (*reinterpret_cast<DWORD*>(kTriggersUsed) + 16 > kTriggerRoom) {
+                    ++r.full;
+                } else {
+                    triggers = 0;  // read again at the end of the list
+                    reinterpret_cast<void(__cdecl*)(void*, void*)>(kReadTriggers)(node, record);
+                    ++r.triggers;
+                }
+            }
+            const int sounds = CountSounds(node);
+            if (sounds > 0 || record[0x12] != 0) {
+                if (*reinterpret_cast<DWORD*>(kSoundsUsed) + static_cast<DWORD>(sounds) > kSoundRoom) {
+                    ++r.full;
+                } else {
+                    reinterpret_cast<void(__cdecl*)(void*, void*)>(kReadSounds)(node, record);
+                    ++r.sounds;
+                }
+            }
+        }
+        reinterpret_cast<void(__cdecl*)(void*)>(kReleaseTable)(doc);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+}  // namespace
+
+void ReloadClip(const char* stemIn) {
+    std::string stem = stemIn;
+    while (!stem.empty() && (stem.back() == ' ' || stem.back() == '\r')) stem.pop_back();
+    if (stem.size() > 8 && _stricmp(stem.c_str() + stem.size() - 8, ".anim_pc") == 0) stem.resize(stem.size() - 8);
+    if (stem.empty() || stem.size() + 5 > kLongestName) {
+        rfa::Log("Editor link: editor_reload_anim needs the clip's name (up to %u characters)", unsigned(kLongestName - 5));
+        return;
+    }
+    const std::wstring path = Folder() + L"\\" + std::wstring(stem.begin(), stem.end()) + L".anim_pc";
+    DWORD size = 0;
+    void* data = ReadAnimation(path, size);
+    const BYTE* bytes = static_cast<const BYTE*>(data);
+    if (!data || memcmp(bytes, "ANIM", 4) != 0 || bytes[4] != 10) {
+        rfa::Log("Editor link: %ls isn't an animation file (version 10) that could be read", path.c_str());
+        if (data) _aligned_free(data);
+        return;
+    }
+    char name[kLongestName + 8];
+    LibraryName((stem + ".anim_pc").c_str(), name, sizeof(name));
+    const int result = GuardedOverlay(name, data, size);
+    if (result < 0) {
+        rfa::Log("Editor link: %s couldn't be put in the animation library%s", name, result == -2 ? " (the game's code faulted)" : "");
+        _aligned_free(data);
+        return;
+    }
+    rfa::Log("Editor link: %s read again (%lu bytes)%s", name, size, result == 2 ? ", new: it plays where an anim set names it" : "");
+}
+
+void ReloadTable(const char* names) {
+    // Only the animations named: every re-read adds its triggers and sounds at the end of the game's lists, which
+    // have room for a few thousand, so the whole table read again each time would soon fill them.
+    std::string list;
+    for (const char* c = names; *c; ++c) {
+        const char ch = static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+        list += (ch == '\r' || ch == '\t' || ch == ',') ? ' ' : ch;
+    }
+    for (size_t at; (at = list.find(".anim_pc")) != std::string::npos;) list.erase(at, 8);
+    for (size_t at; (at = list.find(".animx")) != std::string::npos;) list.erase(at, 6);
+    if (list.find_first_not_of(' ') == std::string::npos) {
+        rfa::Log("Editor link: editor_reload_anim_table needs the names of the animations to read again");
+        return;
+    }
+    TableResult r{};
+    if (!GuardedReloadTable(list.c_str(), r)) {
+        rfa::Log("Editor link: anim_files.xtbl couldn't be read again (or the game's code faulted); the game keeps what it had");
+        return;
+    }
+    rfa::Log("Editor link: anim_files.xtbl read again: %d named entries (%d not among the game's animations), triggers of %d and sounds of %d set again%s",
+             r.named, r.missing, r.triggers, r.sounds,
+             r.full ? " (some left as they were: the game's lists are full; restart the game)" : "");
+}
+
 void Init() {
     RoomForAnimSetFiles();
     const BYTE* call = reinterpret_cast<const BYTE*>(kEmptyLibraryCall);

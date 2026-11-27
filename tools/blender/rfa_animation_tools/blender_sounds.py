@@ -303,6 +303,14 @@ class RFA_OT_sound_set(bpy.types.Operator):
         if self.key.startswith("rfa_door_"):
             root[self.key] = sound
             redraw(context)
+            from . import blender_live
+            if blender_live.enabled(context) and "rfa_people_vehicle" in root:
+                # The door sounds are written by the animation export: export now, which pushes it live.
+                try:
+                    bpy.ops.rfa.people_export()
+                    return {"FINISHED"}
+                except RuntimeError as e:
+                    self.report({"WARNING"}, f"Couldn't export to push it live: {e}")
             self.report({"INFO"}, f"{vehicle}: {self.key} = {sound or '(none)'}; export the vehicle's animations to use it")
             return {"FINISHED"}
         try:

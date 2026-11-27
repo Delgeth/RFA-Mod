@@ -54,6 +54,8 @@ void Init();
 // Animations from mods\animations, in place of the game's or new (animations.cpp). No settings.
 namespace animations {
 void Init();
+void ReloadClip(const char* stem);  // editor_reload_anim <stem>
+void ReloadTable(const char* names);        // editor_reload_anim_table <stem>...
 }
 
 // Tables from mods\tables, in place of the game's start-up tables or new (tables.cpp). No settings.

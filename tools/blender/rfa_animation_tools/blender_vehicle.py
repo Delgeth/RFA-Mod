@@ -21,6 +21,7 @@ maps.
 """
 
 import json
+import math
 import os
 import re
 
@@ -1500,3 +1501,274 @@ def set_role(obj, role):
             obj.matrix_world = world
     else:
         obj["rfa_role"] = role
+
+
+# ---------------------------------------------------------------- a model made elsewhere, made a vehicle
+#
+# The selected objects (an imported car, truck, ...) become a from-nothing kit: copies of their meshes (the
+# originals are hidden, not changed), turned so the vehicle faces +Y, scaled to a vehicle's size if it is far
+# off one, centred, with its wheels found (rfa_vehicle_import: by name, else by shape; a model of one piece is
+# split into its loose parts first) and made the kit's wheels (an empty at each wheel's centre with its pieces
+# under it: the first axle's steer), the rest under the body, and the seats and points put where a vehicle
+# that size has them, to move if need be. Hulls are made round each part when it is built.
+
+FRONTS = {"+Y": 0.0, "-Y": math.pi, "+X": math.pi / 2, "-X": -math.pi / 2}
+
+
+def _model_meshes(sources):
+    out, seen_ = [], set()
+    stack = list(sources)
+    while stack:
+        o = stack.pop()
+        if o.name in seen_:
+            continue
+        seen_.add(o.name)
+        stack += list(o.children)
+        if o.type == "MESH" and kit_root(o) is None and o.visible_get() and len(o.data.polygons):
+            out.append(o)
+    return out
+
+
+def _box(obj, m):
+    pts = [m @ obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    return [min(p[i] for p in pts) for i in range(3)], [max(p[i] for p in pts) for i in range(3)]
+
+
+def _islands(me):
+    """The mesh's loose parts: [[face index, ...], ...]."""
+    parent = list(range(len(me.vertices)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for e in me.edges:
+        a, b = find(e.vertices[0]), find(e.vertices[1])
+        if a != b:
+            parent[a] = b
+    groups = {}
+    for f in me.polygons:
+        groups.setdefault(find(f.vertices[0]), []).append(f.index)
+    return list(groups.values())
+
+
+def _mesh_of_faces(me, keep, name):
+    """A copy of the mesh (materials, UVs) with only the faces given."""
+    keep = set(keep)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.index not in keep], context="FACES")
+        new = me.copy()
+        new.name = name
+        bm.to_mesh(new)
+    finally:
+        bm.free()
+    return new
+
+
+def _split_for_wheels(coll, copies, m):
+    """A model with no wheel pieces of its own: its meshes' loose parts looked at for wheels, and the ones
+    found made objects of their own (the rest stays). Returns the copies, the new ones added."""
+    from . import rfa_vehicle_import as vi
+    boxes, owners = [], {}
+    for c in copies:
+        me = c.data
+        if len(me.vertices) > 600000:
+            boxes.append(vi.Box(("whole", c.name), c.name, *_box(c, m)))
+            continue
+        islands = _islands(me)
+        if len(islands) < 2 or len(islands) > 50000:
+            boxes.append(vi.Box(("whole", c.name), c.name, *_box(c, m)))
+            continue
+        mw = m @ c.matrix_world
+        co = [mw @ v.co for v in me.vertices]
+        for k, faces in enumerate(islands):
+            vs = {v for f in faces for v in me.polygons[f].vertices}
+            pts = [co[v] for v in vs]
+            lo = [min(p[i] for p in pts) for i in range(3)]
+            hi = [max(p[i] for p in pts) for i in range(3)]
+            boxes.append(vi.Box(("island", c.name, k), c.name, lo, hi))
+            owners[(c.name, k)] = faces
+    wheels, _ = vi.find_wheels(boxes)
+    if not wheels:
+        return copies
+    taken = {}  # copy name -> {wheel number: faces}
+    for n, w in enumerate(wheels):
+        for key in w.keys:
+            if key[0] == "island":
+                taken.setdefault(key[1], {}).setdefault(n, []).extend(owners[(key[1], key[2])])
+    out = list(copies)
+    by_name = {c.name: c for c in copies}
+    for cname, per_wheel in taken.items():
+        c = by_name[cname]
+        me = c.data
+        used = set()
+        for n, faces in per_wheel.items():
+            used.update(faces)
+            piece = bpy.data.objects.new(f"{cname} wheel {n + 1}", _mesh_of_faces(me, faces, f"{cname} wheel {n + 1}"))
+            coll.objects.link(piece)
+            piece.matrix_world = c.matrix_world.copy()
+            out.append(piece)
+        rest = [f.index for f in me.polygons if f.index not in used]
+        c.data = _mesh_of_faces(me, rest, me.name + " body")
+    return out
+
+
+def _keep_world(obj, parent):
+    world = obj.matrix_world.copy()
+    obj.parent = parent
+    obj.matrix_parent_inverse = parent.matrix_world.inverted()
+    obj.matrix_world = world
+
+
+def convert_model(context, game_folder, sources, name, front="AUTO", length=0.0, max_vertices=60000, seats=1, report=None):
+    """A from-nothing kit made from a model made elsewhere (see above). Returns (root, what was found)."""
+    from . import rfa_vehicle_import as vi
+    open_kind(game_folder, SCRATCH_DONOR)  # the donor has to be there
+    meshes = _model_meshes(sources)
+    if not meshes:
+        raise ValueError("select the model's objects (meshes, or what they are under)")
+    coll = bpy.data.collections.new(name)
+    context.scene.collection.children.link(coll)
+    col = bpy.data.collections.new(f"{name} collision")
+    coll.children.link(col)
+    pts = bpy.data.collections.new(f"{name} points")
+    coll.children.link(pts)
+    found = {"meshes": len(meshes), "notes": []}
+
+    # Copies, in the world where the originals are (sharing their meshes until one is split).
+    copies = []
+    for o in meshes:
+        c = o.copy()
+        c.parent = None
+        coll.objects.link(c)
+        c.matrix_world = o.matrix_world.copy()
+        c.hide_render = False
+        for k in [k for k in c.keys() if k.startswith("rfa_")]:
+            del c[k]
+        copies.append(c)
+    for o in meshes:
+        o.hide_set(True)
+    context.view_layer.update()
+
+    # Which way it faces: the long side along y, then front by the wheels' names, else as importers leave
+    # models (glTF's forward is Blender's -Y), unless told.
+    def frame_for(angle, scale=1.0):
+        return Matrix.Diagonal((scale, scale, scale, 1.0)) @ Matrix.Rotation(angle, 4, "Z")
+
+    lo, hi = vi.extents([vi.Box(c.name, c.name, *_box(c, Matrix())) for c in copies])
+    along_x = (hi[0] - lo[0]) > (hi[1] - lo[1])
+    if front in FRONTS:
+        angle = FRONTS[front]
+    else:
+        angle = FRONTS["+X"] if along_x else 0.0
+        boxes = [vi.Box(c.name, c.name, *_box(c, frame_for(angle))) for c in copies]
+        facing = vi.facing_from_names(boxes)
+        if facing < 0 or (facing == 0 and not along_x):
+            angle += math.pi
+        found["front"] = "from the wheels' names" if facing else "assumed (glTF's forward)" if not along_x else "assumed"
+    lo, hi = vi.extents([vi.Box(c.name, c.name, *_box(c, frame_for(angle))) for c in copies])
+    model_length = hi[1] - lo[1]
+    scale = 1.0
+    if length > 0 and model_length > 0:
+        scale = length / model_length
+    elif model_length > 0 and not 2.0 <= model_length <= 25.0:
+        scale = 4.5 / model_length
+        found["notes"].append(f"scaled {scale:.4g}x to 4.5 m long (it was {model_length:.4g} units): set Length to choose")
+    m = frame_for(angle, scale)
+
+    boxes = [vi.Box(c.name, c.name, *_box(c, m)) for c in copies]
+    wheels, rest = vi.find_wheels(boxes)
+    if not wheels:
+        copies = _split_for_wheels(coll, copies, m)
+        context.view_layer.update()
+        boxes = [vi.Box(c.name, c.name, *_box(c, m)) for c in copies]
+        wheels, rest = vi.find_wheels(boxes)
+        if wheels:
+            found["notes"].append("the wheels were found among the model's loose parts")
+
+    # Centred across and along; the wheels' centres 0.35 under the root, as the from-nothing kit has them.
+    lo, hi = vi.extents(boxes)
+    cx, cy = (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2
+    if wheels:
+        cz = sum(w.centre[2] for w in wheels) / len(wheels) + 0.35
+    else:
+        cz = lo[2] + 0.8
+    shift = Matrix.Translation((-cx, -cy, -cz))
+    t = shift @ m
+    for c in copies:
+        c.matrix_world = t @ c.matrix_world
+
+    root = _new_object(coll, name, None)
+    root.empty_display_type = "ARROWS"
+    root["rfa_vehicle"] = SCRATCH_DONOR
+    root["rfa_vehicle_name"] = name
+    root["rfa_scratch"] = 1
+    root["rfa_uv"] = 2
+    root["rfa_model_from"] = ", ".join(sorted({o.name for o in sources}))[:200]
+    body = _new_object(coll, "body", None, root)
+    body.empty_display_type = "CUBE"
+    body.empty_display_size = 0.2
+    body["rfa_role"] = "body"
+    context.view_layer.update()
+
+    by_name = {c.name: c for c in copies}
+    axles = 1 + max((w.axle for w in wheels), default=-1)
+    for w in wheels:
+        centre = shift @ Vector(w.centre)
+        e = _new_object(coll, w.name(axles), None, root, centre)
+        e.empty_display_type = "SPHERE"
+        e.empty_display_size = w.radius
+        e["rfa_role"] = "front wheel" if w.front else "rear wheel"
+        context.view_layer.update()
+        for key in w.keys:
+            c = by_name.get(key)
+            if c is not None and c.parent is None:
+                _keep_world(c, e)
+    for c in copies:
+        if c.parent is None:
+            _keep_world(c, body)
+    found["wheels"] = len(wheels)
+    found["axles"] = axles
+    if not wheels:
+        found["notes"].append("no wheels found: make the wheel meshes wheels with Front Wheel / Rear Wheel")
+    elif axles != 2:
+        found["notes"].append(f"{axles} axles: the vehicle's table entry (a buggy's) has 2; check its Axles in RFA Tuning")
+
+    # Not too many vertices for the game: a Decimate modifier on each mesh (the build takes the result).
+    total = sum(len(c.data.vertices) for c in copies)
+    if max_vertices > 0 and total > max_vertices:
+        ratio = max(0.02, max_vertices / total * 0.9)
+        for c in copies:
+            if len(c.data.vertices) > 64:
+                mod = c.modifiers.new("RFA fewer vertices", "DECIMATE")
+                mod.ratio = ratio
+        found["notes"].append(f"{total:,} vertices: Decimate ({ratio:.2f}) added to the meshes (change or remove it there)")
+    found["vertices"] = total
+    glass = {s.material.name for c in copies for s in c.material_slots
+             if s.material and re.search(r"glass|window|windscreen|windshield", s.material.name, re.I)}
+    if glass:
+        found["notes"].append(f"glass ({', '.join(sorted(glass)[:3])}) is built as paint: opaque in game")
+
+    # Seats and points, where a vehicle this size has them (move them to the model's own).
+    width, vlength = hi[0] - lo[0], hi[1] - lo[1]
+    side = max(0.25, 0.22 * width)
+    places = [("driver", (-side, -0.05 * vlength, 0.0))]
+    for n in range(1, max(1, int(seats))):
+        places.append((f"passenger_{n}", (side if n % 2 else -side, -0.05 * vlength - 0.9 * ((n + 1) // 2), 0.0)))
+    places += [("engine", (0.0, 0.33 * vlength, -0.1)), ("gas_tank", (0.25 * width, -0.3 * vlength, -0.3)),
+               ("exhaust", (0.3 * width, -0.5 * vlength, -0.55))]
+    for pname, loc in places:
+        e = _new_object(pts, pname, None, root, loc)
+        e.empty_display_type = "ARROWS"
+        e.empty_display_size = 0.3
+        e["rfa_point"] = 1
+    found["length"] = vlength
+    for o in context.selected_objects:
+        o.select_set(False)
+    root.select_set(True)
+    context.view_layer.objects.active = root
+    return root, found

@@ -60,6 +60,7 @@ PLAYER = "RF4_PC.str2_pc"
 DOOR_TYPE = 0x0196EBB2  # the part type of doors and hatches  # the player character, in humans.vpp_pc
 
 TABLES = r"build\pc\cache\table.vpp_pc"
+last_export = {}  # what the last export wrote, for Push live: {"stems", "new_set", "vehicle"}
 OWN_RECORD = "anim_entries.txt"  # in mods\animations: the Guerrilla tools' record format ("set x.xtbl", "file x.animx")
 
 
@@ -811,6 +812,8 @@ def export(context, game_folder, mod_folder, root, arm, report):
     # Our anim set: a new table the game finds by name.
     set_text = _set_table(game_folder, first_set if first_set.lower() != the_set else "", the_set, states, set_actions)
     set_path = os.path.join(mod_folder, "overrides", "build", "pc", "cache", the_set + ".xtbl")
+    global last_export
+    last_export = {"stems": [a["rfa_name"] for a in actions.values()], "new_set": not os.path.isfile(set_path), "vehicle": vehicle}
     bv._write(set_path, set_text.encode("latin-1"))
     written.append(set_path)
 

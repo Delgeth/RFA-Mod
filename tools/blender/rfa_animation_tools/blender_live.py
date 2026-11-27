@@ -11,6 +11,14 @@ What can go live now:
   it over the entry of that name) and points every vehicle in the world at its entry again. The sounds and
   the settings read while driving change at once; the physics the game builds when a vehicle is made
   (engine, gears, wheels, suspension, mass) are a new vehicle's: spawn one again (drop_car <name>).
+- vehicle_interactions.xtbl (the places, steps and doors of getting in and out): the game's own
+  reload_vehicle_interactions (0x65F340 -> 0x65F360(-1)).
+- The animations (mods\\animations\\<clip>.anim_pc): editor_reload_anim <clip> (RFA-Mod's rfa_qol) puts the file
+  in the running game's animation library again; what plays it now finishes with the old one.
+- Their triggers and sounds (anim_files.xtbl): editor_reload_anim_table <clip>... reads those entries again.
+- A new anim set (the first export of a vehicle's animations) and anim_set_filenames.xtbl: only at the game's
+  start (0x979C20, from the animation system's start). From then on the set names the same clips, so
+  later exports go live.
 """
 
 import os
@@ -67,15 +75,45 @@ def vehicles_changed(context, vehicle=None, report=None):
     return True
 
 
+def interactions_changed(context, report=None):
+    """vehicle_interactions.xtbl was written: with Push live on, the game reads it again."""
+    if not enabled(context):
+        return False
+    send(context, "reload_vehicle_interactions")
+    if report:
+        report({"INFO"}, "Sent to the game: reload_vehicle_interactions")
+    return True
+
+
+def animations_changed(context, stems, vehicle=None, new_set=False, report=None):
+    """Clips (mods\\animations\\<stem>.anim_pc) and their anim_files.xtbl entries were written, and with them the
+    vehicle's interaction and table entry: with Push live on, the running game takes all of them again."""
+    if not enabled(context):
+        return False
+    stems = [s for s in stems if s]
+    lines = [f"editor_reload_anim {s}" for s in stems]
+    if stems:
+        lines.append("editor_reload_anim_table " + " ".join(stems))
+    lines += ["reload_vehicle_interactions", "reload_vehicles"]
+    send(context, *lines)
+    if report:
+        report({"INFO"}, f"Sent to the game: {len(stems)} clips, their triggers and sounds, the interaction and the vehicle table")
+        if new_set:
+            report({"WARNING"}, "This vehicle's anim set is new: the game reads anim sets at its start, so restart it "
+                                "once; after that the clips, triggers and sounds go live")
+    return True
+
+
 class RFA_OT_push_now(bpy.types.Operator):
-    """Have the running game read the vehicle table again now (and spawn the vehicle again, if ticked)"""
+    """Have the running game read the vehicle table and the vehicle interactions again now (and spawn the vehicle
+    again, if ticked)"""
     bl_idname = "rfa.push_now"
     bl_label = "Push to Game Now"
 
     def execute(self, context):
         from . import blender_sounds as bs
         vehicle, _ = bs.current_vehicle(context)
-        lines = ["reload_vehicles"]
+        lines = ["reload_vehicle_interactions", "reload_vehicles"]
         if vehicle and context.window_manager.rfa_push_respawn:
             lines.append(f"drop_car {drop_name(context, vehicle)}")
         path = send(context, *lines)
@@ -95,6 +133,7 @@ def draw(layout, context):
         if wm.rfa_push_respawn:
             box.label(text="(on foot: the game makes no vehicle while you drive one)")
         box.label(text="Sounds change at once; driving physics on a new vehicle", icon="INFO")
+        box.label(text="Animations, triggers and doors go live on export", icon="INFO")
 
 
 classes = (RFA_OT_push_now,)
