@@ -83,6 +83,22 @@ public static class PieceCollision
         return Packfile.Parse(cFile, at + 16).ObjectOf("havok_mesh_shape") != null;
     }
 
+    /// <summary>
+    /// The user word of a piece's tree shape (hkpMoppBvTreeShape +0x08): what the game's collision model of the
+    /// piece holds at +8, and what a stitch list keeps for the piece at +0x54 (see StitchPieceToWrite). 0 for a
+    /// piece whose collision can't be read.
+    /// </summary>
+    public static uint TreeWord(byte[] cFile)
+    {
+        try
+        {
+            var (packfile, _, _) = SectionOf(cFile);
+            var p = Packfile.Parse(cFile, packfile);
+            return p.ObjectOf("hkpMoppBvTreeShape") is int tree ? BitConverter.ToUInt32(cFile, p.Data + tree + 0x08) : 0;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or IndexOutOfRangeException) { return 0; }
+    }
+
     /// <summary>A piece's tree: where its frame starts, its scale (2^24 / its size) and its code (as Armageddon's files keep it).</summary>
     public static (Vector3 From, float Scale, byte[] Code) Tree(byte[] cFile)
     {

@@ -224,11 +224,20 @@ public partial class LevelEditor
         if (signature != geometrySignature)
         {
             var objects = zone.Objects.Where(IsGeometry).ToList();
+            // Each piece's collision tree word, as the game checks it before using the combined collision.
+            var words = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+            uint WordOf(string piece)
+            {
+                if (!words.TryGetValue(piece, out uint word))
+                    words[piece] = word = context.Assets.ReadAnywhere(piece + ".cstch_pc") is { } c ? PieceCollision.TreeWord(c) : 0;
+                return word;
+            }
             var pieces = objects.Select(o =>
             {
                 (Vector3 p, Matrix4x4 r) = o.Placement;
                 return new StitchPieceToWrite(PieceOf(o), ListOf(o), p, RotationOf(r), IntOf(o, "stitch_flags", 4),
-                                              new Vector2(o.BoundsMin.X, o.BoundsMin.Z), new Vector2(o.BoundsMax.X, o.BoundsMax.Z));
+                                              new Vector2(o.BoundsMin.X, o.BoundsMin.Z), new Vector2(o.BoundsMax.X, o.BoundsMax.Z),
+                                              WordOf(PieceOf(o)));
             }).ToList();
             var boxes = objects.Select(o => (o.BoundsMin, o.BoundsMax)).ToList();
             Vector3 middle = ZoneSquare() is { } square

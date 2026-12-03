@@ -21,7 +21,8 @@ namespace RfaFormats.Zones;
 ///   A piece:  +0x00 where its name starts in the list's name block, +0x04 position (3 floats),
 ///             +0x10 rotation (9 floats; rows: right, up, forward, as in a zone's "oP"), +0x34 flags
 ///             (0 or 4), +0x38 -1, +0x3C 0, +0x40 1, +0x44 the area it covers seen from above (x and
-///             z from, x and z to), +0x54 run-time values
+///             z from, x and z to), +0x54 its collision tree's user word (see StitchPieceToWrite), then
+///             run-time values
 ///   A decal:  +0x00 position, +0x0C rotation, +0x30 size (width, depth it reaches through along its
 ///             up direction, length), +0x3C and +0x40 where its colour and specular textures' names
 ///             start in the texture name block, +0x44 two values not known yet, +0x4C opacity,
@@ -108,7 +109,7 @@ public sealed class StitchList
                 foreach (float r in p.Rotation) w.Write(r);
                 w.Write(p.Flags); w.Write(-1); w.Write(0); w.Write(1);
                 w.Write(p.AreaMin.X); w.Write(p.AreaMin.Y); w.Write(p.AreaMax.X); w.Write(p.AreaMax.Y);
-                w.Write(new byte[16]);
+                w.Write(p.CollisionWord); w.Write(new byte[12]);
             }
             if (decals != null) w.Write(decals[Array.IndexOf(lists, list)]);
         }
@@ -510,7 +511,14 @@ public sealed record StitchDecal(string Texture, string SpecularTexture, int Lis
 /// <param name="Rotation">Rows right, up and forward, 9 numbers.</param>
 /// <param name="Flags">4 on most of the game's pieces, 0 on the rest (the same piece is placed both ways; meaning not known).</param>
 /// <param name="AreaMin">The area it covers seen from above: x and z.</param>
-public sealed record StitchPieceToWrite(string Name, int List, Vector3 Position, float[] Rotation, int Flags, Vector2 AreaMin, Vector2 AreaMax)
+/// <param name="CollisionWord">
+/// The piece's collision tree's user word (<see cref="Meshes.PieceCollision.TreeWord"/>), written at +0x54. The
+/// game (0x6BC6C0) checks it against the loaded piece's collision model (+8) for every piece before it uses the
+/// level's combined collision, and drops that ("Saved stitch material data is out of sync") on any difference:
+/// 0 in most pieces, a value in some (ruin01's bridge and EDF low walls); all 517 of ruin01's match.
+/// </param>
+public sealed record StitchPieceToWrite(string Name, int List, Vector3 Position, float[] Rotation, int Flags, Vector2 AreaMin, Vector2 AreaMax,
+                                       uint CollisionWord = 0)
 {
     /// <summary>No turn.</summary>
     public static readonly float[] Unturned = [1, 0, 0, 0, 1, 0, 0, 0, 1];

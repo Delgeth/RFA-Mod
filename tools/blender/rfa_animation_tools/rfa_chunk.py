@@ -13,7 +13,7 @@ them out again byte for byte). What is made here, in the order the file has it:
                        transform buffer's size at +36
                      pieces (on 128), 64 bytes: box (min, max), position, centre of mass, mass (its volume:
                        the game multiplies by the material's density), group key (group | slot << 16), a
-                       run-time word, material 0xFF, shape type 3, link count (u16)
+                       run-time word, 0xFF, piece kind 0xFF (3 is the cage panels'), link count (u16)
                      12 bytes a piece: a run-time word, its collision shape (u16), its submesh (u16), its
                        material (the crc of its rfg_materials.xtbl name)
                      each piece's link numbers (u16), then (on 4) the links, 16 bytes: 0, the contact area,
@@ -25,7 +25,7 @@ them out again byte for byte). What is made here, in the order the file has it:
                      (on 4) run-time data: 20 bytes (0, links at, groups at, size, 0) and its buffer: 40 bytes
                        a piece (0, where its link list is, 0, 12 x 0xFF, 0, 6 x 0xFF, 0, its link count, 0),
                        the link lists, 4 bytes a link, 12 bytes the group (0, 0, 0, 0, its piece count)
-                     (on 16) the transform buffer: its size (48 a piece) and zeros
+                     (on 16) the transform buffer: its size (96 a piece) and zeros
   collision        (on 64) rfa_vehicle.write_collision: an hkpListShape of one convex shape a piece
   object ids       (on 64) one 808-byte record (the donor's, its snap points dropped)
   trees            (on 64) a mark of 0 (no tree: as the game's objects of up to 4 pieces have; objects of 5
@@ -134,6 +134,15 @@ def touching(pieces, gap=0.02):
     return out
 
 
+# Byte +61 of a piece: 0xFF in nearly all of the game's pieces (23,752 of 26,241 in 308 files), 4 only in catwalks,
+# 3 only in the wire cage panels (the donor's kind, which builds before 1.10.1 copied: their broken pieces lost
+# their collision and broke too easily in the game).
+PIECE_KIND = 0xFF
+# The transform buffer (its size also in the object's header, +36): between 48 and 96 bytes a piece in the game's
+# files (96 in solid furniture and props, 48 in the cage panels and floors); the most is written.
+TRANSFORMS = 96
+
+
 def destruction(pieces, links, material, group_name="default"):
     """The destruction section (to be put at a multiple of 128) for one breakable object."""
     n, nl = len(pieces), len(links)
@@ -147,11 +156,11 @@ def destruction(pieces, links, material, group_name="default"):
 
     d = bytearray(struct.pack("<2I", 1, 0))
     _pad(d, 16)
-    d += struct.pack("<11I", 0, 0, 0, n, 0, nl, 0, 1, 0, 48 * n, 0)
+    d += struct.pack("<11I", 0, 0, 0, n, 0, nl, 0, 1, 0, TRANSFORMS * n, 0)
     _pad(d, 128)
     for i, p in enumerate(pieces):
         d += struct.pack("<13f", *p.lo, *p.hi, *p.position, *p.centre, p.volume)
-        d += struct.pack("<2I2BH", i << 16, 0, 0xFF, 3, len(per_piece[i]))
+        d += struct.pack("<2I2BH", i << 16, 0, 0xFF, PIECE_KIND, len(per_piece[i]))
     for i in range(n):
         d += struct.pack("<I2HI", 0, i, i + 1, mat_hash)
     for lst in per_piece:
@@ -184,7 +193,7 @@ def destruction(pieces, links, material, group_name="default"):
     buf += struct.pack("<2I2BH", 0, 0, 0, 0, n)
     d += struct.pack("<4iI", 0, links_at, groups_at, len(buf), 0) + buf
     _pad(d, 16)
-    d += struct.pack("<I", 48 * n) + bytes(48 * n - 4)
+    d += struct.pack("<I", TRANSFORMS * n) + bytes(TRANSFORMS * n - 4)
     _pad(d, 16)
     return bytes(d)
 
