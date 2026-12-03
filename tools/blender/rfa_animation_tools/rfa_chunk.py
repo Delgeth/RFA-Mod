@@ -63,12 +63,47 @@ class Piece:
     in the object's space), and what the game keeps of it."""
 
     def __init__(self, submesh, shape):
-        self.submesh, self.shape = submesh, shape
+        self.submesh = submesh
         pts = shape.vertices
         self.lo = tuple(min(p[a] for p in pts) for a in range(3))
         self.hi = tuple(max(p[a] for p in pts) for a in range(3))
         self.volume, self.centre = _volume_and_centre(shape)
         self.position = tuple((self.lo[a] + self.hi[a]) / 2 for a in range(3))
+        self.shape = rounded_inside(shape)
+
+
+def shape_radius(half):
+    """The rounding the game gives a piece's convex shape: about a tenth of its thinnest half-size, at most 5 cm
+    (the median over the game's 15,947 convex shapes: 0.107 of the thinnest half-size; none over 0.05)."""
+    return max(0.0, min(0.05, 0.1 * min(half)))
+
+
+def rounded_inside(shape):
+    """The convex shape the game would store for these corners: rounded by shape_radius and drawn in by as much,
+    so its rounded surface is where the corners are (the game's shapes are their piece's box less the radius on
+    every side, to the millimetre). Rounded outside the corners instead, as builds up to 1.11 wrote them (5 cm),
+    touching pieces overlapped by 10 cm and burst apart the moment they broke loose."""
+    from_ = shape.vertices
+    lo = [min(p[a] for p in from_) for a in range(3)]
+    hi = [max(p[a] for p in from_) for a in range(3)]
+    half = [(hi[a] - lo[a]) / 2 for a in range(3)]
+    r = shape_radius(half)
+    if r <= 0:
+        return rv.Convex(list(from_), list(shape.planes), 0.0)
+    mid = [(hi[a] + lo[a]) / 2 for a in range(3)]
+    k = [(half[a] - r) / half[a] if half[a] > 0 else 1.0 for a in range(3)]
+    verts = [tuple(mid[a] + (p[a] - mid[a]) * k[a] for a in range(3)) for p in from_]
+    planes = []
+    for pl in shape.planes:
+        n, dist = pl[:3], pl[3]
+        on = next((i for i, p in enumerate(from_) if abs(n[0] * p[0] + n[1] * p[1] + n[2] * p[2] + dist) < 1e-4), None)
+        # a scaling by k turns normals by 1/k (the inverse transpose)
+        m = [n[a] / k[a] if k[a] else n[a] for a in range(3)]
+        ln = math.sqrt(sum(x * x for x in m)) or 1.0
+        m = [x / ln for x in m]
+        q = verts[on] if on is not None else tuple(mid[a] - m[a] * 0 for a in range(3))
+        planes.append((m[0], m[1], m[2], -(m[0] * q[0] + m[1] * q[1] + m[2] * q[2])))
+    return rv.Convex(verts, planes, r)
 
 
 def _volume_and_centre(shape):

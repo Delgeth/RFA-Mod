@@ -145,7 +145,14 @@ public sealed class StitchList
     /// the one tree the Guerrilla builder's lists have; the game's own may have several). The header's
     /// other counts are 0, as in the lists the builder writes.
     /// </summary>
-    public static byte[] WriteEdited(byte[] original, IReadOnlyList<StitchPieceToWrite> pieces, Vector3 zoneMiddle, IReadOnlyList<(Vector3 Min, Vector3 Max)> boxes)
+    /// <param name="withTree">
+    /// Whether to write the combined collision tree. Without one the game gives every piece its own collision body
+    /// (0x6BC6C0 finds no combined shapes and says nothing), as it did while our lists' pieces were "out of sync".
+    /// The level editor writes none: with the pieces' collision words right (so the game used the tree, 2026-12-02)
+    /// ruin01 crashed in the Havok MOPP walk (0xB0CC7E, reading 0x8F0) seconds after loading.
+    /// </param>
+    public static byte[] WriteEdited(byte[] original, IReadOnlyList<StitchPieceToWrite> pieces, Vector3 zoneMiddle, IReadOnlyList<(Vector3 Min, Vector3 Max)> boxes,
+                                     bool withTree = true)
     {
         if (original.Length < 0x10 || Encoding.ASCII.GetString(original, 0, 4) != "STCH" || BitConverter.ToInt32(original, 4) != Version)
             throw new InvalidDataException("not a version-11 stitch list");
@@ -162,7 +169,7 @@ public sealed class StitchList
             decals[list] = original[at..(at + decalCount * DecalSize)];
             at += decalCount * DecalSize;
         }
-        return Write(pieces, textures, decals, zoneMiddle, boxes);
+        return withTree ? Write(pieces, textures, decals, zoneMiddle, boxes) : Write(pieces, textures, decals, zoneMiddle, Vector3.Zero, 0, null);
     }
 
     static byte[] Write(IReadOnlyList<StitchPieceToWrite> pieces, byte[]? textures, IReadOnlyList<byte[]>? decals, Vector3 zoneMiddle, IReadOnlyList<(Vector3 Min, Vector3 Max)> boxes)

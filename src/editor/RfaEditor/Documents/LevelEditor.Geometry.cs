@@ -243,7 +243,7 @@ public partial class LevelEditor
             Vector3 middle = ZoneSquare() is { } square
                 ? new Vector3(square.Corner.X + square.Width / 2, 0, square.Corner.Y + square.Width / 2)
                 : boxes.Count > 0 ? new Vector3((boxes.Min(b => b.BoundsMin.X) + boxes.Max(b => b.BoundsMax.X)) / 2, 0, (boxes.Min(b => b.BoundsMin.Z) + boxes.Max(b => b.BoundsMax.Z)) / 2) : Vector3.Zero;
-            byte[] list = StitchList.WriteEdited(stitchListRead, pieces, middle, boxes);
+            byte[] list = StitchList.WriteEdited(stitchListRead, pieces, middle, boxes, withTree: false);  // (see WriteEdited: the tree crashed the game)
             foreach ((string inArchive, string? inContainer) in context.Assets.PlacesOf(stitchListName).Distinct())
                 said.Add(PutZoneFile(stitchListName, inArchive, inContainer, list));
             said.Insert(0, $"{pieces.Count:N0} pieces of level geometry into {stitchListName}");

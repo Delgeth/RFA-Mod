@@ -2618,7 +2618,10 @@ public partial class LevelEditor : UserControl, IEditorDocument
         try
         {
             using IDisposable batch = Workspace.Batch();  // our own archives (the Guerrilla world's) written once each
-            string message = "";
+            // Models exported again under the same name: their new files in place of the level's copies (and the
+            // new destruction checksum on their objects, before the zone is written).
+            string message = RefreshExported();
+            message += SetAnchors();
             // Chunks brought in (see AddChunk) that the zone's objects still name: into its container first.
             var named = zone.Objects.Select(o => o.Property("chunk_name")?.Text).OfType<string>()
                             .Select(n => System.IO.Path.GetFileNameWithoutExtension(n)).ToHashSet(StringComparer.OrdinalIgnoreCase);
