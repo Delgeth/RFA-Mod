@@ -45,6 +45,9 @@ public static class MissionPack
     public static string PackFolder(string root) => Path.Combine(root, "build", Ours, "pc", "cache");
 
     /// <summary>Where the missions are kept: beside the pack (build\dlc07\custom_missions.json; the game doesn't read it).</summary>
+    /// <summary>The pack's list of the missions its hubs offer (one name a line), which the loader keeps out of the menu.</summary>
+    public const string HubMissionsFile = "dlc07_hub_missions.txt";
+
     public static string MissionsFile(string root) => Path.Combine(root, "build", Ours, "custom_missions.json");
 
     /// <summary>
@@ -86,8 +89,22 @@ public static class MissionPack
             if (m.Problem() is { } problem) throw new InvalidOperationException($"mission {m.Name}: {problem}");
         if (missions.GroupBy(m => m.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } twice)
             throw new InvalidOperationException($"two missions are named {twice.Key}");
-        Dictionary<CustomMission, int> layers = list.LayerNumbers();
+        foreach (MissionHub h in list.Hubs)
+            if (h.Problem(missions) is { } problem) throw new InvalidOperationException($"hub {h.Name}: {problem}");
+        if (missions.Select(m => m.Name).Concat(list.Hubs.Select(h => h.Name)).GroupBy(n => n, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } twiceAll)
+            throw new InvalidOperationException($"two missions or hubs are named {twiceAll.Key}");
+        if (missions.FirstOrDefault(m => m.Name.EndsWith(MissionHub.Suffix, StringComparison.OrdinalIgnoreCase)) is { } hubLike)
+            throw new InvalidOperationException($"mission {hubLike.Name}: a mission's name can't end in {MissionHub.Suffix} (the loader takes those for hubs)");
+        Dictionary<string, int> layers = list.LayerNumbers();
         if (layers.Values.Any(n => n > 255)) throw new InvalidOperationException("a level has more than 127 missions");
+        // A hub is a mission to the game's tables (its row in the menu, its layer, its spawn resource): the same rows,
+        // from a stand-in. Hubs come first in the menu.
+        List<CustomMission> hubRows = list.Hubs.Select(h => new CustomMission { Name = h.Name, Level = h.Level, HandleZone = h.HandleZone, Description = h.Description }).ToList();
+        List<CustomMission> rows = [.. hubRows, .. missions];
+        var squadsOf = new Dictionary<string, IEnumerable<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (CustomMission m in missions)
+            squadsOf[m.Name] = m.Objectives.SelectMany(o => o.Squads.Concat(o.Events.SelectMany(e => e.Actions).SelectMany(x => x.Squads))).Select(q => q.Squad);
+        foreach (MissionHub h in list.Hubs) squadsOf[h.Name] = h.Givers.Select(g => g.Squad);
 
         // The missions' layers, each in a container, listed in the asset list
         var asm = new AsmFile();
@@ -95,8 +112,8 @@ public static class MissionPack
         var containers = new List<(string Name, byte[] Data)>();
         foreach (CustomMission m in missions)
         {
-            string layerFile = MissionLayer.LayerName(m, layers[m]) + ".layer_pc";
-            byte[] layer = MissionLayer.Build(m, layers[m]);
+            string layerFile = MissionLayer.LayerName(m, layers[m.Name]) + ".layer_pc";
+            byte[] layer = MissionLayer.Build(m, layers[m.Name]);
             byte[] container = Packfile.CreateContainer([(layerFile, layer)]);
             Packfile packed = Packfile.FromBytes(m.Name + ".str2_pc", container);
             var entry = new AsmContainer { Name = m.Name, Type = 6, Flags = 128, DataOffset = (uint)packed.DataStart, CompressedSize = packed.CompressedDataSize };
@@ -105,6 +122,19 @@ public static class MissionPack
             asm.Containers.Add(entry);
             containers.Add((m.Name + ".str2_pc", container));
             said.Add($"{m.Name}: on {m.Level}, layer {layerFile} ({layer.Length:N0} bytes), {m.Objectives.Count} objective{(m.Objectives.Count == 1 ? "" : "s")}.");
+        }
+        foreach (MissionHub h in list.Hubs)
+        {
+            string layerFile = HubLayer.LayerName(h, layers[h.Name]) + ".layer_pc";
+            byte[] layer = HubLayer.Build(h, layers[h.Name]);
+            byte[] container = Packfile.CreateContainer([(layerFile, layer)]);
+            Packfile packed = Packfile.FromBytes(h.Name + ".str2_pc", container);
+            var entry = new AsmContainer { Name = h.Name, Type = 6, Flags = 128, DataOffset = (uint)packed.DataStart, CompressedSize = packed.CompressedDataSize };
+            entry.Sizes.Add(layer.Length);
+            entry.Primitives.Add(new AsmPrimitive { Name = layerFile, Type = 3, HeaderSize = layer.Length });
+            asm.Containers.Add(entry);
+            containers.Add((h.Name + ".str2_pc", container));
+            said.Add($"{h.Name}: a hub on {h.Level}, layer {layerFile}, {h.Givers.Count} mission giver{(h.Givers.Count == 1 ? "" : "s")}.");
         }
         missionFiles.Add(("DLC_Layer_Container.asm_pc", asm.ToBytes()));
         missionFiles.AddRange(containers);
@@ -116,6 +146,9 @@ public static class MissionPack
         var miscFiles = new List<(string Name, byte[] Data)>();
         var strings = new List<(string Tag, string Text)>();
         foreach (CustomMission m in missions) strings.AddRange(MissionLayer.Strings(m));
+        foreach (MissionHub h in list.Hubs) strings.AddRange(HubLayer.Strings(h, list.Missions));
+        strings.AddRange(MissionLayer.HubStrings);
+        strings = strings.DistinctBy(t => t.Tag, StringComparer.OrdinalIgnoreCase).ToList();
         foreach (PackfileEntry entry in misc.Entries)
         {
             string name = entry.Name;
@@ -128,9 +161,9 @@ public static class MissionPack
                 if (key.Equals("squads", StringComparison.OrdinalIgnoreCase)) squadTables.Add(table);
                 table = key.ToLowerInvariant() switch
                 {
-                    "sp_levels" => WithRows(table, missions.Select(SpLevelRow), replace: true),
-                    "missions" => WithRows(table, missions.Select(MissionRow), replace: true),
-                    "rf4_layer_definition" => WithRows(table, missions.Select(m => LayerRow(m, layers[m])), replace: true),
+                    "sp_levels" => WithRows(table, rows.Select(SpLevelRow), replace: true),
+                    "missions" => WithRows(table, rows.Select(MissionRow), replace: true),
+                    "rf4_layer_definition" => WithRows(table, rows.Select(m => LayerRow(m, layers[m.Name])), replace: true),
                     "mission_objectives" => WithRows(table, missions.SelectMany(m => Enumerable.Range(0, m.Objectives.Count).Select(i => ObjectiveRow(m, i))), replace: false),
                     "text" => WithRows(table, strings.Select(s => TextRow(s.Tag)), replace: false),
                     "spawn_resource" => table,  // (below, once every squads table is known)
@@ -149,14 +182,14 @@ public static class MissionPack
         if (spawnAt >= 0)
         {
             string table = Encoding.Latin1.GetString(miscFiles[spawnAt].Data);
-            var rows = new List<string>();
-            foreach (CustomMission m in missions)
+            var spawnRows = new List<string>();
+            foreach (CustomMission m in rows)
             {
-                var (row, left) = SpawnResourceRow(m, table, squadTables);
-                rows.Add(row);
+                var (row, left) = SpawnResourceRow(m, squadsOf[m.Name], table, squadTables);
+                spawnRows.Add(row);
                 if (left.Count > 0) said.Add($"{m.Name}: its spawn resource holds {MostCharacters} characters at most; left out: {string.Join(", ", left)} (their squads won't spawn).");
             }
-            miscFiles[spawnAt] = (miscFiles[spawnAt].Name, Encoding.Latin1.GetBytes(Crlf(WithRows(table, rows, replace: false))));
+            miscFiles[spawnAt] = (miscFiles[spawnAt].Name, Encoding.Latin1.GetBytes(Crlf(WithRows(table, spawnRows, replace: false))));
         }
 
         // Written
@@ -174,6 +207,12 @@ public static class MissionPack
             if (File.Exists(from) && (!File.Exists(to) || new FileInfo(to).Length != new FileInfo(from).Length)) File.Copy(from, to, overwrite: true);
         }
         WriteIfChanged(Path.Combine(folder, $"{Ours}_id.txt"), Encoding.ASCII.GetBytes("0"));
+        // The missions hubs offer: the loader leaves them out of the CUSTOM MISSIONS menu (they're played from their hub).
+        var inHubs = list.Hubs.SelectMany(h => h.Givers).Select(g => g.Mission)
+            .Where(n => missions.Any(m => m.Name.Equals(n, StringComparison.OrdinalIgnoreCase)))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        WriteIfChanged(Path.Combine(folder, HubMissionsFile), Encoding.ASCII.GetBytes(string.Concat(inHubs.Select(n => n + "\r\n"))));
+        if (inHubs.Count > 0) said.Add($"Played from their hub, not listed in the menu: {string.Join(", ", inHubs)}.");
         said.Add($"Pack written to {folder}: {missions.Count} mission{(missions.Count == 1 ? "" : "s")}. The game reads the pack's tables when it starts.");
         return said;
     }
@@ -292,10 +331,10 @@ public static class MissionPack
     /// A mission's own spawn resource: the people its squads are made of (squads.xtbl member_info), then Path to War's
     /// last mission's, at most <see cref="MostCharacters"/>; and that mission's player look. Also those left out.
     /// </summary>
-    static (string Row, List<string> Left) SpawnResourceRow(CustomMission m, string spawnTable, IReadOnlyList<string> squadTables)
+    static (string Row, List<string> Left) SpawnResourceRow(CustomMission m, IEnumerable<string> squadNames, string spawnTable, IReadOnlyList<string> squadTables)
     {
         var needed = new List<string>();
-        foreach (string squad in m.Objectives.SelectMany(o => o.Squads).Select(s => s.Squad.Trim()).Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (string squad in squadNames.Select(n => n.Trim()).Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
             foreach (string member in SquadMembers(squadTables, squad))
                 if (!needed.Contains(member, StringComparer.OrdinalIgnoreCase)) needed.Add(member);
         string? template = Row(spawnTable, "spawn_resource_entry", TemplateMission);

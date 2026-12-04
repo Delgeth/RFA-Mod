@@ -25,11 +25,14 @@ interface IMissionLevel
 
     void MissionLog(string line);
 
+    /// <summary>Names a script function's text parameter takes: its table's (explosions, effects, weapons, ...) and what the game's scripts pass.</summary>
+    IReadOnlyList<string> MissionChoices(string function, int parameter, string parameterName);
+
     /// <summary>Shows the mission's places in the level's view (none: takes them away).</summary>
     void ShowMissionMarkers(IReadOnlyList<MissionMarker> markers);
 }
 
-enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed }
+enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed, EventArea, EventPlace, Giver, StartNode }
 
 /// <summary>A place of a mission to show in the level's view: a point, or a sphere (<paramref name="Radius"/> over 0).</summary>
 sealed record MissionMarker(Vector3 At, float Radius, MissionMarkerKind Kind, bool Picked);
@@ -55,6 +58,8 @@ sealed class MissionBuilder : Window
     readonly StackPanel details = new() { Margin = new Thickness(12, 0, 0, 0) };
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
     CustomMission? mission;
+    MissionHub? hub;
+    MissionGiver? giver;
     MissionObjective? objective;
     bool changed;
 
@@ -102,6 +107,7 @@ sealed class MissionBuilder : Window
         var left = new DockPanel { Width = 230 };
         var leftButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
         leftButtons.Children.Add(MakeButton("New mission", OnNewMission));
+        leftButtons.Children.Add(MakeButton("New hub", OnNewHub));
         leftButtons.Children.Add(MakeButton("Delete", OnDeleteMission));
         DockPanel.SetDock(leftButtons, Dock.Bottom);
         var leftTitle = new TextBlock { Text = "Missions on this level", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) };
@@ -109,7 +115,14 @@ sealed class MissionBuilder : Window
         left.Children.Add(leftTitle);
         left.Children.Add(leftButtons);
         left.Children.Add(missionList);
-        missionList.SelectionChanged += (_, _) => { mission = missionList.SelectedItem is MissionRow r ? r.Mission : null; objective = null; ShowDetails(); };
+        missionList.SelectionChanged += (_, _) =>
+        {
+            mission = missionList.SelectedItem is MissionRow r ? r.Mission : null;
+            hub = missionList.SelectedItem is HubRow h ? h.Hub : null;
+            objective = null;
+            giver = null;
+            ShowDetails();
+        };
 
         // Bottom: what happened, save and build
         var bottom = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
@@ -145,6 +158,11 @@ sealed class MissionBuilder : Window
 
     bool OnThisLevel(CustomMission m) => m.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase);
 
+    sealed record HubRow(MissionHub Hub)
+    {
+        public override string ToString() => $"{Hub.MenuName}   (hub, {Hub.Givers.Count} giver{(Hub.Givers.Count == 1 ? "" : "s")})";
+    }
+
     sealed record MissionRow(CustomMission Mission)
     {
         public override string ToString() => $"{Mission.MenuName}   ({Mission.Objectives.Count} objective{(Mission.Objectives.Count == 1 ? "" : "s")})";
@@ -176,14 +194,15 @@ sealed class MissionBuilder : Window
         UpdateMarkers();
     }
 
-    void FillMissionList(CustomMission? pick)
+    void FillMissionList(object? pick)
     {
         missionList.Items.Clear();
+        foreach (MissionHub h in list.Hubs.Where(h => h.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase))) missionList.Items.Add(new HubRow(h));
         foreach (CustomMission m in list.Missions.Where(OnThisLevel)) missionList.Items.Add(new MissionRow(m));
-        foreach (MissionRow row in missionList.Items)
-            if (row.Mission == pick) missionList.SelectedItem = row;
+        foreach (object row in missionList.Items)
+            if (row is MissionRow mr && mr.Mission == pick || row is HubRow hr && hr.Hub == pick) missionList.SelectedItem = row;
         if (missionList.SelectedItem == null && missionList.Items.Count > 0) missionList.SelectedIndex = 0;
-        if (missionList.Items.Count == 0) { mission = null; ShowDetails(); }
+        if (missionList.Items.Count == 0) { mission = null; hub = null; ShowDetails(); }
     }
 
     /// <summary>The missions' and objectives' lines again (their names and counts), keeping what is picked.</summary>
@@ -206,6 +225,15 @@ sealed class MissionBuilder : Window
 
     void OnDeleteMission(object sender, RoutedEventArgs e)
     {
+        if (hub != null)
+        {
+            if (MessageBox.Show(this, $"Delete the hub {hub.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+            list.Hubs.Remove(hub);
+            hub = null;
+            Changed();
+            FillMissionList(null);
+            return;
+        }
         if (mission == null) return;
         if (MessageBox.Show(this, $"Delete the mission {mission.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
         list.Missions.Remove(mission);
@@ -218,6 +246,7 @@ sealed class MissionBuilder : Window
         try
         {
             foreach (CustomMission m in list.Missions.Where(OnThisLevel)) m.HandleZone = level.MissionHandleZone;
+            foreach (MissionHub h in list.Hubs.Where(h => h.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase))) h.HandleZone = level.MissionHandleZone;
             list.Save(missionsPath);
             changed = false;
             Title = Title.TrimEnd(' ', '*');
@@ -291,6 +320,11 @@ sealed class MissionBuilder : Window
     void ShowDetails()
     {
         details.Children.Clear();
+        if (hub != null)
+        {
+            ShowHub(hub);
+            return;
+        }
         if (mission == null)
         {
             details.Children.Add(Note("Make a mission with New mission: it is played on this level from the main menu's CUSTOM MISSIONS, " +
@@ -312,6 +346,14 @@ sealed class MissionBuilder : Window
                 name.Text = m.Name;
                 return;
             }
+            if (wanted.EndsWith(MissionHub.Suffix, StringComparison.Ordinal))
+            {
+                MessageBox.Show(this, "A mission's name can't end in _hub (that's how the game's loader knows a hub).", "Missions");
+                name.Text = m.Name;
+                return;
+            }
+            foreach (MissionGiver g in list.Hubs.SelectMany(h => h.Givers).Where(g => g.Mission.Equals(m.Name, StringComparison.OrdinalIgnoreCase)))
+                g.Mission = wanted;
             m.Name = wanted;
             name.Text = wanted;
             Changed();
@@ -552,6 +594,7 @@ sealed class MissionBuilder : Window
             part.Children.Add(Note("0: none. Otherwise a countdown on the HUD from the objective's start, and the mission is failed when it runs out."));
         }
         FlowEditor(part, o, refreshList);
+        EventsEditor(part, o, refreshList);
     }
 
     /// <summary>The objective's place in the mission's flow: when it starts, its briefing, a checkpoint and what is taken away when done.</summary>
@@ -651,28 +694,30 @@ sealed class MissionBuilder : Window
     }
 
     /// <summary>The squads of an objective: their list, the squad type to use, adding where the view points, changing and removing.</summary>
-    void SquadsEditor(StackPanel part, MissionObjective o, Action refreshList)
+    void SquadsEditor(StackPanel part, MissionObjective o, Action refreshList) => SquadsEditor(part, o.Squads, o.Kind, refreshList);
+
+    void SquadsEditor(StackPanel part, List<SquadPlacement> list, ObjectiveKind kind, Action refreshList)
     {
         var squads = new ListBox { MinHeight = 80, MaxHeight = 160 };
         void FillSquads()
         {
             squads.Items.Clear();
-            foreach (SquadPlacement s in o.Squads) squads.Items.Add(new SquadRow(s));
+            foreach (SquadPlacement s in list) squads.Items.Add(new SquadRow(s));
             UpdateMarkers();
         }
         FillSquads();
-        var type = new ComboBox { IsEditable = true, ItemsSource = squadNames, Text = o.Squads.LastOrDefault()?.Squad ?? DefaultSquad(o.Kind) };
+        var type = new ComboBox { IsEditable = true, ItemsSource = squadNames, Text = list.LastOrDefault()?.Squad ?? DefaultSquad(kind) };
         part.Children.Add(Labelled("Squad", type));
         part.Children.Add(Buttons(
             MakeButton("Add one where the view points", (_, _) =>
             {
-                if (o.Squads.Count >= MissionObjective.MaxSquads)
+                if (list.Count >= MissionObjective.MaxSquads)
                 {
-                    MessageBox.Show(this, $"At most {MissionObjective.MaxSquads} squads in one objective: add another objective for the next wave.", "Missions");
+                    MessageBox.Show(this, $"At most {MissionObjective.MaxSquads} squads at once: add another objective or event for the next wave.", "Missions");
                     return;
                 }
                 if (type.Text.Trim().Length == 0) return;
-                o.Squads.Add(new SquadPlacement { Squad = type.Text.Trim(), At = level.MissionAimPoint() + new Vector3(0, 0.5f, 0) });
+                list.Add(new SquadPlacement { Squad = type.Text.Trim(), At = level.MissionAimPoint() + new Vector3(0, 0.5f, 0) });
                 Changed(); FillSquads(); refreshList(); RefreshMissionRow();
             }),
             MakeButton("Make the picked one this squad", (_, _) =>
@@ -686,7 +731,7 @@ sealed class MissionBuilder : Window
             }),
             MakeButton("Remove it", (_, _) =>
             {
-                if (squads.SelectedItem is SquadRow r) { o.Squads.Remove(r.Squad); Changed(); FillSquads(); refreshList(); RefreshMissionRow(); }
+                if (squads.SelectedItem is SquadRow r) { list.Remove(r.Squad); Changed(); FillSquads(); refreshList(); RefreshMissionRow(); }
             })));
         part.Children.Add(squads);
     }
@@ -697,12 +742,421 @@ sealed class MissionBuilder : Window
         return squadNames.FirstOrDefault(s => s.Equals(wanted, StringComparison.OrdinalIgnoreCase)) ?? squadNames.FirstOrDefault() ?? wanted;
     }
 
+    // ---- Scripted events -------------------------------------------------------------------------------
+
+    MissionEvent? pickedEvent;
+
+    sealed record EventRow(int Index, MissionEvent Event)
+    {
+        public override string ToString() => $"{Index + 1}. {Event.Summary}";
+    }
+
+    sealed record ActionRow(EventAction Action)
+    {
+        public override string ToString() => Action.Summary;
+    }
+
+    static string ActionKindName(EventActionKind kind) => kind switch
+    {
+        EventActionKind.Explosion => "Explosion",
+        EventActionKind.Effect => "Effect",
+        EventActionKind.Sound => "Sound",
+        EventActionKind.CameraShake => "Camera shake",
+        EventActionKind.Reinforcements => "Reinforcements",
+        EventActionKind.Message => "Message",
+        EventActionKind.GiveWeapon => "Give a weapon",
+        EventActionKind.Teleport => "Move the player",
+        EventActionKind.RemoveObjects => "Remove objects",
+        EventActionKind.Music => "Music",
+        _ => kind.ToString(),
+    };
+
+    /// <summary>The function and parameter an action's name goes to, for the names to choose from.</summary>
+    static (string Function, int Parameter, string Name)? NameSource(EventAction a) => a.Kind switch
+    {
+        EventActionKind.Explosion => ("sf_pf_create_explosion", 1, "Explosion Name"),
+        EventActionKind.Effect => ("sf_ef_play_effect", 0, "Effect Name"),
+        EventActionKind.Sound => a.Everywhere ? ("sf_audio_play_2D", 0, "Sound Name") : ("sf_audio_play_3D_emitted", 0, "Sound Name"),
+        EventActionKind.CameraShake => ("sf_cf_shake_camera", 0, "Shake Style"),
+        EventActionKind.GiveWeapon => ("sf_pf_give_player_weapon", 0, "Weapon Name"),
+        EventActionKind.Music => ("sf_audio_activate_music_trigger", 0, "Trigger Name"),
+        _ => null,
+    };
+
+    /// <summary>An objective's scripted events: their list, and the picked one's when and actions.</summary>
+    void EventsEditor(StackPanel part, MissionObjective o, Action refreshList)
+    {
+        part.Children.Add(Heading("Scripted events"));
+        part.Children.Add(Note("Things that happen during this objective: when it starts, a while after, when the player reaches an area, or when it is done. " +
+                               "Each happens once; an area or a wait is called off if the objective is done first."));
+        var events = new ListBox { MinHeight = 50, MaxHeight = 130 };
+        var eventPart = new StackPanel();
+        void FillEvents()
+        {
+            MissionEvent? keep = pickedEvent;
+            events.Items.Clear();
+            for (int i = 0; i < o.Events.Count; i++) events.Items.Add(new EventRow(i, o.Events[i]));
+            foreach (EventRow r in events.Items) if (r.Event == keep) events.SelectedItem = r;
+            if (events.SelectedItem == null) { pickedEvent = null; ShowEvent(eventPart, o, () => events.Items.Refresh()); }
+            UpdateMarkers();
+        }
+        events.SelectionChanged += (_, _) =>
+        {
+            pickedEvent = events.SelectedItem is EventRow r ? r.Event : null;
+            ShowEvent(eventPart, o, () => events.Items.Refresh());
+            UpdateMarkers();
+        };
+        part.Children.Add(events);
+        part.Children.Add(Buttons(
+            MakeButton("+ Event", (_, _) =>
+            {
+                var ev = new MissionEvent { AreaPosition = level.MissionAimPoint() };
+                o.Events.Add(ev);
+                pickedEvent = ev;
+                Changed(); FillEvents(); refreshList();
+            }),
+            MakeButton("Duplicate", (_, _) =>
+            {
+                if (pickedEvent == null) return;
+                var copy = System.Text.Json.JsonSerializer.Deserialize<MissionEvent>(System.Text.Json.JsonSerializer.Serialize(pickedEvent))!;
+                o.Events.Insert(o.Events.IndexOf(pickedEvent) + 1, copy);
+                pickedEvent = copy;
+                Changed(); FillEvents();
+            }),
+            MakeButton("Remove event", (_, _) =>
+            {
+                if (pickedEvent == null) return;
+                o.Events.Remove(pickedEvent);
+                pickedEvent = null;
+                Changed(); FillEvents(); refreshList();
+            })));
+        part.Children.Add(eventPart);
+        FillEvents();
+        if (events.SelectedItem == null && events.Items.Count > 0) events.SelectedIndex = 0;
+    }
+
+    void ShowEvent(StackPanel part, MissionObjective o, Action refreshEvents)
+    {
+        part.Children.Clear();
+        if (pickedEvent is not { } ev) return;
+
+        // When
+        var when = new ComboBox { Width = 300, HorizontalAlignment = HorizontalAlignment.Left };
+        foreach (string w in new[] { "When the objective starts", "A while after it starts", "When the player reaches an area", "When the objective is done" }) when.Items.Add(w);
+        when.SelectedIndex = (int)ev.When;
+        part.Children.Add(Labelled("When", when));
+        var whenPart = new StackPanel();
+        part.Children.Add(whenPart);
+        void ShowWhen()
+        {
+            whenPart.Children.Clear();
+            if (ev.When == EventWhen.AfterSeconds)
+                whenPart.Children.Add(Labelled("Seconds after", NumberBox(ev.Seconds, t => { if (t < 0.1f) return false; ev.Seconds = t; return true; }, refreshEvents)));
+            else if (ev.When == EventWhen.PlayerReachesArea)
+            {
+                var where = new TextBlock { Text = Where(ev.AreaPosition), VerticalAlignment = VerticalAlignment.Center };
+                whenPart.Children.Add(Labelled("Area's middle", where));
+                whenPart.Children.Add(Labelled("Area's radius (m)", NumberBox(ev.Radius, r => { if (r < 1) return false; ev.Radius = r; return true; }, refreshEvents)));
+                whenPart.Children.Add(Buttons(
+                    MakeButton("Where the view points", (_, _) => { ev.AreaPosition = level.MissionAimPoint(); where.Text = Where(ev.AreaPosition); Changed(); }),
+                    MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { ev.AreaPosition = p.Position; where.Text = Where(ev.AreaPosition); Changed(); } })));
+            }
+        }
+        when.SelectionChanged += (_, _) =>
+        {
+            var chosen = (EventWhen)Math.Max(0, when.SelectedIndex);
+            if (chosen == ev.When) return;
+            ev.When = chosen;
+            Changed(); refreshEvents(); ShowWhen();
+        };
+        ShowWhen();
+
+        // What happens
+        var actions = new ListBox { MinHeight = 50, MaxHeight = 130 };
+        var actionPart = new StackPanel();
+        EventAction? pickedAction = null;
+        void FillActions()
+        {
+            EventAction? keep = pickedAction;
+            actions.Items.Clear();
+            foreach (EventAction a in ev.Actions) actions.Items.Add(new ActionRow(a));
+            foreach (ActionRow r in actions.Items) if (r.Action == keep) actions.SelectedItem = r;
+            if (actions.SelectedItem == null && actions.Items.Count > 0) actions.SelectedIndex = actions.Items.Count - 1;
+            if (actions.Items.Count == 0) actionPart.Children.Clear();
+            UpdateMarkers();
+        }
+        actions.SelectionChanged += (_, _) =>
+        {
+            pickedAction = actions.SelectedItem is ActionRow r ? r.Action : null;
+            ShowAction(actionPart, pickedAction, () => { actions.Items.Refresh(); refreshEvents(); });
+        };
+        var kind = new ComboBox { Width = 160 };
+        foreach (EventActionKind k in Enum.GetValues<EventActionKind>()) kind.Items.Add(ActionKindName(k));
+        kind.SelectedIndex = 0;
+        part.Children.Add(Labelled("What happens", actions));
+        var addRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 3) };
+        addRow.Children.Add(kind);
+        kind.Margin = new Thickness(0, 0, 6, 0);
+        addRow.Children.Add(MakeButton("Add", (_, _) =>
+        {
+            var a = new EventAction { Kind = (EventActionKind)Math.Max(0, kind.SelectedIndex), AtPosition = level.MissionAimPoint() };
+            if (a.Kind == EventActionKind.CameraShake) a.Name = "jump_land";
+            ev.Actions.Add(a);
+            pickedAction = a;
+            Changed(); FillActions(); refreshEvents();
+        }));
+        addRow.Children.Add(MakeButton("Remove it", (_, _) =>
+        {
+            if (pickedAction == null) return;
+            ev.Actions.Remove(pickedAction);
+            pickedAction = null;
+            Changed(); FillActions(); refreshEvents();
+        }));
+        part.Children.Add(addRow);
+        part.Children.Add(actionPart);
+        FillActions();
+    }
+
+    void ShowAction(StackPanel part, EventAction? a, Action refresh)
+    {
+        part.Children.Clear();
+        if (a == null) return;
+        part.Children.Add(new TextBlock { Text = ActionKindName(a.Kind), FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 2) });
+
+        if (NameSource(a) is { } source)
+        {
+            IReadOnlyList<string> choices = [];
+            try { choices = level.MissionChoices(source.Function, source.Parameter, source.Name); } catch (Exception) { }
+            var name = new ComboBox { IsEditable = true, ItemsSource = choices, Text = a.Name };
+            name.LostFocus += (_, _) => { if (name.Text.Trim() != a.Name) { a.Name = name.Text.Trim(); Changed(); refresh(); } };
+            name.SelectionChanged += (_, _) => { if (name.SelectedItem is string chosen && chosen != a.Name) { a.Name = chosen; Changed(); refresh(); } };
+            part.Children.Add(Labelled(a.Kind switch
+            {
+                EventActionKind.Explosion => "Explosion",
+                EventActionKind.Effect => "Effect",
+                EventActionKind.Sound => "Sound",
+                EventActionKind.CameraShake => "Shake style",
+                EventActionKind.GiveWeapon => "Weapon",
+                _ => "Music trigger",
+            }, name));
+        }
+
+        if (a.Kind == EventActionKind.Sound)
+        {
+            var everywhere = new CheckBox { Content = "Everywhere (2D), not at a place", IsChecked = a.Everywhere, Margin = new Thickness(0, 3, 0, 3) };
+            everywhere.Click += (_, _) => { a.Everywhere = everywhere.IsChecked == true; Changed(); refresh(); ShowAction(part, a, refresh); };
+            part.Children.Add(everywhere);
+        }
+
+        if (a.HasPlace)
+        {
+            var where = new TextBlock { Text = Where(a.AtPosition), VerticalAlignment = VerticalAlignment.Center };
+            part.Children.Add(Labelled(a.Kind == EventActionKind.Teleport ? "Move to" : "Where", where));
+            part.Children.Add(Buttons(
+                MakeButton("Where the view points", (_, _) =>
+                {
+                    a.AtPosition = level.MissionAimPoint() + (a.Kind == EventActionKind.Teleport ? new Vector3(0, 0.5f, 0) : Vector3.Zero);
+                    where.Text = Where(a.AtPosition); Changed();
+                }),
+                MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { a.AtPosition = p.Position; where.Text = Where(a.AtPosition); Changed(); } })));
+            if (a.Kind == EventActionKind.Teleport)
+                part.Children.Add(Labelled("Facing (degrees)", NumberBox(a.Facing, f => { a.Facing = f; return true; })));
+        }
+
+        switch (a.Kind)
+        {
+            case EventActionKind.CameraShake:
+                part.Children.Add(Labelled("Intensity (0-1)", NumberBox(a.Intensity, v => { if (v is < 0 or > 1) return false; a.Intensity = v; return true; }, refresh)));
+                break;
+            case EventActionKind.Reinforcements:
+                SquadsEditor(part, a.Squads, ObjectiveKind.KillSquads, refresh);
+                part.Children.Add(Note("They spawn where placed and attack the player; the objective doesn't wait for them to die."));
+                break;
+            case EventActionKind.Message:
+            {
+                var text = new TextBox { Text = a.Text };
+                text.LostFocus += (_, _) => { if (text.Text != a.Text) { a.Text = text.Text; Changed(); refresh(); } };
+                part.Children.Add(Labelled("Text", text));
+                part.Children.Add(Labelled("Shows (s)", NumberBox(a.Seconds, t => { if (t < 1) return false; a.Seconds = t; return true; })));
+                break;
+            }
+            case EventActionKind.GiveWeapon:
+                part.Children.Add(Note("The weapon is added to the player's (with the HUD's notice)."));
+                break;
+            case EventActionKind.RemoveObjects:
+            {
+                var gone = new ListBox { MinHeight = 40, MaxHeight = 110 };
+                void FillGone()
+                {
+                    gone.Items.Clear();
+                    foreach (LevelObject g in a.Objects) gone.Items.Add(g);
+                    UpdateMarkers();
+                }
+                FillGone();
+                part.Children.Add(gone);
+                part.Children.Add(Buttons(
+                    MakeButton("Add the picked object", (_, _) =>
+                    {
+                        if (Picked() is not { } p || a.Objects.Any(g => g.Handle == p.Handle)) return;
+                        a.Objects.Add(new LevelObject { Handle = p.Handle, Number = p.Number, Class = p.Class, Label = p.Label, Position = CustomMission.Arr(p.Position) });
+                        Changed(); FillGone(); refresh();
+                    }),
+                    MakeButton("Take it off the list", (_, _) =>
+                    {
+                        if (gone.SelectedItem is LevelObject g) { a.Objects.Remove(g); Changed(); FillGone(); refresh(); }
+                    })));
+                part.Children.Add(Note("A barricade, a door or a piece of a building is deleted; a force field is switched off."));
+                break;
+            }
+            case EventActionKind.Music:
+                part.Children.Add(Note("A trigger of the game's music system, such as the campaign's scripts use."));
+                break;
+        }
+    }
+
+    // ---- Hubs -----------------------------------------------------------------------------------------
+
+    void OnNewHub(object sender, RoutedEventArgs e)
+    {
+        string name = MissionHub.NameFrom(level.MissionLevelName);
+        for (int n = 2; list.Hubs.Any(h => h.Name.Equals(name, StringComparison.OrdinalIgnoreCase)); n++)
+            name = MissionHub.NameFrom($"{level.MissionLevelName}_{n}");
+        var h = new MissionHub { Name = name, Level = level.MissionLevelName, HandleZone = level.MissionHandleZone };
+        h.StartPosition = level.MissionAimPoint() + new Vector3(0, 0.5f, 0);
+        list.Hubs.Add(h);
+        Changed();
+        FillMissionList(h);
+        level.MissionLog($"Missions: hub {h.Name} made on {h.Level}: add mission givers (people who offer this level's missions).");
+    }
+
+    sealed record GiverRow(MissionGiver Giver)
+    {
+        public override string ToString() => $"{Giver.Mission.Replace('_', ' ').ToUpperInvariant()}: {Giver.Squad} at {Where(Giver.AtPosition)}";
+    }
+
+    string DefaultGiverSquad() =>
+        squadNames.FirstOrDefault(n => System.Text.RegularExpressions.Regex.IsMatch(n, "^(red|rf_|gue|civ|ally|res)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        ?? squadNames.FirstOrDefault() ?? "";
+
+    void ShowHub(MissionHub h)
+    {
+        details.Children.Add(Heading("Hub"));
+        details.Children.Add(Note("A level the player walks round between missions: people stand by mission start nodes and offer this level's missions " +
+                                  "(talk to them with the game's \"press\" key; Accept or Cancel in the game's popup). A mission taken here comes back " +
+                                  "here when it's over. The menu's CUSTOM MISSIONS lists the hub first."));
+        var name = new TextBox { Text = h.Name };
+        name.LostFocus += (_, _) =>
+        {
+            string wanted = MissionHub.NameFrom(name.Text);
+            if (wanted == MissionHub.Suffix || wanted == h.Name) { name.Text = h.Name; return; }
+            if (list.Hubs.Any(o => o != h && o.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase)) || list.Missions.Any(o => o.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase)))
+            {
+                MessageBox.Show(this, $"Another hub or mission is named {wanted}.", "Missions");
+                name.Text = h.Name;
+                return;
+            }
+            h.Name = wanted; name.Text = wanted; Changed(); RefreshMissionRow();
+        };
+        details.Children.Add(Labelled("Name", name));
+        details.Children.Add(Note("Ends in _hub (the loader knows hubs by it)."));
+        var description = new TextBox { Text = h.Description };
+        description.LostFocus += (_, _) => { if (description.Text != h.Description) { h.Description = description.Text; Changed(); } };
+        details.Children.Add(Labelled("Description", description));
+
+        details.Children.Add(Heading("Player start"));
+        var startText = new TextBlock { Text = Where(h.StartPosition), VerticalAlignment = VerticalAlignment.Center };
+        details.Children.Add(Labelled("Position", startText));
+        details.Children.Add(Labelled("Facing (degrees)", NumberBox(h.StartFacing, f => { h.StartFacing = f; return true; })));
+        details.Children.Add(Buttons(
+            MakeButton("Where the view points", (_, _) => { h.StartPosition = level.MissionAimPoint() + new Vector3(0, 0.5f, 0); startText.Text = Where(h.StartPosition); Changed(); }),
+            MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { h.StartPosition = p.Position; startText.Text = Where(h.StartPosition); Changed(); } })));
+
+        details.Children.Add(Heading("Mission givers"));
+        var givers = new ListBox { MinHeight = 70, MaxHeight = 160 };
+        var giverPart = new StackPanel();
+        void FillGivers()
+        {
+            MissionGiver? keep = giver;
+            givers.Items.Clear();
+            foreach (MissionGiver g in h.Givers) givers.Items.Add(new GiverRow(g));
+            foreach (GiverRow r in givers.Items) if (r.Giver == keep) givers.SelectedItem = r;
+            if (givers.SelectedItem == null && givers.Items.Count > 0) givers.SelectedIndex = 0;
+            if (givers.Items.Count == 0) { giver = null; giverPart.Children.Clear(); }
+            UpdateMarkers();
+        }
+        givers.SelectionChanged += (_, _) =>
+        {
+            giver = givers.SelectedItem is GiverRow r ? r.Giver : null;
+            ShowGiver(giverPart, h, () => givers.Items.Refresh());
+            UpdateMarkers();
+        };
+        details.Children.Add(givers);
+        details.Children.Add(Buttons(
+            MakeButton("+ Giver where the view points", (_, _) =>
+            {
+                List<CustomMission> here = list.Missions.Where(OnThisLevel).ToList();
+                if (here.Count == 0) { MessageBox.Show(this, "Make a mission on this level first: a giver offers one of this level's missions.", "Missions"); return; }
+                CustomMission offered = here.FirstOrDefault(m => h.Givers.All(g => !g.Mission.Equals(m.Name, StringComparison.OrdinalIgnoreCase))) ?? here[0];
+                var g = new MissionGiver { Mission = offered.Name, Squad = DefaultGiverSquad(), AtPosition = level.MissionAimPoint() };
+                h.Givers.Add(g);
+                giver = g;
+                Changed(); FillGivers(); RefreshMissionRow();
+            }),
+            MakeButton("Remove giver", (_, _) =>
+            {
+                if (giver == null) return;
+                h.Givers.Remove(giver);
+                giver = null;
+                Changed(); FillGivers(); RefreshMissionRow();
+            })));
+        details.Children.Add(giverPart);
+        FillGivers();
+    }
+
+    void ShowGiver(StackPanel part, MissionHub h, Action refresh)
+    {
+        part.Children.Clear();
+        if (giver is not { } g) return;
+        part.Children.Add(Heading("Giver"));
+        var missions = list.Missions.Where(OnThisLevel).Select(m => m.Name).ToList();
+        var mission = new ComboBox { ItemsSource = missions, SelectedItem = missions.FirstOrDefault(n => n.Equals(g.Mission, StringComparison.OrdinalIgnoreCase)) };
+        mission.SelectionChanged += (_, _) => { if (mission.SelectedItem is string chosen && chosen != g.Mission) { g.Mission = chosen; Changed(); refresh(); } };
+        part.Children.Add(Labelled("Offers", mission));
+        part.Children.Add(Note("The mission's description is what the offer says: give it one (it's the mission's Description)."));
+        var person = new ComboBox { IsEditable = true, ItemsSource = squadNames, Text = g.Squad };
+        person.LostFocus += (_, _) => { if (person.Text.Trim() != g.Squad) { g.Squad = person.Text.Trim(); Changed(); refresh(); } };
+        person.SelectionChanged += (_, _) => { if (person.SelectedItem is string chosen && chosen != g.Squad) { g.Squad = chosen; Changed(); refresh(); } };
+        part.Children.Add(Labelled("Person (squad)", person));
+        part.Children.Add(Note("A friendly squad (Red Faction, civilians...): its leader stands here, can't be killed while the hub is on, and waits."));
+        var where = new TextBlock { Text = Where(g.AtPosition), VerticalAlignment = VerticalAlignment.Center };
+        part.Children.Add(Labelled("Stands at", where));
+        part.Children.Add(Labelled("Facing (degrees)", NumberBox(g.Facing, f => { g.Facing = f; UpdateMarkers(); return true; })));
+        part.Children.Add(Buttons(
+            MakeButton("Where the view points", (_, _) => { g.AtPosition = level.MissionAimPoint(); where.Text = Where(g.AtPosition); Changed(); refresh(); }),
+            MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { g.AtPosition = p.Position; where.Text = Where(g.AtPosition); Changed(); refresh(); } })));
+        part.Children.Add(Labelled("Talking distance (m)", NumberBox(g.Radius, r => { if (r < 1) return false; g.Radius = r; return true; })));
+        var prompt = new TextBox { Text = g.Prompt };
+        prompt.LostFocus += (_, _) => { if (prompt.Text != g.Prompt) { g.Prompt = prompt.Text; Changed(); } };
+        part.Children.Add(Labelled("\"Press\" line", prompt));
+        part.Children.Add(Note("The mission start node stands 1.5 m behind them (on the map as the mission's start)."));
+    }
+
     // ---- In the level's view ------------------------------------------------------------------------
 
     /// <summary>The picked mission's places shown in the level's view (the picked objective's brighter); none without one.</summary>
     void UpdateMarkers()
     {
         var markers = new List<MissionMarker>();
+        if (hub is { } hb)
+        {
+            markers.Add(new MissionMarker(hb.StartPosition, 0, MissionMarkerKind.Start, true));
+            foreach (MissionGiver g in hb.Givers)
+            {
+                markers.Add(new MissionMarker(g.AtPosition, 0, MissionMarkerKind.Giver, g == giver));
+                markers.Add(new MissionMarker(g.NodePosition, 0, MissionMarkerKind.StartNode, g == giver));
+                markers.Add(new MissionMarker(g.AtPosition, g.Radius, MissionMarkerKind.EventArea, g == giver));
+            }
+        }
         if (mission is { } m)
         {
             markers.Add(new MissionMarker(m.StartPosition, 0, MissionMarkerKind.Start, true));
@@ -714,6 +1168,17 @@ sealed class MissionBuilder : Window
                 if (o.StartsWhen == ObjectiveStart.WhenPlayerReaches) markers.Add(new MissionMarker(o.StartAreaPosition, o.StartRadius, MissionMarkerKind.StartArea, picked));
                 if (o.Checkpoint) markers.Add(new MissionMarker(o.RespawnPosition, 0, MissionMarkerKind.Respawn, picked));
                 foreach (LevelObject g in o.RemoveWhenDone) markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, picked));
+                foreach (MissionEvent ev in o.Events)
+                {
+                    bool chosen = picked && ev == pickedEvent;
+                    if (ev.When == EventWhen.PlayerReachesArea) markers.Add(new MissionMarker(ev.AreaPosition, ev.Radius, MissionMarkerKind.EventArea, chosen));
+                    foreach (EventAction a in ev.Actions)
+                    {
+                        if (a.HasPlace) markers.Add(new MissionMarker(a.AtPosition, 0, MissionMarkerKind.EventPlace, chosen));
+                        foreach (SquadPlacement q in a.Squads) markers.Add(new MissionMarker(q.At, 0, MissionMarkerKind.Squad, chosen));
+                        foreach (LevelObject g in a.Objects) markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, chosen));
+                    }
+                }
                 switch (o.Kind)
                 {
                     case ObjectiveKind.ReachArea: markers.Add(new MissionMarker(o.AreaPosition, o.Radius, MissionMarkerKind.Area, picked)); break;

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <set>
 #include <vector>
@@ -1194,8 +1195,14 @@ void* __cdecl FirstPackMission() {
 // only its own start nodes find it.
 DWORD g_customMissionKey = 0;
 inline const DWORD* const kMissionPresetKey = rfa::game::At<const DWORD*>(0x12DF308);
+// A mission of our pack (a row of its sp_levels): a hub's start nodes name them.
+bool IsOurPackMission(const char* name) {
+    for (int i = 0, n = SpLevelCount(); i < n; ++i)
+        if (const SpLevel* level = SpLevelAt(i); level && level->pack == kRfaPack && _stricmp(level->mission, name) == 0) return true;
+    return false;
+}
 void* __cdecl FindMissionForStartNode(const char* name) {
-    if (g_customMissionKey && *kMissionPresetKey == g_customMissionKey && name && MissionNameKey(name) != g_customMissionKey) {
+    if (g_customMissionKey && *kMissionPresetKey == g_customMissionKey && name && MissionNameKey(name) != g_customMissionKey && !IsOurPackMission(name)) {
         rfa::Log("Custom missions: the world's start node for %s is left out (the level's mission is ours)", name);
         return nullptr;
     }
@@ -1281,10 +1288,120 @@ inline const auto PushScreen = rfa::game::At<void(__fastcall*)(void* stack, void
 constexpr int kFailureBackdropScreen = 0x15, kFailureScreen = 0x18;
 // Any other failure of ours (the editor's time limits and mission areas) opens the same screen with MISSION FAILED, for
 // the same reason: a pack's mode opens none, and the mission ends to black.
+// Hubs (the editor's MissionHub: a mission named <name>_hub). A hub is played as a mission of its own; its mission
+// givers offer their missions, on the same level, through sf_mf_mission_failure("?<mission>") (HubLayer): not a
+// failure but an offer. The loader opens the game's popup (rf4_popup_create, as the pause menu asks "quit?") with the
+// mission's description and Accept / Cancel; its answer comes back as rfa_custom_missions_accept(true / false).
+// Accepted, the hub ends as sf_mission_terminate ends a mission (0x504B70) and, once no mission is on (active and
+// requested -1, checked each frame in the mission system's update, 0x503DE0), the mission is asked for (0x5047E0: the
+// index, from its start). A mission played from a hub, over (complete or failed: our missions end with
+// sf_mf_mission_failure), brings the hub back the same way instead of the mission-over screen. The hub and the
+// mission fade in as they start (their scripts' sf_hud_fade_in), as terminate fades out.
+std::string g_hubMission;      // the hub this stay in the packs' mode began on, or ""
+std::string g_offeredMission;  // the mission the popup is offering
+std::string g_offerToShow;     // the offer to open at the next update, or "" (see ShowOffer)
+DWORD g_offerShownAt = 0;
+int g_pendingMission = -1;     // the mission to start once none is on, or -1
+std::string g_pendingName;
+rfa::game::lua_State* g_uiLua = nullptr;  // the menus' and HUD's Lua (where RegisterLuaFunctions put ours)
+inline const auto TerminateMission = rfa::game::At<void(__cdecl*)()>(0x504B70);
+inline const auto RequestMission = rfa::game::At<void(__cdecl*)(int index, int checkpoint, bool flag)>(0x5047E0);
+inline const int* const kActiveMission = rfa::game::At<const int*>(0x10F80C8);
+inline const int* const kRequestedMission = rfa::game::At<const int*>(0x10F80CC);
+constexpr DWORD kMissionUpdate = 0x503DE0;
+constexpr size_t kMissionUpdatePrologue = 6;  // push ebp / mov ebp,esp / sub esp,18h
+using MissionUpdateFn = void(__cdecl*)();
+MissionUpdateFn g_missionUpdate;
+
+bool IsHubName(const char* name) {
+    const size_t n = name ? strlen(name) : 0;
+    return n > 4 && _stricmp(name + n - 4, "_hub") == 0;
+}
+
+// Ends the mission on and starts another once it has ended.
+void SwitchToMission(const std::string& name) {
+    const int index = MissionIndex(name.c_str());
+    if (index < 0) {
+        rfa::Log("Custom missions: mission %s isn't in the missions tables; staying", name.c_str());
+        return;
+    }
+    g_pendingMission = index;
+    g_pendingName = name;
+    rfa::Log("Custom missions: ending %s for %s", g_customMissionName, name.c_str());
+    TerminateMission();
+}
+
+void ShowOffer();
+void __cdecl MissionUpdateHook() {
+    if (!g_offerToShow.empty()) ShowOffer();
+    if (g_pendingMission >= 0 && *kActiveMission == -1 && *kRequestedMission == -1) {
+        const int index = g_pendingMission;
+        g_pendingMission = -1;
+        g_customMissionKey = MissionNameKey(g_pendingName.c_str());
+        MissionPreset(g_customMissionKey);
+        strncpy_s(g_customMissionName, g_pendingName.c_str(), _TRUNCATE);
+        g_customMissionWon.clear();
+        g_customMissionFailed = false;
+        g_customMissionFailLine.clear();
+        rfa::Log("Custom missions: starting %s (index %d)", g_customMissionName, index);
+        RequestMission(index, -1, false);
+    }
+    g_missionUpdate();
+}
+
+// A giver's offer: the game's popup, its body the mission's description string. The script function that asks
+// (sf_mf_mission_failure, mid-way through the handler's step) only notes it; the popup is opened at the start of the
+// next mission-system update (MissionUpdateHook, the main loop's thread), through the game's own vint_lua console
+// command (0xC7BDB0), as rfa_qol's live analysis runs Lua. (Calling Lua directly from the hook crashed: the address
+// taken for lua_pcall, 0xD90FC0, was never checked and isn't it.)
+inline const auto RunConsoleCommand = rfa::game::At<int(__cdecl*)(const char* format, ...)>(0xC7BDB0);
+
+void OfferMission(const char* mission) {
+    if (!mission || !mission[0] || MissionIndex(mission) < 0) {
+        rfa::Log("Custom missions: a giver offered %s, which isn't in the missions tables", mission ? mission : "?");
+        return;
+    }
+    if (g_offeredMission == mission && GetTickCount() - g_offerShownAt < 3000) return;  // held: one popup
+    g_offerToShow = mission;
+}
+
+void ShowOffer() {
+    const std::string mission = g_offerToShow;
+    g_offerToShow.clear();
+    g_offeredMission = mission;
+    g_offerShownAt = GetTickCount();
+    std::string tag = "RFA_";
+    for (char c : mission) tag += static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    tag += "_DESC";
+    // Single quotes only: the console line wraps the code in double quotes.
+    const std::string code =
+        "function rfa_custom_missions_offer_return(value) "
+        "if rfa_custom_missions_accept ~= nil then rfa_custom_missions_accept(value == 1) end end "
+        "rf4_popup_create('" + tag + "', 'rfa_custom_missions_offer_return', {'MENU_ACCEPT', 'MENU_CANCEL'}, 2)";
+    const std::string line = "vint_lua \"" + code + "\"";
+    const int result = RunConsoleCommand("%s", line.c_str());
+    rfa::Log("Custom missions: %s offered (vint_lua %d)", mission.c_str(), result);
+}
+
 void __cdecl MissionFailureHook(void* call, void* owner, void* args) {
     bool ours = false;
     if (call && OursPlaying()) {
         const char* reason = ScriptArgument(call, nullptr, 0, args, owner);
+        if (reason && reason[0] == '!') {  // a giver's mission taken (HubLayer): the hub ends and it starts
+            rfa::Log("Custom missions: %s accepted at %s", reason + 1, g_customMissionName);
+            SwitchToMission(reason + 1);
+            return;
+        }
+        if (reason && reason[0] == '?') {  // an offer through the game's popup (not used: "document not found" in play)
+            OfferMission(reason + 1);
+            return;
+        }
+        if (!g_hubMission.empty() && _stricmp(g_customMissionName, g_hubMission.c_str()) != 0) {  // played from a hub
+            rfa::Log("Custom missions: %s %s; back to the hub %s", g_customMissionName,
+                     reason && _stricmp(reason, kMissionCompleteReason) == 0 ? "complete" : "failed", g_hubMission.c_str());
+            SwitchToMission(g_hubMission);
+            return;
+        }
         ours = true;
         g_customMissionWon = g_customMissionName;
         for (char& c : g_customMissionWon) c = c == '_' ? ' ' : static_cast<char>(toupper(static_cast<unsigned char>(c)));
@@ -1354,6 +1471,11 @@ void __cdecl LoadSpLevel(SpLevel* level) {
     g_customMissionFailed = false;
     g_customMissionFailLine.clear();
     strncpy_s(g_customMissionName, level->mission, _TRUNCATE);
+    g_hubMission = level->pack == kRfaPack && IsHubName(level->mission) ? level->mission : "";
+    g_pendingMission = -1;
+    g_offeredMission.clear();
+    g_offerToShow.clear();
+    if (!g_hubMission.empty()) rfa::Log("Custom missions: %s is a hub: its givers' missions start from it and come back to it", level->mission);
     MissionPreset(key);
     SetLevelMissionPreset(kLevelLoader, nullptr, key);
     char zone[64];
@@ -1446,6 +1568,7 @@ void InstallCustomMissions() {
     }
     g_missionFailure = reinterpret_cast<MissionFailureFn>(rfa::HookFunction(kMissionFailure, kMissionFailurePrologue, reinterpret_cast<const void*>(&MissionFailureHook)));
     g_makeSquad = reinterpret_cast<MakeSquadFn>(rfa::HookFunction(kMakeSquad, 7, reinterpret_cast<const void*>(&MakeSquadHook)));
+    g_missionUpdate = reinterpret_cast<MissionUpdateFn>(rfa::HookFunction(kMissionUpdate, kMissionUpdatePrologue, reinterpret_cast<const void*>(&MissionUpdateHook)));
     BYTE mount[5];  // call 0x6B40D0 (the level's archives)  ->  call MountLevelArchivesHook
     MakeCall(mount, 0x6C971C, reinterpret_cast<const void*>(&MountLevelArchivesHook));
     if (!PatchIfAs(0x6C971C, {0xE8, 0xAF, 0xA9, 0xFE, 0xFF}, mount, sizeof(mount), "the level's archives"))
@@ -1492,16 +1615,34 @@ int __cdecl LuaCustomMissionsActive(lua_State* L) {
     rfa::game::lua_pushboolean(L, g_customMenuActive);
     return 1;
 }
-// Our pack's sp_levels rows, in the table's order: the n-th's index in the game's list (all packs'), or -1.
+// The missions the pack's hubs offer (build\dlc07\pc\cache\dlc07_hub_missions.txt, one name a line, written by the
+// editor's Build pack): played from their hub, so not rows of the menu. Read again each time the menu counts its rows.
+std::vector<std::string> g_hubContained;
+void ReadHubContained() {
+    g_hubContained.clear();
+    std::ifstream file(RfaPackFolder() + L"\\dlc07_hub_missions.txt");
+    for (std::string line; std::getline(file, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) g_hubContained.push_back(line);
+    }
+}
+bool InAHub(const char* mission) {
+    for (const std::string& name : g_hubContained)
+        if (mission && _stricmp(name.c_str(), mission) == 0) return true;
+    return false;
+}
+// Our pack's sp_levels rows the menu lists, in the table's order (a hub's missions left out): the n-th's index in
+// the game's list (all packs'), or -1.
 int CustomLevelIndex(int n) {
     for (int i = 0, count = SpLevelCount(); i < count; ++i) {
         const SpLevel* level = SpLevelAt(i);
-        if (level && level->pack == kRfaPack && n-- == 0) return i;
+        if (level && level->pack == kRfaPack && !InAHub(level->mission) && n-- == 0) return i;
     }
     return -1;
 }
-// rfa_custom_missions_count() -> how many missions our pack has.
+// rfa_custom_missions_count() -> how many missions our pack's menu lists.
 int __cdecl LuaCustomMissionsCount(lua_State* L) {
+    ReadHubContained();
     int n = 0;
     while (CustomLevelIndex(n) >= 0) ++n;
     rfa::game::lua_pushnumber(L, n);
@@ -1538,6 +1679,17 @@ int __cdecl LuaCustomMissionsChoose(lua_State* L) {
 }
 
 // rfa_custom_mission_won() -> the label of the mission of ours just completed ("RFA TEST"), or nil (ui_failure.lua).
+// rfa_custom_missions_accept(accepted): the answer to a hub giver's offer (see OfferMission).
+int __cdecl LuaCustomMissionsAccept(lua_State* L) {
+    const bool accepted = rfa::game::lua_gettop(L) >= 1 && rfa::game::lua_toboolean(L, 1) != 0;
+    const std::string mission = g_offeredMission;
+    g_offeredMission.clear();
+    if (mission.empty()) return 0;
+    rfa::Log("Custom missions: %s %s", mission.c_str(), accepted ? "accepted" : "declined");
+    if (accepted) SwitchToMission(mission);
+    return 0;
+}
+
 // rfa_custom_mission_won(): the mission's label once one of ours is over (nil before), whether it failed, and the
 // screen's line (the label, or why it failed).
 int __cdecl LuaCustomMissionWon(lua_State* L) {
@@ -2310,6 +2462,8 @@ void __cdecl RegisterLuaFunctions(lua_State* L) {
     lua_register(L, "rfa_custom_missions_choose", LuaCustomMissionsChoose);
     lua_register(L, "rfa_custom_mission_won", LuaCustomMissionWon);
     lua_register(L, "rfa_custom_missions_leave", LuaCustomMissionsLeave);
+    lua_register(L, "rfa_custom_missions_accept", LuaCustomMissionsAccept);
+    g_uiLua = L;
     lua_register(L, "rfa_level_editor_ready", LuaLevelEditorReady);
     lua_register(L, "rfa_load_ui_pack", LuaLoadUiPack);
     lua_register(L, "rfa_processing_popup", LuaProcessingPopup);

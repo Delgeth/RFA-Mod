@@ -37,6 +37,9 @@ public partial class LevelEditor : IMissionLevel
 
     void IMissionLevel.MissionLog(string line) => context.Log(line);
 
+    IReadOnlyList<string> IMissionLevel.MissionChoices(string function, int parameter, string parameterName) =>
+        context.Assets.ScriptTextChoices(function, parameter, parameterName);
+
     // ---- The mission builder's places in the view: posts for points (the start, squads, a closet, a target), see-through
     // rings for spheres (an area to reach, the mission's area); the picked objective's brighter.
     ModelVisual3D? missionContent;
@@ -62,6 +65,10 @@ public partial class LevelEditor : IMissionLevel
                 MissionMarkerKind.StartArea => Color.FromRgb(60, 220, 220),
                 MissionMarkerKind.Respawn => Color.FromRgb(150, 240, 150),
                 MissionMarkerKind.Removed => Color.FromRgb(160, 160, 160),
+                MissionMarkerKind.EventArea => Color.FromRgb(240, 120, 200),
+                MissionMarkerKind.EventPlace => Color.FromRgb(255, 240, 120),
+                MissionMarkerKind.Giver => Color.FromRgb(90, 200, 255),
+                MissionMarkerKind.StartNode => Color.FromRgb(255, 255, 255),
                 _ => Color.FromRgb(80, 150, 240),
             };
             byte alpha = marker.Picked ? (byte)230 : (byte)110;
@@ -76,7 +83,7 @@ public partial class LevelEditor : IMissionLevel
             }
             else
             {
-                float tall = marker.Kind is MissionMarkerKind.Start or MissionMarkerKind.Closet or MissionMarkerKind.Respawn ? 3 : marker.Kind == MissionMarkerKind.Target ? 6 : 2.2f;
+                float tall = marker.Kind is MissionMarkerKind.Start or MissionMarkerKind.Closet or MissionMarkerKind.Respawn or MissionMarkerKind.Giver ? 3 : marker.Kind == MissionMarkerKind.Target ? 6 : 2.2f;
                 drawn.Children.Add(Post(at, marker.Kind == MissionMarkerKind.Closet ? 0.8f : 0.4f, tall, Look(colour, alpha)));
             }
         }

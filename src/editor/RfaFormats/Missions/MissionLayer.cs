@@ -55,6 +55,9 @@ public static class MissionLayer
     public static string LeaveAreaId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_LEAVE";
     /// <summary>An objective's briefing (a help message before it starts).</summary>
     public static string BriefingId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_BRIEF";
+    /// <summary>A scripted event's message (objective, event, action: each from 0).</summary>
+    public static string EventMessageId(CustomMission mission, int objective, int ev, int action) =>
+        $"RFA_{mission.Name.ToUpperInvariant()}_{objective + 1}_E{ev + 1}_{action + 1}";
 
     /// <summary>How many checkpoints the mission has (its start counts as one): its missions row's Checkpoints.</summary>
     public static int CheckpointCount(CustomMission m) => 1 + m.Objectives.Take(Math.Max(0, m.Objectives.Count - 1)).Count(o => o.Checkpoint);
@@ -72,6 +75,11 @@ public static class MissionLayer
         if (m.AreaOn) yield return (LeaveAreaId(m), "Return to the mission area");
         for (int i = 0; i < m.Objectives.Count; i++)
             if (m.Objectives[i].Briefing.Trim().Length > 0) yield return (BriefingId(m, i), m.Objectives[i].Briefing.Trim());
+        for (int i = 0; i < m.Objectives.Count; i++)
+            for (int e = 0; e < m.Objectives[i].Events.Count; e++)
+                for (int a = 0; a < m.Objectives[i].Events[e].Actions.Count; a++)
+                    if (m.Objectives[i].Events[e].Actions[a] is { Kind: EventActionKind.Message } message)
+                        yield return (EventMessageId(m, i, e, a), message.Text.Trim());
     }
 
     /// <summary>
@@ -82,13 +90,19 @@ public static class MissionLayer
     /// doesn't (ruin01, an editor level), and its zone sits where its objects' handles say (the first byte: column ×
     /// 16 + row, 0x88 for the game's own single-zone levels): ruin01_08_08_129.
     /// </summary>
-    public static string LayerName(CustomMission mission, int layer)
+    public static string LayerName(CustomMission mission, int layer) => LayerName(mission.Level, mission.HandleZone, layer);
+
+    public static string LayerName(string levelName, byte handleZone, int layer)
     {
-        string level = mission.Level.ToLowerInvariant();
+        string level = levelName.ToLowerInvariant();
         if (System.Text.RegularExpressions.Regex.IsMatch(level, @"_\d\d_\d\d$")) return $"{level}_{layer}";
-        int place = mission.HandleZone == 0 ? 0x88 : mission.HandleZone;
+        int place = handleZone == 0 ? 0x88 : handleZone;
         return $"{level}_{place >> 4:00}_{place & 0xF:00}_{layer}";
     }
+
+    /// <summary>The lines shown when a mission played from a hub is over (the hub comes back after it).</summary>
+    public const string HubCompleteId = "RFA_HUB_MISSION_COMPLETE", HubFailedId = "RFA_HUB_MISSION_FAILED";
+    public static readonly (string Id, string Text)[] HubStrings = [(HubCompleteId, "Mission complete"), (HubFailedId, "Mission failed")];
 
     /// <summary>What the layer holds for one objective.</summary>
     sealed class Parts
@@ -98,6 +112,9 @@ public static class MissionLayer
         public ZoneObject? StartTrigger, StartMarker;  // the area that starts it
         public string? Array;
         public int Checkpoint;                          // its checkpoint's index once done (1, 2, ...), or 0
+        public readonly Dictionary<MissionEvent, ZoneObject> EventTriggers = [];             // events on reaching an area
+        public readonly Dictionary<EventAction, ZoneObject> ActionPlaces = [];               // a dummy where an action happens
+        public readonly Dictionary<EventAction, List<ZoneObject>> ActionNodes = [];          // reinforcements' spawn nodes
     }
 
     /// <summary>The layer's zone file.</summary>
@@ -188,6 +205,24 @@ public static class MissionLayer
         }
         ZoneObject? areaTrigger = mission.AreaOn ? Trigger(zone, NewHandle(), mission.AreaPosition, mission.AreaRadius) : null;
 
+        // The scripted events' objects: the areas that set them off, a dummy where each of their actions happens (an
+        // explosion, an effect, a sound, a teleport: the script names a place by an object's position), reinforcements'
+        // spawn nodes.
+        for (int i = 0; i < mission.Objectives.Count; i++)
+            foreach (MissionEvent ev in mission.Objectives[i].Events)
+            {
+                if (ev.When == EventWhen.PlayerReachesArea) parts[i].EventTriggers[ev] = Trigger(zone, NewHandle(), ev.AreaPosition, ev.Radius);
+                foreach (EventAction action in ev.Actions)
+                {
+                    if (action.HasPlace)
+                        parts[i].ActionPlaces[action] = Add(zone, "object_dummy", NewHandle(), action.AtPosition, 0.5f,
+                                                            [Text("dummy_type", "None"), Place(action.AtPosition, action.Facing)]);
+                    if (action.Kind == EventActionKind.Reinforcements)
+                        parts[i].ActionNodes[action] = action.Squads
+                            .Select(q => Add(zone, "object_squad_spawn_node", NewHandle(), q.At, 0.5f, SquadNode(q, closet: false))).ToList();
+                }
+            }
+
         // The script, on a dummy at the start
         ZoneObject owner = Add(zone, "object_dummy", NewHandle(), start, 0.5f, [Text("dummy_type", "None"), Place(start, 0)]);
         LogicScript script = Script(mission, parts, areaTrigger, owner.Handle);
@@ -203,11 +238,11 @@ public static class MissionLayer
         return zone.ToBytes();
     }
 
-    static ZoneObject Add(ZoneFile zone, string cls, uint handle, Vector3 at, float half, IReadOnlyList<NewProperty> properties) =>
+    internal static ZoneObject Add(ZoneFile zone, string cls, uint handle, Vector3 at, float half, IReadOnlyList<NewProperty> properties) =>
         zone.AddNew(NameHashes.ClassHash(cls), handle, properties, at - new Vector3(half), at + new Vector3(half));
 
     /// <summary>A trigger_region sphere, as the campaign's mission layers have them.</summary>
-    static ZoneObject Trigger(ZoneFile zone, uint handle, Vector3 at, float r)
+    internal static ZoneObject Trigger(ZoneFile zone, uint handle, Vector3 at, float r)
     {
         byte[] box = new byte[24];
         for (int i = 0; i < 3; i++)
@@ -231,7 +266,7 @@ public static class MissionLayer
     /// A squad spawn node, as Path to War's (its "Move Attack" orders made "Standard", see the class); a monster
     /// closet's as the campaign's ("Immediate Attack", the player known, leash High).
     /// </summary>
-    static NewProperty[] SquadNode(SquadPlacement squad, bool closet) =>
+    internal static NewProperty[] SquadNode(SquadPlacement squad, bool closet) =>
     [
         Text("squad_def", squad.Squad.Trim()),
         Text("special_anim_state", "Default"),
@@ -252,13 +287,13 @@ public static class MissionLayer
         Text("leash_distance", closet ? "High" : "None"),
     ];
 
-    static NewProperty Text(string name, string text) =>
+    internal static NewProperty Text(string name, string text) =>
         new(ZoneProperty.TextType, NameHashes.PropertyHash(name), [.. Encoding.Latin1.GetBytes(text), 0]);
 
-    static NewProperty Value(string name, byte[] value) => new(ZoneProperty.ValueType, NameHashes.PropertyHash(name), value);
+    internal static NewProperty Value(string name, byte[] value) => new(ZoneProperty.ValueType, NameHashes.PropertyHash(name), value);
 
     /// <summary>"oP": where, then the rotation's rows (right, up, forward), turned around the up axis by degrees.</summary>
-    static NewProperty Place(Vector3 at, float facingDegrees)
+    internal static NewProperty Place(Vector3 at, float facingDegrees)
     {
         float a = facingDegrees * MathF.PI / 180, s = MathF.Sin(a), c = MathF.Cos(a);
         float[] values = [at.X, at.Y, at.Z, c, 0, -s, 0, 1, 0, s, 0, c];
@@ -269,30 +304,30 @@ public static class MissionLayer
 
     // ---- The script ----------------------------------------------------------------------------------
 
-    static LogicValue Obj(ZoneObject o) => new() { Type = LogicValueType.Object, Handle = o.Handle, HandleNumber = (int)o.Number };
-    static LogicValue Obj(uint handle, uint number) => new() { Type = LogicValueType.Object, Handle = handle, HandleNumber = (int)number };
-    static LogicValue Ms(float seconds) => LogicValue.OfWhole((int)MathF.Round(seconds * 1000));
+    internal static LogicValue Obj(ZoneObject o) => new() { Type = LogicValueType.Object, Handle = o.Handle, HandleNumber = (int)o.Number };
+    internal static LogicValue Obj(uint handle, uint number) => new() { Type = LogicValueType.Object, Handle = handle, HandleNumber = (int)number };
+    internal static LogicValue Ms(float seconds) => LogicValue.OfWhole((int)MathF.Round(seconds * 1000));
 
-    static LogicCall Act(string function, params LogicValue[] args)
+    internal static LogicCall Act(string function, params LogicValue[] args)
     {
         LogicCall call = LogicCall.NewAction(function);
         call.Arguments.AddRange(args);
         return call;
     }
 
-    static LogicCondition Test(string function, params LogicValue[] args)
+    internal static LogicCondition Test(string function, params LogicValue[] args)
     {
         LogicCall call = LogicCall.NewTest(function);
         call.Arguments.AddRange(args);
         return LogicCondition.Test(call);
     }
 
-    static LogicCondition Not(LogicCondition c) { c.Kind = LogicConditionKind.NotTest; return c; }
+    internal static LogicCondition Not(LogicCondition c) { c.Kind = LogicConditionKind.NotTest; return c; }
 
     static LogicCondition Join(LogicConditionKind kind, IReadOnlyList<LogicCondition> parts) =>
         parts.Count == 1 ? parts[0] : new LogicCondition { Kind = kind, Left = parts[0], Right = Join(kind, parts.Skip(1).ToList()) };
 
-    static void Edge(LogicState from, LogicState to, LogicCondition condition, float wait = 0)
+    internal static void Edge(LogicState from, LogicState to, LogicCondition condition, float wait = 0)
     {
         LogicEdge edge = LogicObject.NewEdge(from, to);
         edge.Condition = condition;
@@ -303,6 +338,7 @@ public static class MissionLayer
     static LogicScript Script(CustomMission mission, List<Parts> parts, ZoneObject? areaTrigger, uint owner)
     {
         var script = new LogicScript { Owner = owner };
+        var eventMachines = new List<LogicObject>();
         var machine = LogicObject.NewStateMachine(MachineName);
         script.Objects.Add(machine);
         LogicState start = machine.States[0];
@@ -345,7 +381,12 @@ public static class MissionLayer
         }
         LogicState done = machine.AddState("Done");
         done.OnEnter.Add(Act("sf_of_remove_all_highlights"));
+        done.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(HubCompleteId)));  // (played from a hub: shown as it comes back)
         done.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(CompleteReason)));
+        // From a hub the mission starts with the screen faded out (the hub ended with the mission's terminate) and the
+        // giver's "press X" line up: both put right.
+        start.OnEnter.Add(Act("sf_hud_fade_in", LogicValue.OfNumber(1)));
+        start.OnEnter.Add(Act("sf_pf_show_use_message", LogicValue.OfBoolean(false)));
         LogicState? failed = null;
         LogicState Failed()
         {
@@ -353,6 +394,7 @@ public static class MissionLayer
             failed = machine.AddState("Failed");
             failed.OnEnter.Add(Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), LogicValue.OfText(TimeLimitId(mission))));
             failed.OnEnter.Add(Act("sf_of_remove_all_highlights"));
+            failed.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(HubFailedId)));
             failed.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(FailedTimeReason)));
             return failed;
         }
@@ -389,6 +431,20 @@ public static class MissionLayer
                     ? Act("sf_ff_activate_force_field", Obj(gone.Handle, gone.Number), LogicValue.OfBoolean(false))
                     : Act("sf_of_delete_object", Obj(gone.Handle, gone.Number)));
             if (p.Checkpoint > 0) end.OnEnter.Add(Act("sf_mf_checkpoint_save_index", LogicValue.OfWhole(p.Checkpoint)));
+
+            // Its scripted events, each a state machine of its own beside the mission's: the objective tells them it has
+            // started and that it is done with two of the script's variables (sf_vf_set_boolean into the variable,
+            // ec_variable_boolean on it, as the campaign's scripts pass word between their machines).
+            if (objective.Events.Count > 0)
+            {
+                int started = script.Variables.Count, finished = started + 1;
+                script.Variables.Add(new LogicValue { Name = $"Started{i + 1}", Type = LogicValueType.Boolean });
+                script.Variables.Add(new LogicValue { Name = $"Done{i + 1}", Type = LogicValueType.Boolean });
+                begin.OnEnter.Insert(0, SetVariable(started, true));
+                end.OnEnter.Insert(0, SetVariable(finished, true));
+                for (int e = 0; e < objective.Events.Count; e++)
+                    eventMachines.Add(EventMachine(mission, i, e, objective.Events[e], p, started, finished));
+            }
 
             LogicCondition Killed() => Join(LogicConditionKind.Or, p.Nodes.Select(n => Test("ec_gem_squad_killed", Obj(n))).ToList());
 
@@ -510,7 +566,112 @@ public static class MissionLayer
         machine.SetFirstState(0);
 
         if (areaTrigger != null) script.Objects.Add(AreaMachine(mission, areaTrigger));
+        script.Objects.AddRange(eventMachines);
         return script;
+    }
+
+    static LogicCall SetVariable(int index, bool value)
+    {
+        LogicCall call = Act("sf_vf_set_boolean", LogicValue.OfBoolean(value));
+        call.Result = index;
+        return call;
+    }
+
+    /// <summary>An object's position, as an argument (a vector naming the object).</summary>
+    static LogicValue PositionOf(ZoneObject o) => new() { Type = LogicValueType.Vector, Form = 1, Handle = o.Handle, HandleNumber = (int)o.Number };
+
+    /// <summary>
+    /// A scripted event's state machine: waiting for its objective (its "started" variable; "done" for the end), then,
+    /// for a wait or an area, armed until then (called off if the objective is done first), then its actions all at
+    /// once; a message is taken off the HUD after its seconds. Each event happens once.
+    /// </summary>
+    static LogicObject EventMachine(CustomMission mission, int objective, int index, MissionEvent ev, Parts p, int started, int finished)
+    {
+        var machine = LogicObject.NewStateMachine($"RFA_O{objective + 1}_Event{index + 1}");
+        LogicState wait = machine.States[0];
+        wait.Name = new FixedText("Wait");
+        LogicState fire = machine.AddState("Happen");
+        LogicState over = machine.AddState("Over");
+        LogicCondition Var(int v) => Test("ec_variable_boolean", LogicValue.OfVariable(v));
+
+        switch (ev.When)
+        {
+            case EventWhen.ObjectiveStarts:
+                Edge(wait, fire, Var(started));
+                break;
+            case EventWhen.ObjectiveDone:
+                Edge(wait, fire, Var(finished));
+                break;
+            default:
+            {
+                LogicState armed = machine.AddState("Armed");
+                Edge(wait, armed, Var(started));
+                if (ev.When == EventWhen.AfterSeconds) Edge(armed, fire, Test("ec_always_true"), ev.Seconds);
+                else Edge(armed, fire, Test("ec_object_in_trigger", LogicValue.OfPlayer(), Obj(p.EventTriggers[ev])));
+                Edge(armed, over, Var(finished));
+                break;
+            }
+        }
+
+        float messageSeconds = 0;
+        for (int a = 0; a < ev.Actions.Count; a++)
+        {
+            EventAction action = ev.Actions[a];
+            LogicValue name() => LogicValue.OfText(action.Name.Trim());
+            switch (action.Kind)
+            {
+                case EventActionKind.Explosion:
+                    fire.OnEnter.Add(Act("sf_pf_create_explosion", PositionOf(p.ActionPlaces[action]), name()));
+                    break;
+                case EventActionKind.Effect:
+                    fire.OnEnter.Add(Act("sf_ef_play_effect", name(), PositionOf(p.ActionPlaces[action])));
+                    break;
+                case EventActionKind.Sound:
+                    fire.OnEnter.Add(action.Everywhere
+                        ? Act("sf_audio_play_2D", name())
+                        : Act("sf_audio_play_3D_emitted", name(), PositionOf(p.ActionPlaces[action])));
+                    break;
+                case EventActionKind.CameraShake:
+                    fire.OnEnter.Add(Act("sf_cf_shake_camera", name(), LogicValue.OfNumber(action.Intensity)));
+                    break;
+                case EventActionKind.Reinforcements:
+                    foreach (ZoneObject node in p.ActionNodes[action]) fire.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
+                    foreach (ZoneObject node in p.ActionNodes[action])
+                        fire.OnEnter.Add(Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer()));
+                    break;
+                case EventActionKind.Message:
+                    fire.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(EventMessageId(mission, objective, index, a))));
+                    messageSeconds = Math.Max(messageSeconds, action.Seconds);
+                    break;
+                case EventActionKind.GiveWeapon:
+                    fire.OnEnter.Add(Act("sf_pf_give_player_weapon", name(), LogicValue.OfBoolean(true)));
+                    break;
+                case EventActionKind.Teleport:
+                    fire.OnEnter.Add(Act("sf_char_teleport", LogicValue.OfPlayer(), Obj(p.ActionPlaces[action])));
+                    break;
+                case EventActionKind.RemoveObjects:
+                    foreach (LevelObject gone in action.Objects)
+                        fire.OnEnter.Add(gone.Class.Equals("object_force_field", StringComparison.OrdinalIgnoreCase)
+                            ? Act("sf_ff_activate_force_field", Obj(gone.Handle, gone.Number), LogicValue.OfBoolean(false))
+                            : Act("sf_of_delete_object", Obj(gone.Handle, gone.Number)));
+                    break;
+                case EventActionKind.Music:
+                    fire.OnEnter.Add(Act("sf_audio_activate_music_trigger", name()));
+                    break;
+            }
+        }
+        if (messageSeconds > 0)
+        {
+            LogicState clear = machine.AddState("Clear");
+            clear.OnEnter.Add(Act("sf_hf_remove_help_message"));
+            Edge(fire, clear, Test("ec_always_true"), messageSeconds);
+            Edge(clear, over, Test("ec_always_true"));
+        }
+        else Edge(fire, over, Test("ec_always_true"));
+        int x = 70;
+        foreach (LogicState st in machine.States) { st.X = x; st.Y = 80; x += 170; }
+        machine.SetFirstState(0);
+        return machine;
     }
 
     /// <summary>
@@ -532,6 +693,7 @@ public static class MissionLayer
         outside.OnEnter.Add(Act("sf_gf_hud_set_countdown", Ms(mission.LeaveSeconds), message()));
         back.OnEnter.Add(Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), message()));
         failed.OnEnter.Add(Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), message()));
+        failed.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(HubFailedId)));
         failed.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(FailedAreaReason)));
 
         Edge(inside, outside, Not(InArea()), 0.5f);
