@@ -96,6 +96,8 @@ local Rfa_main_menu = {
 		section = "MainMenu", key = "ContinueAtTop", default = 1},
 	{type = TYPE_TOGGLE, label = "Red Faction: Guerrilla", options = {"MENU_ENABLED", "MENU_DISABLED"}, current_value = 1,
 		section = "MainMenu", key = "ShowGuerrilla", default = 1},
+	{type = TYPE_TOGGLE, label = "Custom missions", options = {"MENU_ENABLED", "MENU_DISABLED"}, current_value = 1, -- [RFA]
+		section = "MainMenu", key = "ShowCustomMissions", default = 1}, -- [RFA]
 	{type = TYPE_TOGGLE, label = "Level editor", options = {"MENU_ENABLED", "MENU_DISABLED"}, current_value = 1,
 		section = "MainMenu", key = "ShowLevelEditor", default = 1},
 	{type = TYPE_TOGGLE, label = "Descriptions", options = {"MENU_ENABLED", "MENU_DISABLED"}, current_value = 1,

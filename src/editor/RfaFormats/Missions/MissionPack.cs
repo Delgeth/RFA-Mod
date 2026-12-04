@@ -1,0 +1,334 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using RfaFormats.Levels;
+
+namespace RfaFormats.Missions;
+
+/// <summary>
+/// Writes RFA-Mod's custom missions pack (pack 7: build\dlc07\pc\cache, which the loader has the game take as a DLC
+/// pack, and the main menu's CUSTOM MISSIONS starts) from the custom missions, with Path to War's pack
+/// (build\dlc04\pc\cache) as the template for its tables:
+/// <list type="bullet">
+/// <item>dlcp07_misc.vpp_pc: Path to War's tables renamed dlc07_. Most are emptied (the pack has no DLC content of its
+///   own); squads, spawn_resource, mission_objectives, text, the audio tables and voice tables keep their entries (the
+///   game needs some there). Added: a sp_levels row per mission (the menu's rows, in order), a missions row, a layer
+///   definition, a spawn resource (the people its squads need, with Path to War's last mission's), its objectives'
+///   rows, and their HUD lines in each language's strings (dlc07_us.le_strings, ...).</item>
+/// <item>dlcp07_missions.vpp_pc: DLC_Layer_Container.asm_pc and a &lt;mission&gt;.str2_pc per mission holding its layer
+///   (<see cref="MissionLayer"/>).</item>
+/// <item>the archives the mode mounts, empty (Path to War's empty precache), dlcp07_voices and dlcp07_sounds copies of
+///   Path to War's, and dlc07_id.txt.</item>
+/// </list>
+/// </summary>
+public static class MissionPack
+{
+    public const int Pack = 7;
+    const string Template = "dlc04";
+    const string Ours = "dlc07";
+    const string TemplateMission = "DLC04_Mission4";  // the spawn resource each mission's starts from
+    const int MostCharacters = 16;                     // a spawn resource streams at most 16 characters (17 slots less the player)
+
+    static readonly HashSet<string> KeptTables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "squads", "spawn_resource", "mission_objectives", "text",
+        "audio_banks", "audio_events", "audio_syncs", "voice_conversations", "voice_dynamic_dialog_events",
+    };
+
+    static readonly string[] EmptyArchives = ["effects", "items", "anims", "activities", "humans", "vehicles", "interface",
+                                              "voices_AR", "voices_CZ", "voices_DE", "voices_ES", "voices_FR", "voices_IT",
+                                              "voices_JP", "voices_KO", "voices_PL", "voices_RU"];
+
+    /// <summary>Path to War's folder, the template.</summary>
+    public static string TemplateFolder(string gameFolder) => Path.Combine(gameFolder, "build", Template, "pc", "cache");
+
+    /// <summary>The pack's folder.</summary>
+    public static string PackFolder(string root) => Path.Combine(root, "build", Ours, "pc", "cache");
+
+    /// <summary>Where the missions are kept: beside the pack (build\dlc07\custom_missions.json; the game doesn't read it).</summary>
+    public static string MissionsFile(string root) => Path.Combine(root, "build", Ours, "custom_missions.json");
+
+    /// <summary>
+    /// The squads a mission can spawn: the game's (squads.xtbl, given as its text) and Path to War's, by name, each once.
+    /// </summary>
+    public static List<string> SquadNames(string gameFolder, string? baseSquadsTable)
+    {
+        var names = new List<string>();
+        if (baseSquadsTable != null) names.AddRange(LevelFiles.Keys(baseSquadsTable, "Squads", "Name"));
+        if (TemplateTable(gameFolder, "squads") is { } pack) names.AddRange(LevelFiles.Keys(pack, "Squads", "Name"));
+        return names.Where(n => n.Trim().Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    static string? TemplateTable(string gameFolder, string key)
+    {
+        string path = Path.Combine(TemplateFolder(gameFolder), $"dlcp{Template[3..]}_misc.vpp_pc");
+        if (!File.Exists(path)) return null;
+        Packfile misc = Packfile.Open(path);
+        return misc.Find($"{Template}_{key}.xtbl") is { } entry ? Encoding.Latin1.GetString(misc.Read(entry)) : null;
+    }
+
+    /// <summary>
+    /// Builds the pack into <paramref name="root"/>\build\dlc07\pc\cache (the game's folder) from every mission. What
+    /// it did, line by line; throws with why if it can't.
+    /// </summary>
+    /// <param name="gameFolder">The game's folder (Path to War's pack, the template, is read from it).</param>
+    /// <param name="root">Where the pack goes: the folder the game runs in, with build\ in it.</param>
+    /// <param name="baseSquadsTable">The game's squads.xtbl, as text (for the people each squad needs); null leaves Path to War's only.</param>
+    public static List<string> Build(string gameFolder, string root, CustomMissionList list, string? baseSquadsTable)
+    {
+        var said = new List<string>();
+        string template = TemplateFolder(gameFolder);
+        string miscPath = Path.Combine(template, $"dlcp{Template[3..]}_misc.vpp_pc");
+        if (!File.Exists(miscPath))
+            throw new InvalidOperationException($"Path to War's pack isn't in the game folder ({miscPath}): the custom missions pack is made from its tables");
+        List<CustomMission> missions = list.Missions;
+        if (missions.Count == 0) throw new InvalidOperationException("there are no missions to build");
+        foreach (CustomMission m in missions)
+            if (m.Problem() is { } problem) throw new InvalidOperationException($"mission {m.Name}: {problem}");
+        if (missions.GroupBy(m => m.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } twice)
+            throw new InvalidOperationException($"two missions are named {twice.Key}");
+        Dictionary<CustomMission, int> layers = list.LayerNumbers();
+        if (layers.Values.Any(n => n > 255)) throw new InvalidOperationException("a level has more than 127 missions");
+
+        // The missions' layers, each in a container, listed in the asset list
+        var asm = new AsmFile();
+        var missionFiles = new List<(string Name, byte[] Data)>();
+        var containers = new List<(string Name, byte[] Data)>();
+        foreach (CustomMission m in missions)
+        {
+            string layerFile = MissionLayer.LayerName(m, layers[m]) + ".layer_pc";
+            byte[] layer = MissionLayer.Build(m, layers[m]);
+            byte[] container = Packfile.CreateContainer([(layerFile, layer)]);
+            Packfile packed = Packfile.FromBytes(m.Name + ".str2_pc", container);
+            var entry = new AsmContainer { Name = m.Name, Type = 6, Flags = 128, DataOffset = (uint)packed.DataStart, CompressedSize = packed.CompressedDataSize };
+            entry.Sizes.Add(layer.Length);
+            entry.Primitives.Add(new AsmPrimitive { Name = layerFile, Type = 3, HeaderSize = layer.Length });
+            asm.Containers.Add(entry);
+            containers.Add((m.Name + ".str2_pc", container));
+            said.Add($"{m.Name}: on {m.Level}, layer {layerFile} ({layer.Length:N0} bytes), {m.Objectives.Count} objective{(m.Objectives.Count == 1 ? "" : "s")}.");
+        }
+        missionFiles.Add(("DLC_Layer_Container.asm_pc", asm.ToBytes()));
+        missionFiles.AddRange(containers);
+
+        // The tables and strings
+        Packfile misc = Packfile.Open(miscPath);
+        var squadTables = new List<string>();
+        if (baseSquadsTable != null) squadTables.Add(baseSquadsTable);
+        var miscFiles = new List<(string Name, byte[] Data)>();
+        var strings = new List<(string Tag, string Text)>();
+        foreach (CustomMission m in missions) strings.AddRange(MissionLayer.Strings(m));
+        foreach (PackfileEntry entry in misc.Entries)
+        {
+            string name = entry.Name;
+            byte[] data = misc.Read(entry);
+            string renamed = name.Replace(Template + "_", Ours + "_", StringComparison.OrdinalIgnoreCase);
+            if (name.EndsWith(".xtbl", StringComparison.OrdinalIgnoreCase) && name.StartsWith(Template + "_", StringComparison.OrdinalIgnoreCase))
+            {
+                string key = name[(Template.Length + 1)..^".xtbl".Length];
+                string table = Encoding.Latin1.GetString(data);
+                if (key.Equals("squads", StringComparison.OrdinalIgnoreCase)) squadTables.Add(table);
+                table = key.ToLowerInvariant() switch
+                {
+                    "sp_levels" => WithRows(table, missions.Select(SpLevelRow), replace: true),
+                    "missions" => WithRows(table, missions.Select(MissionRow), replace: true),
+                    "rf4_layer_definition" => WithRows(table, missions.Select(m => LayerRow(m, layers[m])), replace: true),
+                    "mission_objectives" => WithRows(table, missions.SelectMany(m => Enumerable.Range(0, m.Objectives.Count).Select(i => ObjectiveRow(m, i))), replace: false),
+                    "text" => WithRows(table, strings.Select(s => TextRow(s.Tag)), replace: false),
+                    "spawn_resource" => table,  // (below, once every squads table is known)
+                    _ when KeptTables.Contains(key) => table,
+                    _ => WithRows(table, [], replace: true),
+                };
+                data = Encoding.Latin1.GetBytes(Crlf(table));
+            }
+            else if (name.EndsWith(".le_strings", StringComparison.OrdinalIgnoreCase))
+            {
+                data = LevelFiles.WithStrings(data, strings);
+            }
+            miscFiles.Add((renamed, data));
+        }
+        int spawnAt = miscFiles.FindIndex(f => f.Name.Equals($"{Ours}_spawn_resource.xtbl", StringComparison.OrdinalIgnoreCase));
+        if (spawnAt >= 0)
+        {
+            string table = Encoding.Latin1.GetString(miscFiles[spawnAt].Data);
+            var rows = new List<string>();
+            foreach (CustomMission m in missions)
+            {
+                var (row, left) = SpawnResourceRow(m, table, squadTables);
+                rows.Add(row);
+                if (left.Count > 0) said.Add($"{m.Name}: its spawn resource holds {MostCharacters} characters at most; left out: {string.Join(", ", left)} (their squads won't spawn).");
+            }
+            miscFiles[spawnAt] = (miscFiles[spawnAt].Name, Encoding.Latin1.GetBytes(Crlf(WithRows(table, rows, replace: false))));
+        }
+
+        // Written
+        string folder = PackFolder(root);
+        Directory.CreateDirectory(folder);
+        WriteArchive(Path.Combine(folder, $"dlcp{Ours[3..]}_misc.vpp_pc"), miscFiles);
+        WriteArchive(Path.Combine(folder, $"dlcp{Ours[3..]}_missions.vpp_pc"), missionFiles);
+        string emptySource = Path.Combine(template, $"{Template}_precache.vpp_pc");
+        byte[] empty = File.Exists(emptySource) ? File.ReadAllBytes(emptySource) : Packfile.Create([]);
+        foreach (string a in EmptyArchives) WriteIfChanged(Path.Combine(folder, $"dlcp{Ours[3..]}_{a}.vpp_pc"), empty);
+        WriteIfChanged(Path.Combine(folder, $"{Ours}_precache.vpp_pc"), empty);
+        foreach (string a in new[] { "voices", "sounds" })
+        {
+            string from = Path.Combine(template, $"dlcp{Template[3..]}_{a}.vpp_pc"), to = Path.Combine(folder, $"dlcp{Ours[3..]}_{a}.vpp_pc");
+            if (File.Exists(from) && (!File.Exists(to) || new FileInfo(to).Length != new FileInfo(from).Length)) File.Copy(from, to, overwrite: true);
+        }
+        WriteIfChanged(Path.Combine(folder, $"{Ours}_id.txt"), Encoding.ASCII.GetBytes("0"));
+        said.Add($"Pack written to {folder}: {missions.Count} mission{(missions.Count == 1 ? "" : "s")}. The game reads the pack's tables when it starts.");
+        return said;
+    }
+
+    static void WriteArchive(string path, IReadOnlyList<(string Name, byte[] Data)> files)
+    {
+        string temp = path + ".new";
+        File.WriteAllBytes(temp, Packfile.Create(files));
+        File.Move(temp, path, overwrite: true);
+    }
+
+    static void WriteIfChanged(string path, byte[] data)
+    {
+        if (File.Exists(path) && new FileInfo(path).Length == data.Length && File.ReadAllBytes(path).AsSpan().SequenceEqual(data)) return;
+        File.WriteAllBytes(path, data);
+    }
+
+    // ---- Tables ----------------------------------------------------------------------------------------
+
+    static string Crlf(string text) => text.Replace("\r\n", "\n").Replace("\n", "\r\n");
+
+    /// <summary>The table with rows added at the end of its &lt;Table&gt;, or in place of all of its rows.</summary>
+    static string WithRows(string table, IEnumerable<string> rows, bool replace)
+    {
+        table = table.Replace("\r\n", "\n");
+        var match = Regex.Match(table, @"<Table>(.*?)</Table>", RegexOptions.Singleline);
+        if (!match.Success) return table;
+        string body = replace ? "\n" : match.Groups[1].Value.TrimEnd('\t', ' ');
+        if (!body.EndsWith('\n')) body += "\n";
+        body += string.Concat(rows) + "\t";
+        return table[..match.Groups[1].Index] + body + table[(match.Groups[1].Index + match.Groups[1].Length)..];
+    }
+
+    static string Esc(string s) => s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+
+    static string SpLevelRow(CustomMission m) =>
+        $"""
+        	<sp_level_list>
+        		<Name>rfa_{m.Name}</Name>
+        		<Level_name>
+        			<Filename>{m.Level.ToLowerInvariant()}.rfgterrainx</Filename>
+        			</Level_name>
+        		<_Editor>
+        			<Category>Entries</Category>
+        			</_Editor>
+        		<Mission>{m.Name}</Mission>
+        		</sp_level_list>
+
+        """;
+
+    static string MissionRow(CustomMission m) =>
+        $"""
+        	<mission>
+        		<Name>{m.Name}</Name>
+        		<description>{MissionLayer.DescriptionId(m)}</description>
+        		<resource_reservation>{SpawnResourceName(m)}</resource_reservation>
+        		<reward_salvage>0</reward_salvage>
+        		<crit_area_line>mis_agn_leave_warning_rfc</crit_area_line>
+        		<managed_layer_info>{m.Name}</managed_layer_info>
+        		<_Editor>
+        			<Category>Entries</Category>
+        			</_Editor>
+        		<crit_area_text>MISS_RETURN_TO_AREA</crit_area_text>
+        		<Player_Starts_in_Walker>False</Player_Starts_in_Walker>
+        		<Use_Flyer_Hud>False</Use_Flyer_Hud>
+        		<Loading_Screens>
+        			</Loading_Screens>
+        		<Salvage_Multiplier>1</Salvage_Multiplier>
+        		<Thumbnail>
+        			<Filename>ui_mission_01dlc.tga</Filename>
+        			</Thumbnail>
+        		<Checkpoints>{MissionLayer.CheckpointCount(m)}</Checkpoints>
+        		</mission>
+
+        """;
+
+    static string LayerRow(CustomMission m, int layer) =>
+        $"""
+        	<managed_layer_info>
+        		<Name>{m.Name}</Name>
+        		<managed_layer_list>
+        			<managed_layer_name>{MissionLayer.LayerName(m, layer)}</managed_layer_name>
+        			</managed_layer_list>
+        		<_Editor>
+        			<Category>Entries</Category>
+        			</_Editor>
+        		</managed_layer_info>
+
+        """;
+
+    static string ObjectiveRow(CustomMission m, int index) =>
+        $"""
+        	<Mission_Objective>
+        		<Name>{MissionLayer.ObjectiveId(m, index)}</Name>
+        		<Display_Name>{MissionLayer.ObjectiveId(m, index)}</Display_Name>
+        		<Fade_Out>False</Fade_Out>
+        		<_Editor>
+        			<Category>Mission_Objective:RFA-Mod custom missions</Category>
+        			</_Editor>
+        		</Mission_Objective>
+
+        """;
+
+    static string TextRow(string id) =>
+        $"""
+            <{Ours}_Identifier>
+                <Name>{Esc(id)}</Name>
+                <_Editor><Category>Entries</Category></_Editor>
+            </{Ours}_Identifier>
+
+        """;
+
+    static string SpawnResourceName(CustomMission m) => $"RFA_{m.Name.ToUpperInvariant()}";
+
+    /// <summary>
+    /// A mission's own spawn resource: the people its squads are made of (squads.xtbl member_info), then Path to War's
+    /// last mission's, at most <see cref="MostCharacters"/>; and that mission's player look. Also those left out.
+    /// </summary>
+    static (string Row, List<string> Left) SpawnResourceRow(CustomMission m, string spawnTable, IReadOnlyList<string> squadTables)
+    {
+        var needed = new List<string>();
+        foreach (string squad in m.Objectives.SelectMany(o => o.Squads).Select(s => s.Squad.Trim()).Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (string member in SquadMembers(squadTables, squad))
+                if (!needed.Contains(member, StringComparer.OrdinalIgnoreCase)) needed.Add(member);
+        string? template = Row(spawnTable, "spawn_resource_entry", TemplateMission);
+        var characters = new List<string>(needed);
+        if (template != null)
+            foreach (Match g in Regex.Matches(template, @"<npc_group>(.*?)</npc_group>"))
+                if (!characters.Contains(g.Groups[1].Value.Trim(), StringComparer.OrdinalIgnoreCase)) characters.Add(g.Groups[1].Value.Trim());
+        List<string> left = needed.Skip(MostCharacters).ToList();
+        characters = characters.Take(MostCharacters).ToList();
+        string player = template != null && Regex.Match(template, @"<Player_Override>(.*?)</Player_Override>") is { Success: true } p
+            ? $"\t\t<Player_Override>{p.Groups[1].Value}</Player_Override>\n" : "";
+        var row = new StringBuilder();
+        row.Append($"\t<spawn_resource_entry>\n\t\t<Name>{SpawnResourceName(m)}</Name>\n\t\t<_Editor>\n\t\t\t<Category>Missions/Quest</Category>\n\t\t\t</_Editor>\n\t\t<npc_list>\n");
+        foreach (string c in characters) row.Append($"\t\t\t<npc_info>\n\t\t\t\t<npc_group>{Esc(c)}</npc_group>\n\t\t\t\t</npc_info>\n");
+        row.Append("\t\t\t</npc_list>\n").Append(player).Append("\t\t</spawn_resource_entry>\n");
+        return (row.ToString(), left);
+    }
+
+    /// <summary>The people a squad is made of (its member_info, the leader's first), from the first table that has it.</summary>
+    static IEnumerable<string> SquadMembers(IReadOnlyList<string> tables, string squad)
+    {
+        foreach (string table in tables)
+            if (Row(table, "Squads", squad) is { } row)
+                return Regex.Matches(row, @"<member_info>(.*?)</member_info>").Select(x => x.Groups[1].Value.Trim()).Where(x => x.Length > 0).ToList();
+        return [];
+    }
+
+    /// <summary>A row of a table by its Name, as text; null if none.</summary>
+    static string? Row(string table, string rowTag, string name)
+    {
+        foreach (Match row in Regex.Matches(table, $@"<{rowTag}>(.*?)</{rowTag}>", RegexOptions.Singleline))
+            if (Regex.Match(row.Groups[1].Value, @"<Name>(.*?)</Name>") is { Success: true } n && n.Groups[1].Value.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
+                return row.Value;
+        return null;
+    }
+}

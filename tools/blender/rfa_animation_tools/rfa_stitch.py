@@ -33,7 +33,12 @@ except ImportError:  # run on its own
 
 HEADER = 0x200
 RADIUS = 0.01  # the mesh shape's radius: its surface lies this far round its triangles
+# General object flags: 0x200 on all of the game's pieces; 0x40 with a second submesh (+0x5A), which 201 of the 209
+# pieces in the precaches have: a simpler copy of the piece (about 70% of its triangles). The 8 without are roads,
+# tunnels, flat ice and a distant vista: pieces nothing needs to be shadowed by. Ours without one let light through
+# (2026-12-02), so they get one: the piece's own mesh again.
 FLAGS = 0x200
+SECOND_MESH = 0x40
 
 
 # ---------------------------------------------------------------- the Havok packfile
@@ -174,7 +179,7 @@ def tree_code(boxes, frm, size):
 # ---------------------------------------------------------------- the collision section
 
 
-def collision(vertices, triangles, tree=None):
+def collision(vertices, triangles, tree=None, surface=0):
     """The collision section for a triangle mesh (vertices: (x, y, z) in the game's axes; triangles: index
     triples), as the level editor's PieceCollision.Section. tree: (from, scale, code) to use instead of one
     built here (for checking against the game's own)."""
@@ -200,10 +205,14 @@ def collision(vertices, triangles, tree=None):
     lst, tree, cod, cod_bytes = 0, 0x80, 0xC0, 0xF0
     d += bytes(0x80)
     struct.pack_into("<iI", d, lst + 0x1C, 1, 0x80000001)
+    # The tree shape's user word: the surface's effect material (rfg_effect_materials.xtbl, by surface_hash), what
+    # footsteps, impacts and tyres sound and look like on it; 0 the default (504 of ruin01's 517 pieces). The game's
+    # collision model keeps it at +8, and a stitch list saves it per piece at +0x54 (the editor reads it back).
     struct.pack_into("<4f", d, lst + 0x30, *half, 0.0)
     struct.pack_into("<4f", d, lst + 0x40, *mid, 1.0)
     d[lst + 0x50:lst + 0x70] = b"\xff" * 0x20
     d += bytes(0x40)
+    struct.pack_into("<I", d, tree + 0x08, surface)
     d += bytes(0x30)
     struct.pack_into("<4f", d, cod + 0x10, *frm, scale)
     struct.pack_into("<iIi", d, cod + 0x24, len(code), 0x80000000 | len(code), 1)
@@ -246,6 +255,19 @@ def collision(vertices, triangles, tree=None):
     return mckh(pack, 1)
 
 
+# rfg_effect_materials.xtbl's materials: what walking, driving and shooting on a surface sounds and looks like.
+SURFACES = ("Terrain", "Dirt", "Sand", "Gravel", "Snow", "Stone", "Concrete", "Steel", "Wood", "Glass", "Ice", "Plastic",
+            "Rubber", "Cloth", "Composite", "Carbon", "Electronics", "Cardboard", "Porocite", "Unobtanium", "Magma", "Water",
+            "Bio", "Crystal", "Crystal Infected", "Alien Pod", "Alien Flesh", "Alien Vines", "Alien Weak Spot",
+            "Monolith Flesh", "Monolith Bone", "Forcefield Mar", "Forcefield Nano", "Flesh", "Invisible_Barrier")
+
+
+def surface_hash(name):
+    """The word a stitch piece's collision names its surface by (Steel: 0x48BD168E, as ruin01's bridge has it); 0 for
+    the default."""
+    return rc.rf.name_hash(name) if name and name != "DEFAULT" else 0
+
+
 def weld(positions, triangles, places=4):
     """(vertices, triangles) with vertices at the same place merged (the render mesh splits them by normal and UV)
     and triangles with two corners at one place left out."""
@@ -272,11 +294,11 @@ def general_object(lo, hi, name):
     rec = bytearray(100)
     struct.pack_into("<6f", rec, 4, *lo, *hi)
     struct.pack_into("<9f", rec, 40, 1, 0, 0, 0, 1, 0, 0, 0, 1)
-    struct.pack_into("<HHHhh", rec, 76, 0xFFFF, 0xFFFF, FLAGS, 0, -1)
+    struct.pack_into("<HHHhh", rec, 76, 0xFFFF, 0xFFFF, FLAGS | SECOND_MESH, 0, 1)
     return bytes(rec) + name.encode("latin-1") + b"\0"
 
 
-def build(submesh, coll_vertices, coll_triangles, donor_c, name, materials=None):
+def build(submesh, coll_vertices, coll_triangles, donor_c, name, materials=None, surface=0, uv_sets=1):
     """(c-file, g-file) of a stitch piece: the submesh drawn (rfa_vehicle.Submesh, the game's axes, around the
     piece's origin) and the collision triangles (the same space). materials as rfa_chunk.build's."""
     if not submesh.positions:
@@ -284,7 +306,7 @@ def build(submesh, coll_vertices, coll_triangles, donor_c, name, materials=None)
     P = L.split(donor_c)
     if materials is not None:
         P["names"], P["matmap"], P["matptrs"], P["mats"] = materials
-    block, g, crc = rc.build_mesh([submesh])
+    block, g, crc = rc.build_mesh([submesh, submesh], uv_sets=uv_sets)
     lo = [min(p[a] for p in submesh.positions) for a in range(3)]
     hi = [max(p[a] for p in submesh.positions) for a in range(3)]
     header = bytearray(donor_c[:HEADER])
@@ -296,7 +318,7 @@ def build(submesh, coll_vertices, coll_triangles, donor_c, name, materials=None)
     P["mesh"] = block
     P["general"] = general_object(lo, hi, name)
     P["dest"] = struct.pack("<I", 0)
-    P["coll"] = collision(coll_vertices, coll_triangles)
+    P["coll"] = collision(coll_vertices, coll_triangles, surface=surface)
     P["script"] = b""
     S0 = L.walk(donor_c)
     P["ids"] = donor_c[S0["ids"]:S0["ids"] + L.OBJID]

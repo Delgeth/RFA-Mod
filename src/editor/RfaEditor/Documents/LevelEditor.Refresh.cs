@@ -140,6 +140,7 @@ public partial class LevelEditor
                 float lowest = bottoms.Min();
                 held = Enumerable.Range(0, boxes.Length).Where(i => bottoms[i] <= lowest + AnchorReach).ToList();
             }
+            set += SetBehaviour(o, folder, chunk) ? 1 : 0;
             byte[] list = held.SelectMany(i => BitConverter.GetBytes((ushort)i)).ToArray();
             if (o.Property(anchorsHash) is { } anchors)
             {
@@ -150,6 +151,55 @@ public partial class LevelEditor
             if (o.Property(dataHash) == null) o.AddProperty(ZoneProperty.ListType, dataHash, new byte[8]);
             set++;
         }
-        return set == 0 ? "" : $"Held {set} destructible object(s) to the ground (world_anchors). ";
+        return set == 0 ? "" : $"Held {set} destructible object(s) to the ground (world_anchors) and set what they behave as (props). ";
+    }
+
+    /// <summary>
+    /// The level_objects.xtbl entry ("props") an exported destructible object's pieces behave as: its hit points,
+    /// how hard they are to knock loose (Dislodge_Hitpoints), whether bullets do it, its weight. New movers got the
+    /// table's "Default" (clutter: 50 hit points, knocked loose by 1, by bullets, movable by hand), so one hit
+    /// burst a whole structure into loose pieces whatever its links. The Blender add-on names the entry in a
+    /// "<chunk>.rfaobject" file beside the model ("props=concrete_medium"); else it follows the pieces' physical
+    /// material, as the table's generic structure entries pair them.
+    /// </summary>
+    static readonly Dictionary<uint, string> PropsByMaterial = new()  // by the material name's hash (rfa_formats.name_hash)
+    {
+        [0xF0EEF094] = "concrete_small",  // Concrete-Weak
+        [0xB83AF548] = "concrete_medium",  // Concrete-Normal
+        [0x038C53B7] = "concrete_large",  // Concrete-Strong
+        [0x0F44487A] = "concrete_large",  // Stone-Normal
+        [0xD4776E01] = "concrete_large",  // Stone-StrongLight
+        [0xA9A13693] = "metal_small_stronger",  // Steel-Weak
+        [0x857C5D45] = "metal_medium",  // Steel-Normal
+        [0x7BD52212] = "metal_medium",  // Steel-StrongLight
+        [0x3ECAFBBA] = "metal_large",  // Steel-Strong
+        [0x18677068] = "metal_large",  // Steel-SuperStrong
+        [0xD0BB734D] = "composite_small",  // Composite-Weak
+        [0x9C7179D1] = "composite_medium",  // Composite-Normal
+        [0x27C7DF2E] = "composite_large",  // Composite-Strong
+        [0x8E9D7DC6] = "cardboard_small",  // Cardboard-Weak
+        [0x15B4B5DA] = "electric_small",  // Electronics-Weak
+        [0x333C312B] = "metal_invulnerable",  // Indestructo
+    };
+
+    bool SetBehaviour(ZoneObject o, string folder, string chunk)
+    {
+        string? props = null;
+        string side = Path.Combine(folder, chunk + ".rfaobject");
+        if (File.Exists(side))
+            foreach (string line in File.ReadAllLines(side))
+                if (line.Split('=', 2) is [var key, var value] && key.Trim().Equals("props", StringComparison.OrdinalIgnoreCase))
+                    props = value.Trim();
+        if (string.IsNullOrEmpty(props) && ChunkPieceBoxes.MaterialHash(File.ReadAllBytes(Path.Combine(folder, chunk + ".cchk_pc"))) is uint material)
+            props = PropsByMaterial.GetValueOrDefault(material);
+        props ??= "concrete_medium";
+        if (o.Property("Props") is not { } property)
+        {
+            o.AddProperty(ZoneProperty.TextType, NameHashes.PropertyHash("Props"), System.Text.Encoding.Latin1.GetBytes(props + "\0"));
+            return true;
+        }
+        if (property.Text.Equals(props, StringComparison.OrdinalIgnoreCase)) return false;
+        property.SetText(props);
+        return true;
     }
 }

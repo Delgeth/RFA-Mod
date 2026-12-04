@@ -305,7 +305,8 @@ def build(context, root, report=None):
         pieces.append(rc.Piece(sm, shape))
     if not pieces:
         raise ValueError(f"{name} has no pieces with at least 4 vertices")
-    links = rc.touching(pieces)
+    strength = getattr(root, "rfa_chunk_strength", 1.0) or 1.0
+    links = [(a, b, area * strength) for a, b, area in rc.touching(pieces)]
     c, g = rc.build(pieces, material, donor_c, materials=rc.materials_section(mats.list), links=links)
     files = [(name + ".cchk_pc", c), (name + ".gchk_pc", g)]
     if mats.textures.names():
@@ -314,8 +315,45 @@ def build(context, root, report=None):
     return files, len(pieces), len(links)
 
 
+# What the object's pieces behave as in the game (level_objects.xtbl's generic structure entries): hit points, how hard
+# they are to knock loose, whether bullets do it, weight. The level editor sets it on the placed object from the
+# "<name>.rfaobject" file written beside the model. A new object used to get "Default", the table's clutter (knocked
+# loose by 1 point of damage, by bullets): a whole structure burst into loose pieces at the first hit.
+BEHAVIOURS = (
+    ("AUTO", "From the Material", "As the game pairs its generic structures with materials (Concrete Normal: concrete_medium, ...)"),
+    ("concrete_small", "Concrete, small", "50,000 hit points, knocked loose by 1, by bullets, movable by hand (clutter)"),
+    ("concrete_medium", "Concrete, medium", "100,000 hit points, knocked loose by 50, by bullets"),
+    ("concrete_large", "Concrete, large", "100,000 hit points, knocked loose by 100, by bullets"),
+    ("metal_small", "Metal, small", "100,000 hit points, knocked loose by 1, by bullets, movable by hand"),
+    ("metal_small_stronger", "Metal, small (stronger)", "100,000 hit points, knocked loose by 200, not by bullets"),
+    ("metal_medium", "Metal, medium", "100,000 hit points, knocked loose by 50, not by bullets"),
+    ("metal_large", "Metal, large", "100,000 hit points, knocked loose by 100, not by bullets"),
+    ("composite_small", "Composite, small", "50,000 hit points, knocked loose by 1, by bullets, movable by hand"),
+    ("composite_medium", "Composite, medium", "100,000 hit points, knocked loose by 5,000, not by bullets"),
+    ("composite_large", "Composite, large", "100,000 hit points, knocked loose by 100, not by bullets"),
+    ("cardboard_small", "Cardboard", "50,000 hit points, knocked loose by 1, by bullets"),
+    ("electric_small", "Electronics", "20 hit points"),
+    ("metal_invulnerable", "Invulnerable", "Never breaks"),
+    ("Default", "Clutter (the game's Default)", "50 hit points, knocked loose by 1, by bullets, movable by hand: bursts at a touch"),
+)
+BY_MATERIAL = {"Concrete-Weak": "concrete_small", "Concrete-Normal": "concrete_medium", "Concrete-Strong": "concrete_large",
+               "Stone-Normal": "concrete_large", "Stone-StrongLight": "concrete_large", "Steel-Weak": "metal_small_stronger",
+               "Steel-Normal": "metal_medium", "Steel-StrongLight": "metal_medium", "Steel-Strong": "metal_large",
+               "Steel-SuperStrong": "metal_large", "Composite-Weak": "composite_small", "Composite-Normal": "composite_medium",
+               "Composite-Strong": "composite_large", "Cardboard-Weak": "cardboard_small", "Electronics-Weak": "electric_small",
+               "Indestructo": "metal_invulnerable"}
+
+
+def behaviour(root):
+    chosen = getattr(root, "rfa_chunk_behaviour", "AUTO")
+    if chosen != "AUTO":
+        return chosen
+    return BY_MATERIAL.get(root.get("rfa_chunk_material", "Concrete-Normal"), "concrete_medium")
+
+
 def install(context, root, report=None):
     files, n, nl = build(context, root, report)
+    files = list(files) + [(root["rfa_chunk"] + ".rfaobject", f"props={behaviour(root)}\n".encode("ascii"))]
     folder = os.path.join(_mod_folder(context), *OUT)
     written = []
     for fname, data in files:
@@ -328,7 +366,7 @@ def install(context, root, report=None):
 def remove(context, name):
     folder = os.path.join(_mod_folder(context), *OUT)
     gone = []
-    for ext in (".cchk_pc", ".gchk_pc", ".cpeg_pc", ".gpeg_pc"):
+    for ext in (".cchk_pc", ".gchk_pc", ".cpeg_pc", ".gpeg_pc", ".rfaobject"):
         path = os.path.join(folder, name + ext)
         if os.path.isfile(path):
             os.remove(path)
@@ -473,6 +511,8 @@ class RFA_PT_chunks(bpy.types.Panel):
         box = layout.box()
         box.label(text=f"{root['rfa_chunk']}: {len(pieces_of(root))} pieces", icon="MOD_EXPLODE")
         box.prop(root, '["rfa_chunk_material"]', text="Material")
+        box.prop(root, "rfa_chunk_behaviour")
+        box.prop(root, "rfa_chunk_strength")
         box.operator(RFA_OT_chunk_cut.bl_idname, icon="MOD_BOOLEAN")
         from . import blender_game_textures as bgt
         bgt.draw_textures(layout, context)
@@ -487,8 +527,20 @@ classes = (RFA_OT_chunk_make, RFA_OT_chunk_cut, RFA_OT_chunk_export, RFA_OT_chun
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    bpy.types.Object.rfa_chunk_behaviour = bpy.props.EnumProperty(
+        name="Behaves Like", items=BEHAVIOURS, default="AUTO",
+        description="What the pieces behave as in the game (level_objects.xtbl): hit points, how hard they are to knock "
+                    "loose, whether bullets do it")
+    bpy.types.Object.rfa_chunk_strength = bpy.props.FloatProperty(
+        name="Strength", default=1.0, min=0.1, max=100.0, soft_max=20.0,
+        description="How strongly the pieces hold together: the contact areas between them (which the game turns into "
+                    "how much their links bear) are multiplied by this. Large, heavy pieces need more than the game's "
+                    "own small ones: try 3 to 10 for a big structure that collapses at the first hit")
 
 
 def unregister():
+    for prop in ("rfa_chunk_strength", "rfa_chunk_behaviour"):
+        if hasattr(bpy.types.Object, prop):
+            delattr(bpy.types.Object, prop)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

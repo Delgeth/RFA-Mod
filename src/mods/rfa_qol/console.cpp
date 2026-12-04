@@ -98,6 +98,7 @@ struct Settings {
     bool buildStamp = true;       // the build stamp in its corner
     bool gameLog = true;          // also show the game's hidden output: its debug output and error reports
     bool modLog = true;           // also show logs\rfa_mods.log
+    bool screenErrors = false;    // the game's error reports on the screen (ScreenErrors=1; 0: in the console only)
 };
 Settings g_settings;
 
@@ -116,6 +117,7 @@ void ReadSettings() {
     g_settings.buildStamp = rfa::IniInt(L"Console", L"BuildStamp", 1) != 0;
     g_settings.gameLog = rfa::IniInt(L"Console", L"GameLog", 1) != 0;
     g_settings.modLog = rfa::IniInt(L"Console", L"ModLog", 1) != 0;
+    g_settings.screenErrors = rfa::IniInt(L"Console", L"ScreenErrors", 0) != 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -393,7 +395,7 @@ void WINAPI GameDebugString(LPCSTR text) {
 
 constexpr int kMaxReports = 0xA4;
 auto& g_reports = *reinterpret_cast<const char(*)[kMaxReports][0x100]>(0x1308780);
-auto& g_reportCount = *reinterpret_cast<const int*>(0x13130D0);
+auto& g_reportCount = *reinterpret_cast<int*>(0x13130D0);
 int g_reportsRead = 0;
 
 void ReadReports() {
@@ -405,6 +407,19 @@ void ReadReports() {
         const std::string text(report, strnlen(report, sizeof(g_reports[0])));
         AddHidden("[game] ", text.c_str(), text.find("-ERROR:") != std::string::npos ? Kind::Error : Kind::Warning);
     }
+}
+
+// ScreenErrors=0 in [Console]: the game's error reports ("ERROR-LOGIC_OBJECTS: ...") aren't drawn over the game. Their
+// drawing (0x545DD0, cdecl, called once a frame at 0x5466CE; it gives what it drew, 0 for nothing) is skipped, and the
+// queue is emptied each frame once the console has read it (as 0x545BB0 does), so the console and logs\console.log
+// still have every one.
+constexpr DWORD kDrawReports = 0x545DD0, kDrawReportsCall = 0x5466CE;
+int __cdecl DrawReportsIfShown() {
+    if (g_settings.screenErrors) return reinterpret_cast<int(__cdecl*)()>(kDrawReports)();
+    if (g_settings.gameLog) ReadReports();
+    g_reportCount = 0;
+    g_reportsRead = 0;
+    return 0;
 }
 
 HANDLE g_modLog = INVALID_HANDLE_VALUE;
@@ -3498,6 +3513,21 @@ void console::Init() {
     }
     if (g_drawsConsole && g_settings.modLog)
         rfa::Log("The console also shows logs\\rfa_mods.log as it grows (not the mods' routine [module:log] lines)");
+    if (!g_settings.screenErrors) {
+        const BYTE* at = reinterpret_cast<const BYTE*>(kDrawReportsCall);
+        LONG to = 0;
+        memcpy(&to, at + 1, 4);
+        if (at[0] == 0xE8 && static_cast<DWORD>(kDrawReportsCall + 5 + to) == kDrawReports) {
+            BYTE call[5] = {0xE8};
+            const LONG distance = static_cast<LONG>(reinterpret_cast<DWORD>(&DrawReportsIfShown) - (kDrawReportsCall + 5));
+            memcpy(call + 1, &distance, 4);
+            rfa::Log(rfa::PatchCode(reinterpret_cast<void*>(kDrawReportsCall), call, sizeof(call))
+                         ? "The game's error reports aren't drawn on the screen (ScreenErrors=0); the console still has them"
+                         : "Could not stop the game's error reports being drawn on the screen");
+        } else {
+            rfa::Log("The game's error reports are drawn on the screen: its code there isn't as expected (ScreenErrors=0 needs it)");
+        }
+    }
 
     g_runScriptFile = reinterpret_cast<RunScriptFileFn>(
         rfa::HookFunction(kRunScriptFile, kRunScriptFilePrologue, reinterpret_cast<void*>(&RunScriptFile)));

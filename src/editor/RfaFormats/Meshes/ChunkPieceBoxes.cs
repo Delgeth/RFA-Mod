@@ -36,5 +36,17 @@ public static class ChunkPieceBoxes
         return boxes;
     }
 
+    /// <summary>
+    /// The physical material (rfg_materials.xtbl, by its name's hash) of the file's one breakable object's first
+    /// piece: each piece's 12-byte record after the pieces holds it at +8. Null where <see cref="Read"/> is.
+    /// </summary>
+    public static uint? MaterialHash(byte[] cFile)
+    {
+        if (Read(cFile) is not { Length: > 0 } boxes) return null;
+        int dest = BitConverter.ToInt32(cFile, 0x28), header = Align(dest + 8, 16), pieces = Align(header + 44, 128);
+        int record = pieces + boxes.Length * PieceSize;
+        return record + 12 <= cFile.Length ? BitConverter.ToUInt32(cFile, record + 8) : null;
+    }
+
     static int Align(int at, int to) => (at + to - 1) / to * to;
 }

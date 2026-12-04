@@ -315,10 +315,12 @@ def _moved_shape(shape, by):
     return rv.Convex(verts, planes, shape.radius)
 
 
-def build_mesh(submeshes, offsets=None):
-    """rfa_vehicle.build_mesh's block, written as the game's chunks have it: 24-byte vertices, one UV set; each
-    submesh with its offset (3 floats in its table entry, 0 for none)."""
-    vs = 24
+def build_mesh(submeshes, offsets=None, uv_sets=1):
+    """rfa_vehicle.build_mesh's block, written as the game's chunks have it: 24-byte vertices, one UV set (or, with
+    uv_sets 2, 28-byte ones with the submesh's second UV set after the first, as 81 of the game's objects and two of
+    its level pieces have them: the shaders that scroll a second layer read it); each submesh with its offset (3
+    floats in its table entry, 0 for none)."""
+    vs = 24 if uv_sets == 1 else 28
     verts = bytearray()
     indices, blocks, table = [], [], []
     base = 0
@@ -333,6 +335,9 @@ def build_mesh(submeshes, offsets=None):
             verts += bytes([rv._pack_byte(nx), rv._pack_byte(ny), rv._pack_byte(nz), 0])
             verts += bytes([rv._pack_byte(t[0]), rv._pack_byte(t[1]), rv._pack_byte(t[2]), int(t[3]) & 0xFF])
             verts += struct.pack("<2h", *(max(-32768, min(32767, int(round(x * 1024)))) for x in (u, w)))
+            if uv_sets == 2:
+                u2, w2 = sm.uvs2[v] if v < len(sm.uvs2) else (u, w)
+                verts += struct.pack("<2h", *(max(-32768, min(32767, int(round(x * 1024)))) for x in (u2, w2)))
         lo = [min((p[a] for p in sm.positions), default=0.0) for a in range(3)]
         hi = [max((p[a] for p in sm.positions), default=0.0) for a in range(3)]
         count = 0
@@ -359,7 +364,7 @@ def build_mesh(submeshes, offsets=None):
     m = bytearray(0x60)
     struct.pack_into("<4I", m, 0, 9, crc, 0, len(g))
     struct.pack_into("<4I", m, 0x10, 1, len(table), 0x60, base)
-    m[0x20], m[0x21], m[0x22], m[0x23] = vs, 2, 1, 0
+    m[0x20], m[0x21], m[0x22], m[0x23] = vs, 2, uv_sets, 0
     struct.pack_into("<6f", m, 0x24, 1, 1, 1, 0, 0, 0)
     struct.pack_into("<3I", m, 0x3C, voff, len(indices), ioff)
     m[0x48], m[0x49] = 4 if wide else 2, 0

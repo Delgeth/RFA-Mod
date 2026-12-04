@@ -3,7 +3,8 @@
 --
 -- Groups the top menu by game: Red Faction: Armageddon (Continue, New Game, New Game+, Load Game, the
 -- downloadable content, Infestation and Ruin) and Red Faction: Guerrilla (the Guerrilla world, and its
--- builder), then Level editor (Launch editor, Create level, Delete custom level), Options, Extras and Quit; Options > Main Menu sets how ([MainMenu] in
+-- builder), then Custom missions (RFA-Mod's own missions on levels made with the editor: its mode is still
+-- being built, so for now it says so), then Level editor (Launch editor, Create level, Delete custom level), Options, Extras and Quit; Options > Main Menu sets how ([MainMenu] in
 -- rfa_mods.ini: the layout by game or the game's classic one, Continue at the top, which entries show,
 -- the descriptions, the decorations, opening where you left off, the style: Classic or Modern, a flat,
 -- sharp look in one accent colour, see rfa_modern_style). Adds Level editor (Create level: starts the editor; Delete custom level: deletes a Ruin level made
@@ -32,6 +33,7 @@ local DLC_ID					= 10
 local LEVEL_EDITOR_ID			= 11 -- [RFA]
 local CAMPAIGN_ID				= 12 -- [RFA] Red Faction: Armageddon
 local GUERRILLA_ID				= 13 -- [RFA] Red Faction: Guerrilla
+local CUSTOM_MISSIONS_ID		= 14 -- [RFA] missions made with RFA-Mod, on levels made with the editor
 
 -- Red Faction: Guerrilla sub-menu -- [RFA]
 local GUERRILLA_WORLD_ID		= 601 -- [RFA]
@@ -119,6 +121,10 @@ local MENU_DATA = {
 
 	MAIN_GUERRILLA = { -- [RFA]
 		{label = "RED FACTION: GUERRILLA",	id = GUERRILLA_ID}, -- [RFA]
+	}, -- [RFA]
+
+	MAIN_CUSTOM_MISSIONS = { -- [RFA]
+		{label = "CUSTOM MISSIONS",		id = CUSTOM_MISSIONS_ID}, -- [RFA]
 	}, -- [RFA]
 
 	MAIN_LEVEL_EDITOR = { -- [RFA]
@@ -392,13 +398,14 @@ function ui_main_menu_quit_game_return(return_value)
 end
 
 -- [RFA] Options > Main Menu's settings ([MainMenu] in rfa_mods.ini), read each time the menu is made.
-local Rfa_mm = {group = true, continue_at_top = true, guerrilla = true, level_editor = true, descriptions = true,
+local Rfa_mm = {group = true, continue_at_top = true, guerrilla = true, custom_missions = true, level_editor = true, descriptions = true,
 	decorations = true, remember = true} -- [RFA]
 local function rfa_read_main_menu_settings() -- [RFA]
 	local function on(key) return rfa_get_setting("MainMenu", key, 1) ~= 0 end -- [RFA]
 	Rfa_mm.group = on("GroupByGame") -- [RFA]
 	Rfa_mm.continue_at_top = on("ContinueAtTop") -- [RFA]
 	Rfa_mm.guerrilla = on("ShowGuerrilla") -- [RFA]
+	Rfa_mm.custom_missions = on("ShowCustomMissions") -- [RFA]
 	Rfa_mm.level_editor = on("ShowLevelEditor") -- [RFA]
 	Rfa_mm.descriptions = on("Descriptions") -- [RFA]
 	Rfa_mm.decorations = on("Decorations") -- [RFA]
@@ -454,6 +461,7 @@ function ui_main_menu_construct_top_menu_from_flags()
 		tack_on_data(MENU_DATA.ARMAGEDDON_MODES) -- [RFA] Infestation and Ruin, as the game had them
 		end -- [RFA]
 		if Rfa_mm.guerrilla then tack_on_data(MENU_DATA.MAIN_GUERRILLA) end -- [RFA]
+		if Rfa_mm.custom_missions then tack_on_data(MENU_DATA.MAIN_CUSTOM_MISSIONS) end -- [RFA]
 		if Rfa_mm.level_editor then tack_on_data(MENU_DATA.MAIN_LEVEL_EDITOR) end -- [RFA]
 
 		-- Everything else
@@ -693,6 +701,9 @@ function ui_main_menu_set_screen_hint(new_tier)
 	elseif current_id == GUERRILLA_ID then -- [RFA]
 		Hint_bar:set_value("Red Faction: Guerrilla's world, built from your own copy of Guerrilla") -- [RFA]
 
+	elseif current_id == CUSTOM_MISSIONS_ID then -- [RFA]
+		Hint_bar:set_value("Play missions made with RFA-Mod on levels made with the level editor") -- [RFA]
+
 	elseif current_id == LEVEL_EDITOR_ID then -- [RFA]
 		Hint_bar:set_value("Make your own Ruin levels in RFA-Mod's level editor, or delete the ones you made") -- [RFA]
 
@@ -759,6 +770,9 @@ function ui_main_menu_button_a(event, acceleration)
 
 	elseif current_id == GUERRILLA_BUILD_ID then -- [RFA]
 		ui_main_menu_rfa_guerrilla_build() -- [RFA]
+
+	elseif current_id == CUSTOM_MISSIONS_ID then -- [RFA]
+		ui_main_menu_rfa_custom_missions() -- [RFA]
 
 	elseif current_id == LEVEL_EDITOR_ID then -- [RFA]
 		ui_main_menu_change_tier(LEVEL_EDITOR_TIER, 1) -- [RFA]
@@ -961,6 +975,19 @@ end -- [RFA]
 function ui_main_menu_rfa_popup_done(return_value) -- [RFA] a popup with only OK
 	Input_tracker:subscribe(true) -- [RFA]
 	Mouse_input_tracker:subscribe(true) -- [RFA]
+end -- [RFA]
+
+-- [RFA] Custom missions: the loader's rfa_custom_missions_start when it has one (it starts the mode and
+-- [RFA] returns true, or returns false and a reason); until then, a message.
+function ui_main_menu_rfa_custom_missions() -- [RFA]
+	if _GetAnyGlobalSilent("rfa_custom_missions_start") == nil then -- [RFA]
+		ui_main_menu_rfa_message("Custom missions are coming: RFA-Mod's own mission mode, for missions made in the level editor on your own levels, is still being built.") -- [RFA]
+		return -- [RFA]
+	end -- [RFA]
+	local started, reason = rfa_custom_missions_start() -- [RFA]
+	if not started then -- [RFA]
+		ui_main_menu_rfa_message(reason or "No custom missions could be started: logs\\rfa_mods.log says why.") -- [RFA]
+	end -- [RFA]
 end -- [RFA]
 
 function ui_main_menu_rfa_message(message) -- [RFA] a message with OK

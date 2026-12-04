@@ -400,6 +400,9 @@
                 <MenuItem Header="_Live" IsCheckable="True" IsChecked="{Binding IsChecked, ElementName=LiveBox, Mode=TwoWay}" />
                 <MenuItem Header="_Auto reload" IsCheckable="True" IsChecked="{Binding IsChecked, ElementName=AutoReloadBox, Mode=TwoWay}" />
                 <MenuItem Header="Save and _reload" Click="OnSaveAndReload" />
+                <Separator />
+                <MenuItem Header="_Missions..." Click="OnMissions"
+                          ToolTip="Custom missions on this level (the main menu's CUSTOM MISSIONS): where the player starts, and objectives to kill squads, reach an area or destroy a target" />
             </MenuItem>
             <MenuItem Header="_Help">
                 <MenuItem Header="_Mouse and keys" Click="OnHelpKeys" />

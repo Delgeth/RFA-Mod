@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <initializer_list>
 #include <deque>
 #include <map>
 #include <set>
@@ -1089,6 +1090,483 @@ void InstallRuinQuit() {
         rfa::Log("Could not replace the quit to the main menu; quitting a Ruin match leaves Ruin set up");
 }
 
+// Custom missions (the main menu's CUSTOM MISSIONS): RFA-Mod's own single-player missions, run as the game runs
+// its downloadable mission pack (Path to War, pack 4): game state 8, the pack's tables and mission layers, its
+// first level and mission from dlcNN_sp_levels.xtbl, its own new game and saves. Our pack is pack 7: the folder
+// build\dlc07\pc\cache\ in the game folder (dlcp07_misc.vpp_pc with the dlc07_ tables, dlcp07_missions.vpp_pc with
+// DLC_Layer_Container.asm_pc and the missions' containers, and the other archives the mode mounts).
+//   - The game finds packs by their folders (0x519B50: build\dlcNN), but takes one only if Steam says it is
+//     installed: for packs 0..6 an app id from 0x10F86F4, for later ones 0, which Steam never has. The check
+//     (SteamApps() vtable +0x18, at 0x51A0CE) is answered yes for app id 0 while our folder is there.
+//   - The menu starts Path to War by setting its action 7 (0x5919A0); the menu's frame then finds pack 4
+//     (0x5910D5: 0x518D60(4)), selects it (0x5910FB: 0x5196D0(4)) and enters state 8 (0x561310). Those two calls
+//     take the pack to start from g_menuPack: 4, or ours for the one start rfa_custom_missions_start asks for.
+//   - A pack's level loads from the pack's own folder (0x519550 passes the pack to the level loader 0x6C8630).
+//     Ours loads as the campaign's do (pack -1: the base folder and overrides\), so its missions can be on the
+//     campaign world, the Guerrilla world or levels made with the editor.
+constexpr int kRfaPack = 7;
+int g_menuPack = 4;  // the pack the main menu's next DLC start selects (Path to War's, but for ours)
+bool g_customMissionsReady = false;
+
+inline const auto FindPack = rfa::game::At<int(__cdecl*)(int pack)>(0x518D60);       // its place in the list, or -1
+inline const auto PackHasSpLevels = rfa::game::At<bool(__cdecl*)(int place)>(0x518DE0);  // record +2: dlcNN_sp_levels.xtbl
+inline const auto SelectPack = rfa::game::At<void(__cdecl*)(int pack)>(0x5196D0);
+inline const auto MenuStartPack = rfa::game::At<void(__cdecl*)()>(0x5919A0);       // the main menu's action 7
+inline const auto MissionPreset = rfa::game::At<void(__cdecl*)(DWORD)>(0x501C00);
+inline const auto MissionNameKey = rfa::game::At<DWORD(__cdecl*)(const char*)>(0xC9B2A0);
+inline const auto JoinName = rfa::game::At<void(__cdecl*)(char* out, int size, const char* name, const char* add)>(0xC95FC0);
+inline const auto LoadLevel =
+    rfa::game::At<bool(__fastcall*)(void* loader, void* unused, const char* zone, int, int, int, int pack, int)>(0x6C8630);
+inline const auto FindMission = rfa::game::At<void*(__cdecl*)(const char* name)>(0x501B50);
+inline const auto StartMission = rfa::game::At<void(__cdecl*)(void* mission, int)>(0x55F600);
+inline void* const kLevelLoader = rfa::game::At<void*>(0x1870630);
+inline const char* const kZoneExtension = rfa::game::At<const char*>(0xF83B1C);  // ".rfgzone_pc"
+
+std::wstring RfaPackFolder() { return rfa::RootDir() + L"\\build\\dlc07\\pc\\cache"; }
+
+// SteamApps()->BIsDlcInstalled(appId), as the pack scan calls it (this in ECX, the app id on the stack).
+bool __fastcall PackInstalled(void* steamApps, void*, DWORD appId) {
+    if (appId == 0 && GetFileAttributesW((RfaPackFolder() + L"\\dlcp07_misc.vpp_pc").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        static bool logged = false;
+        if (!logged) rfa::Log("Custom missions: build\\dlc07 taken as pack %d (no Steam app of its own)", kRfaPack);
+        logged = true;
+        return true;
+    }
+    if (!steamApps) return false;
+    auto check = reinterpret_cast<bool(__fastcall*)(void*, void*, DWORD)>((*reinterpret_cast<void***>(steamApps))[6]);
+    return check(steamApps, nullptr, appId);
+}
+
+// The pack menu's New Game (0x576DB0) looks up the first mission by a name written into the game:
+// "DLC04_Mission_01" (0x576FF2: push that, call 0x501B50, add esp,4), then reads it (+0x2C) without checking. In
+// our pack there is no such mission and the game crashed (exe+0x177011). It takes the first mission of the current
+// pack's own dlcNN_sp_levels.xtbl instead (Path to War's is that same DLC04_Mission_01).
+// The pack New Game is for, as 0x576DB0 itself finds it: the pack being started (0x5196E0), else the current one.
+inline const auto PackStarting = rfa::game::At<int(__cdecl*)()>(0x576D20);
+inline const auto SpLevelCount = rfa::game::At<int(__cdecl*)()>(0x519360);
+struct SpLevel;
+inline const auto SpLevelAt = rfa::game::At<SpLevel*(__cdecl*)(int)>(0x519370);
+void* __cdecl FirstPackMission();
+
+int __cdecl FindPackForMenu() { return FindPack(g_menuPack); }
+bool g_customMenuActive = false;     // our pack is the one the packs' menu (ui_dlc_menu_pc.lua) is showing
+int g_chosenCustomLevel = -1;        // the sp_levels row (of all packs') its New Game starts; -1: the pack's first
+void __cdecl SelectPackForMenu() {
+    g_customMenuActive = g_menuPack == kRfaPack;
+    g_chosenCustomLevel = -1;
+    if (g_menuPack != 4) rfa::Log("Custom missions: pack %d selected; the game enters its single-player missions", g_menuPack);
+    SelectPack(g_menuPack);
+    g_menuPack = 4;
+}
+
+// A pack's level (0x519550, cdecl): {int pack; char Level_name[64]; char Mission[32]} from dlcNN_sp_levels.xtbl.
+struct SpLevel {
+    int pack;
+    char level[64];
+    char mission[32];
+};
+static_assert(offsetof(SpLevel, mission) == 0x44, "SpLevel must match the game's record");
+
+// The chosen custom mission's sp_levels row, if one was chosen in the menu and it is still ours.
+const SpLevel* ChosenCustomLevel() {
+    if (g_chosenCustomLevel < 0 || g_chosenCustomLevel >= SpLevelCount()) return nullptr;
+    const SpLevel* level = SpLevelAt(g_chosenCustomLevel);
+    return level && level->pack == kRfaPack ? level : nullptr;
+}
+
+void* __cdecl FirstPackMission() {
+    const int pack = PackStarting();
+    if (const SpLevel* chosen = pack == kRfaPack ? ChosenCustomLevel() : nullptr)
+        if (void* mission = FindMission(chosen->mission)) return mission;
+    for (int i = 0, n = SpLevelCount(); i < n; ++i) {
+        const SpLevel* level = SpLevelAt(i);
+        if (!level || level->pack != pack) continue;
+        if (void* mission = FindMission(level->mission)) return mission;
+        rfa::Log("Custom missions: pack %d's first mission %s isn't in its missions table", pack, level->mission);
+    }
+    if (pack != 4) rfa::Log("Custom missions: no first mission found for pack %d (of %d levels); trying Path to War's", pack, SpLevelCount());
+    return FindMission("DLC04_Mission_01");
+}
+// The world's own mission start nodes: p_world_08_03 (always loaded with the campaign world) holds Mission_01A's,
+// autostart on, so the campaign's first mission started over ours (its layers world_08_03_128 and world_08_02_128,
+// its scripts). A start node's set-up (0x7EF460) looks its mission up (call 0x501B50 at 0x7EF4DF) and the node isn't
+// made when there's none. While one of our missions is the level's (the game's preset, [0x12DF308], is its key),
+// only its own start nodes find it.
+DWORD g_customMissionKey = 0;
+inline const DWORD* const kMissionPresetKey = rfa::game::At<const DWORD*>(0x12DF308);
+void* __cdecl FindMissionForStartNode(const char* name) {
+    if (g_customMissionKey && *kMissionPresetKey == g_customMissionKey && name && MissionNameKey(name) != g_customMissionKey) {
+        rfa::Log("Custom missions: the world's start node for %s is left out (the level's mission is ours)", name);
+        return nullptr;
+    }
+    return FindMission(name);
+}
+
+// A mission starts when it is asked for (0x5047E0: the mission's index, a checkpoint) and the mission system takes it
+// up (0x503DE0); StartMission (0x55F600) above only picks the loading screen. The campaign asks from a start node
+// with autostart in the world, or, for a saved game, at the end of the level's load (0x6C9110: the saved mission,
+// 0x504D70, with its checkpoint). Ours is asked for there: while the level is ours and no saved mission is, its
+// mission (index by 0x504930) is the one the load asks for, from its start (checkpoint -1).
+char g_customMissionName[32] = {};
+inline const auto SavedMission = rfa::game::At<int(__cdecl*)()>(0x504D70);
+inline const auto MissionIndex = rfa::game::At<int(__cdecl*)(const char* name)>(0x504930);
+int __cdecl MissionForLevelLoad() {
+    const int saved = SavedMission();
+    if (saved != -1 || !g_customMissionKey || *kMissionPresetKey != g_customMissionKey || !g_customMissionName[0]) return saved;
+    const int index = MissionIndex(g_customMissionName);
+    static int told = -2;
+    if (told != index) rfa::Log("Custom missions: the level's load starts mission %s (index %d)", g_customMissionName, index);
+    told = index;
+    return index;
+}
+
+// Diagnostics while one of our missions plays: why the game won't spawn one of its squads ("sf_spawn_squad: unable
+// to spawn"). A squad spawn node's spawn (0x800040, thiscall: the node, -1, 0) gives -1; on the way it makes the squad
+// (0x5080A0, thiscall: the spawn's description), which is checked by 0x507DC0 (where and which squad) and 0x508700
+// (its +0x98: how it is placed and its team). Each failure while ours plays is logged with those answers (the first 12;
+// if none is logged, the node's spawn gave up before making it).
+// (Only 0x5080A0 is wrapped: guerrilla_people wraps the node's spawn.)
+constexpr DWORD kMakeSquad = 0x5080A0;
+using MakeSquadFn = void*(__fastcall*)(BYTE* spawn, void*);
+MakeSquadFn g_makeSquad;
+inline const auto SpawnCheckWhere = rfa::game::At<bool(__fastcall*)(BYTE* spawn, void*)>(0x507DC0);
+inline const auto SpawnCheckPlacing = rfa::game::At<bool(__fastcall*)(BYTE* placing, void*)>(0x508700);
+int g_squadLogs = 0;
+bool OursPlaying() { return g_customMissionKey && *kMissionPresetKey == g_customMissionKey; }
+void* __fastcall MakeSquadHook(BYTE* spawn, void* unused) {
+    void* squad = g_makeSquad(spawn, unused);
+    if (!squad && spawn && OursPlaying() && g_squadLogs < 12) {
+        ++g_squadLogs;
+        const float* at = reinterpret_cast<const float*>(spawn);
+        const DWORD* d = reinterpret_cast<const DWORD*>(spawn);
+        rfa::Log("Custom missions: a squad isn't made: at %.1f %.1f %.1f; squad def %08lX (+34), +38 %08lX, +3C %08lX, +40 %08lX, "
+                 "+94 %08lX; placing %ld team %ld (+98, +9C), +B4 %08lX; checks: where/which %d, placing %d",
+                 at[0], at[1], at[2], d[0x34 / 4], d[0x38 / 4], d[0x3C / 4], d[0x40 / 4], d[0x94 / 4],
+                 static_cast<long>(d[0x98 / 4]), static_cast<long>(d[0x9C / 4]), d[0xB4 / 4],
+                 SpawnCheckWhere(spawn, nullptr), SpawnCheckPlacing(spawn + 0x98, nullptr));
+    }
+    return squad;
+}
+
+// The mission complete screen. A pack's mission that ends with sf_mf_mission_success / sf_mission_terminate fades out
+// and, with no next mission or completion video, stays black. Our missions end instead with
+// sf_mf_mission_failure("RFA_MISSION_COMPLETE"): the game's mission-over screen (ui_failure.lua) comes up, and our
+// ui_failure.lua shows MISSION COMPLETE and the mission's name there (asking rfa_custom_mission_won()), then goes back
+// to the main menu. sf_mf_mission_failure is 0x94ECF0 (cdecl: the script's call, its owner, its arguments; the reason
+// is argument 0, read with 0x93ECC0, thiscall on the call: 0, the arguments, the owner).
+constexpr DWORD kMissionFailure = 0x94ECF0;
+constexpr size_t kMissionFailurePrologue = 6;  // push ebp / mov ebp,esp / sub esp,8
+constexpr char kMissionCompleteReason[] = "RFA_MISSION_COMPLETE";
+// The editor's missions fail with these (MissionLayer: a time limit run out, the mission's area left too long); the
+// screen says MISSION FAILED with the line here. Another reason of ours shows as it is.
+struct FailedReason { const char* reason; const char* line; };
+constexpr FailedReason kFailedReasons[] = {
+    {"RFA_FAILED_TIME", "OUT OF TIME"},
+    {"RFA_FAILED_AREA", "YOU LEFT THE MISSION AREA"},
+};
+using MissionFailureFn = void(__cdecl*)(void* call, void* owner, void* args);
+MissionFailureFn g_missionFailure;
+inline const auto ScriptArgument = rfa::game::At<const char*(__fastcall*)(void* call, void*, int index, void* args, void* owner)>(0x93ECC0);
+std::string g_customMissionWon;  // the label of the mission of ours just completed (or failed), until the next level loads
+bool g_customMissionFailed = false;  // it failed (MISSION FAILED), rather than completed
+std::string g_customMissionFailLine;  // why, for the screen's line
+// The game opens that screen itself only in its campaign state: the mission's end (0x503950) calls 0x578D30 when
+// 0x53FE80 (the game state's kind) is 2, and a pack's mode isn't. So it is opened here as 0x578D30 does: the heading
+// and the line under it (0x135AE60, 64 bytes; 0x135ADE0, 128; ui_failure.lua's fail_header_responder reads them), then
+// the screens 21 and 24 (ui_failure) pushed on the screen stack (0x58C040, thiscall on 0x135CE10: the screen).
+inline char* const kFailureHeading = rfa::game::At<char*>(0x135AE60);
+inline char* const kFailureLine = rfa::game::At<char*>(0x135ADE0);
+inline void* const kScreenStack = rfa::game::At<void*>(0x135CE10);
+inline const auto PushScreen = rfa::game::At<void(__fastcall*)(void* stack, void*, int screen)>(0x58C040);
+constexpr int kFailureBackdropScreen = 0x15, kFailureScreen = 0x18;
+// Any other failure of ours (the editor's time limits and mission areas) opens the same screen with MISSION FAILED, for
+// the same reason: a pack's mode opens none, and the mission ends to black.
+void __cdecl MissionFailureHook(void* call, void* owner, void* args) {
+    bool ours = false;
+    if (call && OursPlaying()) {
+        const char* reason = ScriptArgument(call, nullptr, 0, args, owner);
+        ours = true;
+        g_customMissionWon = g_customMissionName;
+        for (char& c : g_customMissionWon) c = c == '_' ? ' ' : static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        g_customMissionFailed = !(reason && _stricmp(reason, kMissionCompleteReason) == 0);
+        g_customMissionFailLine = g_customMissionWon;
+        if (g_customMissionFailed) {
+            g_customMissionFailLine = reason && reason[0] ? reason : "";
+            for (const FailedReason& known : kFailedReasons)
+                if (reason && _stricmp(reason, known.reason) == 0) g_customMissionFailLine = known.line;
+        }
+    }
+    g_missionFailure(call, owner, args);
+    if (ours) {
+        strncpy_s(kFailureHeading, 64, g_customMissionFailed ? "MISSION FAILED" : "MISSION COMPLETE", _TRUNCATE);
+        strncpy_s(kFailureLine, 128, g_customMissionFailLine.c_str(), _TRUNCATE);
+        PushScreen(kScreenStack, nullptr, kFailureBackdropScreen);
+        PushScreen(kScreenStack, nullptr, kFailureScreen);
+        rfa::Log("Custom missions: %s %s; the mission-over screen opens", g_customMissionName,
+                 g_customMissionFailed ? ("failed: " + g_customMissionFailLine).c_str() : "complete");
+    }
+}
+
+// A level of its own archive (build\pc\cache\<level>.vpp_pc: the editor's new levels, in overrides\, and the game's
+// Ruin maps) rather than a zone of a streamed world (world_08_03 of the campaign's world_l0 and zonescript_world). The
+// level loader (0x6C8630) takes which by its third argument, kept at loader +0x2514 bit 6 ("single"; 0x6C91F0 opens
+// the level's own archive then, and skips the world's territory set-up at 0x6C9843): Ruin's match start (0x50F4F5)
+// passes 1, a pack's level (0x519550) 0. A custom mission's level is taken as one of its own when such an archive is
+// there.
+bool IsSingleArchiveLevel(const char* level) {
+    if (!level || !level[0] || strchr(level, '\\') || strchr(level, '/')) return false;
+    std::wstring name;
+    for (const char* c = level; *c; ++c) name += static_cast<wchar_t>(static_cast<unsigned char>(*c));
+    for (const wchar_t* folder : {L"\\overrides\\build\\pc\\cache\\", L"\\build\\pc\\cache\\"})
+        if (GetFileAttributesW((rfa::RootDir() + folder + name + L".vpp_pc").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    return false;
+}
+
+// The level's archives are mounted by 0x6B40D0 (cdecl: the level's name, streamed, the DLC pack or -1), called from the
+// level's open (0x6C91F0) at 0x6C971C. "Streamed" asks for a world's layers, <level>_l0.vpp_pc and on; without it the
+// level's own archive, build\pc\cache\<level>.vpp_pc. The open passes streamed unless a Ruin match is on (0x511930)
+// or multiplayer ([0x2685118]), whatever the single flag says, so a custom mission on a level of its own archive asked
+// for ruin01_l0.vpp_pc ("Could not find territory ruin01.rfgzone_pc"). While one of ours loads with the single flag
+// (loader +0x2514 bit 6, set by LoadSpLevel), its archive is asked for as Ruin's are: not streamed, from no pack.
+inline const auto MountLevelArchives = rfa::game::At<char(__cdecl*)(const char* level, int streamed, int pack)>(0x6B40D0);
+char __cdecl MountLevelArchivesHook(const char* level, int streamed, int pack) {
+    const BYTE flags = *(static_cast<const BYTE*>(kLevelLoader) + 0x2514);
+    if (streamed && g_customMissionKey && (flags & 0x40)) {
+        rfa::Log("Custom missions: %s mounted as a level of its own archive (not a streamed world)", level ? level : "?");
+        streamed = 0;
+        pack = -1;
+    }
+    return MountLevelArchives(level, streamed, pack);
+}
+
+// 0x6C8890: the level loader's mission preset (thiscall: the key; [loader+0x2594]).
+inline const auto SetLevelMissionPreset = rfa::game::At<bool(__fastcall*)(void* loader, void* unused, DWORD key)>(0x6C8890);
+void __cdecl LoadSpLevel(SpLevel* level) {
+    if (!level) return;
+    if (level->pack == kRfaPack)  // New Game takes the pack's first row; the menu may have chosen another of ours
+        if (const SpLevel* chosen = ChosenCustomLevel()) level = const_cast<SpLevel*>(chosen);
+    // The level loader keeps its own preset (loader +0x2594, set by 0x6C8890 as the campaign's New Game does) and
+    // hands it to 0x501C00 while the level loads (0x6C8A00), then clears it: 0 there undid ours, so the first mission
+    // (Mission_01A) was the one running, with its layers and scripts. Both are set.
+    const DWORD key = MissionNameKey(level->mission);
+    g_customMissionKey = level->pack == kRfaPack ? key : 0;
+    g_customMissionWon.clear();
+    g_customMissionFailed = false;
+    g_customMissionFailLine.clear();
+    strncpy_s(g_customMissionName, level->mission, _TRUNCATE);
+    MissionPreset(key);
+    SetLevelMissionPreset(kLevelLoader, nullptr, key);
+    char zone[64];
+    JoinName(zone, sizeof(zone), level->level, kZoneExtension);
+    const int pack = level->pack == kRfaPack ? -1 : level->pack;
+    const bool single = level->pack == kRfaPack && IsSingleArchiveLevel(level->level);
+    if (level->pack == kRfaPack)
+        rfa::Log("Custom missions: loading %s from the game's own folders%s, then mission %s", zone,
+                 single ? " (a level of its own archive, as Ruin loads its maps)" : "", level->mission);
+    LoadLevel(kLevelLoader, nullptr, zone, 1, single ? 1 : 0, 0, pack, 0);
+    if (void* mission = FindMission(level->mission)) StartMission(mission, -1);
+    else if (level->pack == kRfaPack) rfa::Log("Custom missions: mission %s isn't in the missions tables", level->mission);
+}
+
+// The precache (the textures and the rest that a world's zones share, in build\pc\cache\<group>_precache.vpp_pc)
+// is picked per zone from a table that 0x6B47D0(pack) reads: the game's precache.xtbl, or a pack's
+// dlcNN_precache.xtbl. Choosing a pack (0x517A3F) reads the pack's own, and ours has none of the world's groups, so
+// every zone took the pack's empty "dlc07" precache: the start zone waited for its textures for ever (the loading
+// screen stayed up; "start_zone->state == WZS_LOADED"). Our pack's levels are the game's worlds: it reads the game's.
+inline const auto ReadPrecacheTable = rfa::game::At<void(__cdecl*)(int pack)>(0x6B47D0);
+void __cdecl PrecacheTableForPack(int pack) {
+    if (pack == kRfaPack) rfa::Log("Custom missions: the world's zones take the game's precache (precache.xtbl)");
+    ReadPrecacheTable(pack == kRfaPack ? -1 : pack);
+}
+
+// The bytes a patch replaces, checked first (this build's code).
+bool PatchIfAs(DWORD at, std::initializer_list<BYTE> expected, const BYTE* bytes, size_t size, const char* what) {
+    const BYTE* code = reinterpret_cast<const BYTE*>(at);
+    size_t i = 0;
+    for (BYTE b : expected) {
+        if (code[i++] != b) {
+            rfa::Log("Custom missions: the game's code for %s (0x%08lX) isn't as expected; custom missions are off", what, at);
+            return false;
+        }
+    }
+    return rfa::PatchCode(reinterpret_cast<void*>(at), bytes, size);
+}
+void MakeCall(BYTE* code, DWORD from, const void* to) {
+    code[0] = 0xE8;
+    const LONG distance = static_cast<LONG>(reinterpret_cast<DWORD>(to) - (from + 5));
+    memcpy(code + 1, &distance, 4);
+}
+
+// The level pool ("level", 0x26AF7A8): made once at start-up by 0xA46B06 (mov [ebp-1F4h], 500000h; then +60000h
+// when [0x26AEB98]): 5.375 MB. The single-player mission packs' mode puts its pack's tables and missions in it too
+// (0x517B72 and the rest of 0x5174xx..0x51A3xx), and with the campaign world (or the Guerrilla world) loaded as a
+// pack's level it ran out ("Failed aligned alloc ... in level pool", then a crash). 9 MB (+60000h) gives both room.
+constexpr DWORD kLevelPoolSizeAt = 0xA46B0C, kGameLevelPool = 0x500000, kLevelPool = 0x900000;
+void InstallLevelPoolSize() {
+    if (rfa::CodeValue(kLevelPoolSizeAt) != kGameLevelPool) {
+        rfa::Log("Level pool: the game's start-up isn't as expected (0x%08lX); it keeps its own size", rfa::CodeValue(kLevelPoolSizeAt));
+        return;
+    }
+    if (rfa::PatchCode(reinterpret_cast<void*>(kLevelPoolSizeAt), &kLevelPool, sizeof(kLevelPool)))
+        rfa::Log("Level pool: %lu KB (the game's %lu KB), for custom missions' and the packs' levels", (kLevelPool + 0x60000) / 1024,
+                 (kGameLevelPool + 0x60000) / 1024);
+}
+
+void InstallCustomMissions() {
+    InstallLevelPoolSize();
+    BYTE steam[5];  // mov edx,[eax+18h] / call edx  ->  call PackInstalled
+    MakeCall(steam, 0x51A0CE, reinterpret_cast<const void*>(&PackInstalled));
+    BYTE find[10], select[10];  // push 4 / call 0x518D60 (0x5196D0) / add esp,4  ->  call ours, 5 nops
+    memset(find, 0x90, sizeof(find));
+    memset(select, 0x90, sizeof(select));
+    MakeCall(find, 0x5910D5, reinterpret_cast<const void*>(&FindPackForMenu));
+    MakeCall(select, 0x5910FB, reinterpret_cast<const void*>(&SelectPackForMenu));
+    if (!PatchIfAs(0x51A0CE, {0x8B, 0x50, 0x18, 0xFF, 0xD2}, steam, sizeof(steam), "the pack scan's Steam check") ||
+        !PatchIfAs(0x5910D5, {0x6A, 0x04, 0xE8, 0x84, 0x7C, 0xF8, 0xFF, 0x83, 0xC4, 0x04}, find, sizeof(find), "the menu's pack search") ||
+        !PatchIfAs(0x5910FB, {0x6A, 0x04, 0xE8, 0xCE, 0x85, 0xF8, 0xFF, 0x83, 0xC4, 0x04}, select, sizeof(select), "the menu's pack choice"))
+        return;
+    BYTE first[13];  // push "DLC04_Mission_01" / call 0x501B50 / add esp,4  ->  call FirstPackMission, 8 nops
+    memset(first, 0x90, sizeof(first));
+    MakeCall(first, 0x576FF2, reinterpret_cast<const void*>(&FirstPackMission));
+    if (!PatchIfAs(0x576FF2, {0x68, 0x98, 0x37, 0xF9, 0x00, 0xE8, 0x54, 0xAB, 0xF8, 0xFF, 0x83, 0xC4, 0x04}, first, sizeof(first),
+                   "the pack menu's New Game"))
+        return;
+    BYTE startNode[5], startNodeWas[5];  // call 0x501B50 (a start node's mission)  ->  call FindMissionForStartNode
+    MakeCall(startNodeWas, 0x7EF4DF, reinterpret_cast<const void*>(0x501B50));
+    MakeCall(startNode, 0x7EF4DF, reinterpret_cast<const void*>(&FindMissionForStartNode));
+    if (!PatchIfAs(0x7EF4DF, {startNodeWas[0], startNodeWas[1], startNodeWas[2], startNodeWas[3], startNodeWas[4]}, startNode,
+                   sizeof(startNode), "the mission start nodes"))
+        return;
+    for (DWORD at : {0x6C9163u, 0x6C9175u}) {  // call 0x504D70 (the saved mission)  ->  call MissionForLevelLoad
+        BYTE was[5], call[5];
+        MakeCall(was, at, reinterpret_cast<const void*>(0x504D70));
+        MakeCall(call, at, reinterpret_cast<const void*>(&MissionForLevelLoad));
+        if (!PatchIfAs(at, {was[0], was[1], was[2], was[3], was[4]}, call, sizeof(call), "the level load's mission"))
+            return;
+    }
+    g_missionFailure = reinterpret_cast<MissionFailureFn>(rfa::HookFunction(kMissionFailure, kMissionFailurePrologue, reinterpret_cast<const void*>(&MissionFailureHook)));
+    g_makeSquad = reinterpret_cast<MakeSquadFn>(rfa::HookFunction(kMakeSquad, 7, reinterpret_cast<const void*>(&MakeSquadHook)));
+    BYTE mount[5];  // call 0x6B40D0 (the level's archives)  ->  call MountLevelArchivesHook
+    MakeCall(mount, 0x6C971C, reinterpret_cast<const void*>(&MountLevelArchivesHook));
+    if (!PatchIfAs(0x6C971C, {0xE8, 0xAF, 0xA9, 0xFE, 0xFF}, mount, sizeof(mount), "the level's archives"))
+        return;
+    BYTE precache[5];  // call 0x6B47D0 (the pack's precache table)  ->  call PrecacheTableForPack
+    MakeCall(precache, 0x517A3F, reinterpret_cast<const void*>(&PrecacheTableForPack));
+    if (!PatchIfAs(0x517A3F, {0xE8, 0x8C, 0xCD, 0x19, 0x00}, precache, sizeof(precache), "the pack's precache table"))
+        return;
+    const BYTE* load = reinterpret_cast<const BYTE*>(0x519550);
+    if (load[0] != 0x55 || load[1] != 0x8B || load[2] != 0xEC || !rfa::ReplaceFunction(0x519550, reinterpret_cast<const void*>(&LoadSpLevel))) {
+        rfa::Log("Custom missions: couldn't take over the packs' level load (0x519550); custom missions are off");
+        return;
+    }
+    g_customMissionsReady = true;
+    const bool there = GetFileAttributesW(RfaPackFolder().c_str()) != INVALID_FILE_ATTRIBUTES;
+    rfa::Log("Custom missions: on (pack %d, build\\dlc07\\pc\\cache%s)", kRfaPack, there ? "" : " isn't there yet: no missions to play");
+}
+
+// Lua: rfa_custom_missions_start() -> true (the menu starts our pack as it starts Path to War: its fade, then
+// the pack's menu: New Game, Continue), or false and why.
+int __cdecl LuaCustomMissionsStart(lua_State* L) {
+    const char* why = nullptr;
+    if (!g_customMissionsReady) why = "Custom missions are off: logs\\rfa_mods.log says why.";
+    const int place = why ? -1 : FindPack(kRfaPack);
+    if (!why && place < 0)
+        why = "No custom missions are installed: the game found no build\\dlc07\\pc\\cache when it started (restart it after adding one).";
+    if (!why && !PackHasSpLevels(place)) why = "The custom missions pack has no dlc07_sp_levels.xtbl (its first level and mission).";
+    if (why) {
+        rfa::Log("Custom missions: not started: %s", why);
+        rfa::game::lua_pushboolean(L, false);
+        rfa::game::lua_pushstring(L, why);
+        return 2;
+    }
+    g_menuPack = kRfaPack;
+    MenuStartPack();
+    rfa::Log("Custom missions: starting pack %d from the main menu", kRfaPack);
+    rfa::game::lua_pushboolean(L, true);
+    return 1;
+}
+
+// The packs' menu in our mode (ui_dlc_menu_pc.lua): its title, and a row for each of our missions.
+// rfa_custom_missions_active() -> true while the menu is our pack's.
+int __cdecl LuaCustomMissionsActive(lua_State* L) {
+    rfa::game::lua_pushboolean(L, g_customMenuActive);
+    return 1;
+}
+// Our pack's sp_levels rows, in the table's order: the n-th's index in the game's list (all packs'), or -1.
+int CustomLevelIndex(int n) {
+    for (int i = 0, count = SpLevelCount(); i < count; ++i) {
+        const SpLevel* level = SpLevelAt(i);
+        if (level && level->pack == kRfaPack && n-- == 0) return i;
+    }
+    return -1;
+}
+// rfa_custom_missions_count() -> how many missions our pack has.
+int __cdecl LuaCustomMissionsCount(lua_State* L) {
+    int n = 0;
+    while (CustomLevelIndex(n) >= 0) ++n;
+    rfa::game::lua_pushnumber(L, n);
+    return 1;
+}
+// rfa_custom_missions_get(n) (from 1) -> its mission's name and its level's, then their labels for the menu (the
+// mission's in capitals with spaces for underscores, "RFA TEST"; the level's without its extension, "world_08_03"),
+// or nil. The labels are made here: the game's Lua has no string library.
+int __cdecl LuaCustomMissionsGet(lua_State* L) {
+    const int index = CustomLevelIndex(static_cast<int>(rfa::game::lua_tonumber(L, 1)) - 1);
+    const SpLevel* level = index >= 0 ? SpLevelAt(index) : nullptr;
+    if (!level) {
+        rfa::game::lua_pushnil(L);
+        return 1;
+    }
+    char mission[sizeof(level->mission) + 1] = {}, name[sizeof(level->level) + 1] = {};
+    memcpy(mission, level->mission, sizeof(level->mission));
+    memcpy(name, level->level, sizeof(level->level));
+    rfa::game::lua_pushstring(L, mission);
+    rfa::game::lua_pushstring(L, name);
+    for (char* c = mission; *c; ++c) *c = *c == '_' ? ' ' : static_cast<char>(toupper(static_cast<unsigned char>(*c)));
+    if (char* dot = strrchr(name, '.')) *dot = 0;
+    rfa::game::lua_pushstring(L, mission);
+    rfa::game::lua_pushstring(L, name);
+    return 4;
+}
+// rfa_custom_missions_choose(n) (from 1) -> true: the menu's New Game (rf4_dlc_menu_new_game) starts that mission.
+int __cdecl LuaCustomMissionsChoose(lua_State* L) {
+    const int index = CustomLevelIndex(static_cast<int>(rfa::game::lua_tonumber(L, 1)) - 1);
+    g_chosenCustomLevel = index;
+    if (const SpLevel* level = ChosenCustomLevel()) rfa::Log("Custom missions: %s chosen in the menu", level->mission);
+    rfa::game::lua_pushboolean(L, index >= 0);
+    return 1;
+}
+
+// rfa_custom_mission_won() -> the label of the mission of ours just completed ("RFA TEST"), or nil (ui_failure.lua).
+// rfa_custom_mission_won(): the mission's label once one of ours is over (nil before), whether it failed, and the
+// screen's line (the label, or why it failed).
+int __cdecl LuaCustomMissionWon(lua_State* L) {
+    if (g_customMissionWon.empty()) { rfa::game::lua_pushnil(L); return 1; }
+    rfa::game::lua_pushstring(L, g_customMissionWon.c_str());
+    rfa::game::lua_pushboolean(L, g_customMissionFailed);
+    rfa::game::lua_pushstring(L, g_customMissionFailLine.c_str());
+    return 3;
+}
+
+// After MISSION COMPLETE the game's way out of a level (rf4_failure_quit_game) lands in the packs' menu, which is ours
+// (CUSTOM MISSIONS); the player asked for the main menu, and a second level loaded in the same stay in a pack's mode
+// ran out of the level pool ("Failed aligned alloc ... in level pool"). So ui_failure.lua asks for the way out first,
+// rfa_custom_missions_leave(true), and our ui_dlc_menu_pc.lua, as it opens, asks rfa_custom_missions_leave() (true
+// once) and leaves the packs' mode as its own Back does (rf4_dlc_menu_end): the main menu, with the pack set up afresh
+// the next time.
+bool g_leaveAfterComplete = false;
+int __cdecl LuaCustomMissionsLeave(lua_State* L) {
+    if (rfa::game::lua_gettop(L) >= 1) {
+        g_leaveAfterComplete = rfa::game::lua_toboolean(L, 1) != 0;
+        return 0;
+    }
+    const bool leave = g_leaveAfterComplete;
+    g_leaveAfterComplete = false;
+    if (leave) rfa::Log("Custom missions: back to the main menu after MISSION COMPLETE");
+    rfa::game::lua_pushboolean(L, leave);
+    return 1;
+}
+
 // With LogLookups=1, the Ruin map list is logged too when a Ruin match begins
 // (rf4_wrecking_crew_begin_match → 0x50F400): the map chosen and every map's file name.
 constexpr DWORD kBeginRuinMatch = 0x50F400;
@@ -1825,6 +2303,13 @@ void __cdecl RegisterLuaFunctions(lua_State* L) {
     lua_register(L, "rfa_guerrilla_world_built", LuaGuerrillaWorldBuilt);
     lua_register(L, "rfa_open_guerrilla_builder", LuaOpenGuerrillaBuilder);
     lua_register(L, "rfa_console_command", LuaConsoleCommand);
+    lua_register(L, "rfa_custom_missions_start", LuaCustomMissionsStart);
+    lua_register(L, "rfa_custom_missions_active", LuaCustomMissionsActive);
+    lua_register(L, "rfa_custom_missions_count", LuaCustomMissionsCount);
+    lua_register(L, "rfa_custom_missions_get", LuaCustomMissionsGet);
+    lua_register(L, "rfa_custom_missions_choose", LuaCustomMissionsChoose);
+    lua_register(L, "rfa_custom_mission_won", LuaCustomMissionWon);
+    lua_register(L, "rfa_custom_missions_leave", LuaCustomMissionsLeave);
     lua_register(L, "rfa_level_editor_ready", LuaLevelEditorReady);
     lua_register(L, "rfa_load_ui_pack", LuaLoadUiPack);
     lua_register(L, "rfa_processing_popup", LuaProcessingPopup);
@@ -1946,6 +2431,7 @@ extern "C" DWORD WINAPI RFALoader_Init(LPVOID) {
     if (rfa::game::IsSupportedBuild()) {
         InstallOverrides();
         InstallRuinQuit();
+        InstallCustomMissions();
         InstallLuaFunctions();
         InstallProcessingHold();
         InstallLoadFailure();

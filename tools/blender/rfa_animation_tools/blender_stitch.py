@@ -12,6 +12,7 @@ meshes' middle, as the editor stands pieces on the ground.
 
 import os
 import re
+import struct
 
 import bpy
 from mathutils import Matrix, Vector
@@ -28,8 +29,22 @@ DONOR = "ter_ice_dome_sm.cstch_pc"  # an ice dome: one submesh, a triangle-mesh 
 # pieces), not the ice dome's, which also takes a detail map (a stand-in there hid the colour).
 MATERIAL_DONOR = (r"build\pc\cache\dlc01_precache.vpp_pc", "ter_crs_grd_bsewalcap_cnr.cstch_pc")
 OUT = ("overrides", "build", "pc", "cache")
+
+# Flowing surfaces: a material of the game's whose shader slides its texture along over time (each frame its UVs plus
+# frac(Time / 1000) x the material's Main_ScrollU / Main_ScrollV, Time in seconds), copied as the game has it.
+FLOW_ARCHIVE = r"build\pc\cache\mp_precache.vpp_pc"
+# Water: ir_ao_water, as the game's flowing puddles (ter_nat_dripflr_b: Main_Scroll 10, 11): see-through, shiny,
+# reflecting, its ripple normal map (Decal1_Normal_Map, ter_nat_water_nm) sliding over the still one. 1 repeat a
+# second is Main_Scroll 1000.
+WATER = ("ter_nat_dripflr_b.cstch_pc", "ir_ao_water", 1000.0)
+# Lava: ir_vfxmagma (the game's one: on bravo_gen_bldg_a): solid, its colour and its glow map each sliding (Main_Scroll,
+# Glow_Scroll); the shader multiplies the slide by 10 (1 repeat a second is Main_Scroll 100) and reads a second UV set,
+# so its pieces are written with two (28-byte vertices, as two of the game's pieces).
+LAVA = ("bravo_gen_bldg_a.cchk_pc", "ir_vfxmagma", 100.0)
+WATER_RIPPLES = ("ter_nat_water_nm.cvbm_pc", "ter_nat_water_nm.tga")
+DECAL1_NORMAL_MAP = rf.name_hash("Decal1_Normal_Map")
 COLLISION_NAMES = re.compile(r"(^|[._ -])(col|coll|collision|phys|physics)([._ -]|\d|$)", re.IGNORECASE)
-MAX_VERTICES = 65535  # 16-bit indices, as the game's pieces (and the collision's triangles) have
+MAX_VERTICES = 32767  # 16-bit indices, as the game's pieces have, over both copies of the mesh (see rfa_stitch.SECOND_MESH)
 
 
 def _prefs(context):
@@ -89,7 +104,71 @@ def donor_materials(game_folder, donor):
     return d
 
 
-def build(context, objs, name, report=None):
+def flow_materials(game_folder, flow):
+    """The materials (one) a flowing piece is made from: WATER's or LAVA's, read from the game."""
+    file, shader, _ = WATER if flow == "WATER" else LAVA
+    rel, pf = bio.GameFiles.find(game_folder, (FLOW_ARCHIVE,), file)
+    if pf is None:
+        raise ValueError(f"the game has no {file} (in {FLOW_ARCHIVE}), whose {shader} material flowing pieces copy")
+    d = _Donor(pf.read(file))
+    d.materials = [m for m in d.materials if struct.unpack_from("<I", m["block"], 4)[0] == rf.name_hash(shader)][:1]
+    if not d.materials:
+        raise ValueError(f"{file} has no {shader} material")
+    return d
+
+
+def _scroll(speed, per_repeat):
+    """Main_Scroll for a speed in repeats a second, whole (so the slide doesn't jump when the shader's frac() wraps)."""
+    return round(speed * per_repeat * (10 if per_repeat < 1000 else 1)) / (10 if per_repeat < 1000 else 1)
+
+
+def _flowing(context, mats, flow, speed, opacity):
+    """Sets the flowing materials' slide (speed: Blender UV repeats a second, U and V: which way the texture goes) and
+    what the game's material had that the user's doesn't fill: lava glows with its own colour where no glow map is
+    given; water keeps the game's shine and ripples, and is as see-through as asked."""
+    per = (WATER if flow == "WATER" else LAVA)[2]
+    # A slide of +o shows the texture going toward -U; Blender's V is the game's upside down.
+    su, sv = _scroll(-speed[0], per), _scroll(speed[1], per)
+    ripples = None
+    for m in mats.list:
+        b = bytearray(m["block"])
+        rf.set_block_constant(b, rf.name_hash("Main_ScrollU"), (su, 0, 0, 0))
+        rf.set_block_constant(b, rf.name_hash("Main_ScrollV"), (sv, 0, 0, 0))
+        names = dict((slot, name) for slot, name in m["textures"])
+        if flow == "LAVA":
+            rf.set_block_constant(b, rf.name_hash("Glow_ScrollU"), (su, 0, 0, 0))
+            rf.set_block_constant(b, rf.name_hash("Glow_ScrollV"), (sv, 0, 0, 0))
+            rf.set_block_constant(b, rf.name_hash("Self_Illumination"), (1.0, 0, 0, 0))
+            rf.set_block_constant(b, rf.name_hash("Glow_Color"), (1.0, 1.0, 1.0, 1.0))
+            for t in m["textures"]:
+                if t[0] == bv.GLOW_MAP and t[1].lower().startswith("missing"):
+                    t[1] = names.get(rf.DIFFUSE_MAP, t[1])
+        else:
+            rf.set_block_constant(b, rf.name_hash("Main_Opacity"), (float(opacity), 0, 0, 0))
+            rf.set_block_constant(b, rf.name_hash("Specular_Color"), (0.0171, 0.0155, 0.0117, 0.05))
+            for t in m["textures"]:
+                if t[0] != DECAL1_NORMAL_MAP or not t[1].lower().startswith("missing"):
+                    continue
+                if ripples is None:
+                    ripples = _game_texture(context, mats, *WATER_RIPPLES) or "flat-normalmap_n.tga"
+                t[1] = ripples
+        m["block"] = bytes(b)
+
+
+def _game_texture(context, mats, peg_name, texture):
+    """One of the game's textures copied into the piece's own (its name), or None."""
+    from . import blender_game_textures as bgt
+    try:
+        peg, t = bgt.read_texture(_game_folder(context), FLOW_ARCHIVE, peg_name, texture)
+    except Exception:
+        return None
+    if t.name.lower() not in mats.added:
+        mats.textures.add_raw(t.name, t.width, t.height, t.format, t.flags, t.mips, bytes(peg.data[t.offset:t.offset + t.size]))
+        mats.added.add(t.name.lower())
+    return t.name
+
+
+def build(context, objs, name, report=None, surface="DEFAULT", flow="NONE", speed=(0.0, 0.0), opacity=0.5):
     """(files [(name, bytes)], drawn vertex count, collision triangle count)."""
     drawn, col = split_selection(objs)
     if not drawn:
@@ -99,9 +178,11 @@ def build(context, objs, name, report=None):
     hi = Vector([max(p[a] for p in pts) for a in range(3)])
     frame = Matrix.Translation(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
     donor = read_donor(_game_folder(context))
-    look = donor_materials(_game_folder(context), donor)
+    look = donor_materials(_game_folder(context), donor) if flow == "NONE" else flow_materials(_game_folder(context), flow)
     mats = bv._Materials(look, None, name, report or (lambda *a: None))
     sm = bv._submesh(context, drawn, frame, mats)
+    if flow != "NONE":
+        _flowing(context, mats, flow, speed, opacity)
     if not sm.positions:
         raise ValueError("the drawn meshes have no faces")
     if len(sm.positions) > MAX_VERTICES:
@@ -113,7 +194,8 @@ def build(context, objs, name, report=None):
         raise ValueError("the collision meshes have no faces")
     if len(verts) > 65536:
         raise ValueError(f"{len(verts):,} collision vertices: at most 65,536 (give it a simpler collision mesh, named …_col)")
-    c, g = rs.build(sm, verts, tris, donor, name, materials=rc.materials_section(mats.list))
+    c, g = rs.build(sm, verts, tris, donor, name, materials=rc.materials_section(mats.list), surface=rs.surface_hash(surface),
+                    uv_sets=2 if flow == "LAVA" else 1)
     files = [(name + ".cstch_pc", c), (name + ".gstch_pc", g)]
     if mats.textures.names():
         cpeg, gpeg = mats.textures.files()
@@ -121,8 +203,8 @@ def build(context, objs, name, report=None):
     return files, len(sm.positions), len(tris)
 
 
-def install(context, objs, name, report=None):
-    files, nv, nt = build(context, objs, name, report)
+def install(context, objs, name, report=None, surface="DEFAULT", flow="NONE", speed=(0.0, 0.0), opacity=0.5):
+    files, nv, nt = build(context, objs, name, report, surface, flow, speed, opacity)
     folder = os.path.join(_mod_folder(context), *OUT)
     written = []
     for fname, data in files:
@@ -156,6 +238,32 @@ def _named(context):
     return None
 
 
+_SURFACE_ITEMS = [("DEFAULT", "Default", "The game's default surface (most of its level pieces)")] + \
+                 [(n, n.replace("_", " "), f"Footsteps, tyres, bullet hits and dust as on {n.replace('_', ' ').lower()} "
+                                            f"(rfg_effect_materials.xtbl)") for n in rs.SURFACES]
+
+
+_FLOW_ITEMS = [("NONE", "Still", "The texture stays put (the game's level shader)"),
+               ("WATER", "Flowing Water", "See-through, shiny water whose texture and ripples slide along (the game's "
+                                          "ir_ao_water, as its flowing puddles)"),
+               ("LAVA", "Flowing Lava", "Solid, glowing lava whose texture slides along (the game's ir_vfxmagma); "
+                                        "its glow map is the colour texture unless the material has one")]
+
+
+def _remembered(context, key, default):
+    for o in [context.active_object] + list(context.selected_objects):
+        if o is not None and key in o:
+            return o[key]
+    return default
+
+
+def _surface_of(context):
+    for o in [context.active_object] + list(context.selected_objects):
+        if o is not None and o.get("rfa_stitch_surface"):
+            return o["rfa_stitch_surface"]
+    return "DEFAULT"
+
+
 class RFA_OT_stitch_export(bpy.types.Operator):
     """Export the selected meshes as a piece of level geometry (a stitch piece) for the level editor"""
     bl_idname = "rfa.stitch_export"
@@ -163,6 +271,17 @@ class RFA_OT_stitch_export(bpy.types.Operator):
 
     name: bpy.props.StringProperty(name="Name", default="my_piece",
                                    description="The piece's name (its files' and the level editor's)")
+    surface: bpy.props.EnumProperty(name="Surface", items=_SURFACE_ITEMS, default="DEFAULT",
+                                    description="What it sounds and looks like to walk, drive and shoot on")
+    flow: bpy.props.EnumProperty(name="Texture", items=_FLOW_ITEMS, default="NONE",
+                                 description="Whether its texture slides along, as the game's water and lava")
+    speed: bpy.props.FloatVectorProperty(name="Flow (U, V)", size=2, default=(0.0, 0.05), step=1, precision=3,
+                                         soft_min=-1.0, soft_max=1.0,
+                                         description="How fast the texture slides, in its repeats a second along the "
+                                                     "UV map's U and V (the way it goes: positive is toward +U / +V)")
+    opacity: bpy.props.FloatProperty(name="Opacity", default=0.5, min=0.0, max=1.0,
+                                     description="How much of the water's colour shows (the game's puddles: 0.09, "
+                                                 "mostly reflection)")
 
     @classmethod
     def poll(cls, context):
@@ -173,18 +292,38 @@ class RFA_OT_stitch_export(bpy.types.Operator):
         while top.parent is not None:
             top = top.parent
         self.name = _named(context) or _safe(top.name)
+        if _surface_of(context) in {i[0] for i in _SURFACE_ITEMS}:
+            self.surface = _surface_of(context)
+        if _remembered(context, "rfa_stitch_flow", "NONE") in {i[0] for i in _FLOW_ITEMS}:
+            self.flow = _remembered(context, "rfa_stitch_flow", "NONE")
+        sp = _remembered(context, "rfa_stitch_flow_speed", None)
+        if sp is not None and len(sp) == 2:
+            self.speed = tuple(sp)
+        self.opacity = float(_remembered(context, "rfa_stitch_flow_opacity", 0.5))
         return context.window_manager.invoke_props_dialog(self, width=340)
 
     def draw(self, context):
         drawn, col = split_selection(context.selected_objects)
         self.layout.prop(self, "name")
+        self.layout.prop(self, "surface")
+        self.layout.prop(self, "flow")
+        if self.flow != "NONE":
+            self.layout.prop(self, "speed")
+            if self.flow == "WATER":
+                self.layout.prop(self, "opacity")
+            if self.surface == "DEFAULT":
+                self.layout.label(text=f"Surface Default: sounds as {'Water' if self.flow == 'WATER' else 'Magma'}", icon="INFO")
         self.layout.label(text=f"Drawn: {len(drawn)} mesh(es)", icon="MESH_DATA")
         self.layout.label(text="Stood on: " + ("the same meshes" if col is drawn else f"{len(col)} collision mesh(es)"), icon="MOD_PHYSICS")
 
     def execute(self, context):
         name = _safe(self.name)
         try:
-            written, nv, nt = install(context, list(context.selected_objects), name, self.report)
+            surface = self.surface
+            if surface == "DEFAULT" and self.flow != "NONE":
+                surface = "Water" if self.flow == "WATER" else "Magma"
+            written, nv, nt = install(context, list(context.selected_objects), name, self.report, surface, self.flow,
+                                      tuple(self.speed), self.opacity)
         except Exception as ex:
             import traceback
             traceback.print_exc()
@@ -192,6 +331,10 @@ class RFA_OT_stitch_export(bpy.types.Operator):
             return {"CANCELLED"}
         for o in _meshes(context.selected_objects):
             o["rfa_stitch"] = name
+            o["rfa_stitch_surface"] = self.surface
+            o["rfa_stitch_flow"] = self.flow
+            o["rfa_stitch_flow_speed"] = list(self.speed)
+            o["rfa_stitch_flow_opacity"] = self.opacity
         for p in written:
             print("RFA Animation Tools: wrote", p)
         self.report({"INFO"}, f"{name}: {nv:,} vertices drawn, {nt:,} collision triangles, {len(written)} files. In the "

@@ -3,7 +3,9 @@
 --
 -- In the Guerrilla world it offers Guerrilla's death menu: CONTINUE (Guerrilla's respawn: Mason wakes at
 -- a safehouse with the world as he left it; guerrilla_save's rfg_respawn_available and rfg_respawn) in
--- place of LOAD CHECKPOINT, then LOAD GAME and QUIT GAME. Everywhere else it is the game's own. Every
+-- place of LOAD CHECKPOINT, then LOAD GAME and QUIT GAME. When a custom mission (CUSTOM MISSIONS) is
+-- complete it is MISSION COMPLETE with the mission's name and CONTINUE, back to the main menu. Everywhere
+-- else it is the game's own. Every
 -- line we added or changed is marked [RFA]; everything else is the game's original script. Only the
 -- [RFA] lines are this project's (GNU GPL version 3 or later, see LICENSE); the rest belongs to the
 -- game's owners. To compare with the original, extract it with the editor.
@@ -12,6 +14,7 @@ local CHECKPOINT_ID		= 1
 local LOAD_GAME_ID		= 2
 local QUIT_GAME_ID		= 3
 local RESPAWN_ID		= 4 -- [RFA] CONTINUE in the Guerrilla world (guerrilla_save)
+local RFA_COMPLETE_ID	= 5 -- [RFA] a custom mission complete: CONTINUE goes back to the main menu
 
 local OPTIONS_INFOS = {
 	CHECKPOINT_ADDON = { 
@@ -22,6 +25,10 @@ local OPTIONS_INFOS = {
 		{label = "MENU_LOAD_GAME",			id = LOAD_GAME_ID},
 	},
 	
+	RFA_COMPLETE_ADDON = { -- [RFA] a custom mission complete
+		{label = "MENU_CONTINUE_UC",		id = RFA_COMPLETE_ID}, -- [RFA]
+	}, -- [RFA]
+
 	RESPAWN_ADDON = { -- [RFA] Guerrilla's CONTINUE: wake at a safehouse
 		{label = "MENU_CONTINUE_UC",		id = RESPAWN_ID}, -- [RFA]
 	}, -- [RFA]
@@ -37,6 +44,16 @@ local Option_ids = {}
 
 local List
 local End_animation
+
+-- [RFA] Custom missions (the main menu's CUSTOM MISSIONS): one of ours ends with sf_mf_mission_failure("RFA_MISSION_COMPLETE"),
+-- [RFA] which brings up this screen; then the loader's rfa_custom_mission_won() gives the mission's name, and the
+-- [RFA] screen is MISSION COMPLETE with that name and CONTINUE, back to the main menu (by itself after a few seconds).
+-- [RFA] Failing one of ours (RFA_FAILED_...) gives MISSION FAILED and why, the same way.
+local Rfa_won = nil -- [RFA] the completed mission's name, or nil (the game's own screen)
+local Rfa_failed = false -- [RFA] one of ours failed (a time limit, the mission's area): MISSION FAILED, in red
+local Rfa_line = nil -- [RFA] the screen's line: the mission's name, or why it failed
+local RFA_COMPLETE_SECONDS = 6 -- [RFA] how long MISSION COMPLETE shows before the main menu
+local Rfa_leaving = false -- [RFA]
 
 local Input_tracker
 local Mouse_input_tracker
@@ -75,8 +92,15 @@ function ui_failure_init()
 	local end_tween = Vdo_base_object:new("aspect_placer_alpha_twn_1")
 	end_tween:set_property("end_event","ui_failure_finish")
 
+	-- [RFA] A custom mission completed?
+	if _GetAnyGlobalSilent("rfa_custom_mission_won") ~= nil then -- [RFA]
+		Rfa_won, Rfa_failed, Rfa_line = rfa_custom_mission_won() -- [RFA]
+		if Rfa_failed == nil then Rfa_failed = false end -- [RFA] (an older loader gives the name alone)
+	end -- [RFA]
+
 	-- Retrieve the text we need
 	vint_dataresponder_request("fail_header_responder", "ui_failure_populate_header")
+	if Rfa_won ~= nil then ui_failure_populate_header("", "") end -- [RFA] ours, whatever the game sends
 	
 	-- Set up the list
 	Options = {}
@@ -98,17 +122,21 @@ function ui_failure_init()
 	if rfg_respawn_available ~= nil then -- [RFA]
 		rfg_respawn_ok = rfg_respawn_available() -- [RFA]
 	end -- [RFA]
-	if rfg_respawn_ok == true then -- [RFA]
+	if Rfa_won ~= nil then -- [RFA] a custom mission complete: CONTINUE only
+		tack_on_infos(OPTIONS_INFOS.RFA_COMPLETE_ADDON) -- [RFA]
+	elseif rfg_respawn_ok == true then -- [RFA] (elseif)
 		tack_on_infos(OPTIONS_INFOS.RESPAWN_ADDON) -- [RFA]
 	elseif have_state_data_in_memory() then -- [RFA] (elseif)
 		tack_on_infos(OPTIONS_INFOS.CHECKPOINT_ADDON)
 	end
 	
+	if Rfa_won == nil then -- [RFA] (the game's own options, but for a custom mission complete)
 	if is_signed_into_profile() then
 		tack_on_infos(OPTIONS_INFOS.LOAD_GAME_ADDON)
 	end
 	
 	tack_on_infos(OPTIONS_INFOS.QUIT_GAME_ADDON)
+	end -- [RFA]
 	
 	List = Vdo_list:new("fail_list")
 	List:draw_items(Options, 1)
@@ -123,7 +151,39 @@ function ui_failure_init()
 	
 	local screen_in_animate = Vdo_anim_object:new("animate_in")
 	screen_in_animate:play()
+
+	if Rfa_won ~= nil then -- [RFA] in blue (failed: the game's red), and back to the main menu by itself after a few seconds
+		if not Rfa_failed then ui_failure_rfa_blue() end -- [RFA]
+		thread_new("ui_failure_rfa_complete_wait") -- [RFA]
+	end -- [RFA]
 end
+
+-- [RFA] MISSION COMPLETE in blue: each of the screen's parts tinted red (the background, its gradients, bars, brackets,
+-- [RFA] arrows and spinner) turns blue, as bright as it was: red and blue swapped, green halfway to the red, so the
+-- [RFA] game's red (182, 36, 18) becomes (18, 109, 182), near its own highlight blue. Parts not red are left alone.
+local RFA_RED_PARTS = { -- [RFA] ui_failure.vint_doc's
+	"fail_background", "top_gradient", "bottom_gradient", "bar_top", "bar_bottom", "techno_bits", "split_line", -- [RFA]
+	"top_bracket", "bottom_bracket", "left_arrow", "up_arrow", "spinner_border", "spinner", "text_junk", "texticle1", -- [RFA]
+	"fail_heading", -- [RFA]
+} -- [RFA]
+function ui_failure_rfa_blue() -- [RFA]
+	for i, name in ipairs(RFA_RED_PARTS) do -- [RFA]
+		local part = Vdo_base_object:new(name) -- [RFA]
+		if part.handle ~= INVALID_VDO_HANDLE then -- [RFA]
+			local r, g, b = part:get_color() -- [RFA]
+			if r ~= nil and g ~= nil and b ~= nil and r > g and r > b then -- [RFA]
+				part:set_color(b, g + (r - g) / 2, r) -- [RFA]
+			end -- [RFA]
+		end -- [RFA]
+	end -- [RFA]
+end -- [RFA]
+
+function ui_failure_rfa_complete_wait() -- [RFA]
+	delay(RFA_COMPLETE_SECONDS) -- [RFA]
+	if not Rfa_leaving then -- [RFA]
+		ui_failure_leave_screen() -- [RFA]
+	end -- [RFA]
+end -- [RFA]
 
 function ui_failure_cleanup()
 	-- Blow away input events
@@ -135,6 +195,10 @@ function ui_failure_cleanup()
 end
 
 function ui_failure_populate_header(title, reason)
+	if Rfa_won ~= nil then -- [RFA] a custom mission over
+		if Rfa_failed then title = "MISSION FAILED" else title = "MISSION COMPLETE" end -- [RFA]
+		reason = Rfa_line or Rfa_won -- [RFA]
+	end -- [RFA]
 	-- Set up the title text
 	local heading = Vdo_base_object:new("fail_heading")
 	heading:set_text(title)
@@ -232,6 +296,7 @@ function ui_failure_mouse_move(event, target_handle, mouse_x, mouse_y)
 end
 
 function ui_failure_leave_screen()
+	Rfa_leaving = true -- [RFA]
 	-- Kill inputs
 	Input_tracker:subscribe(false)
 	if Mouse_input_tracker ~= nil then
@@ -256,7 +321,10 @@ function ui_failure_finish(tween_h, event_name)
 	elseif id == LOAD_GAME_ID then
 		rf4_saveload_start(true)
 		
-	elseif id == QUIT_GAME_ID then
+	elseif id == QUIT_GAME_ID or id == RFA_COMPLETE_ID then -- [RFA] (or a custom mission complete: no question)
+		if id == RFA_COMPLETE_ID and _GetAnyGlobalSilent("rfa_custom_missions_leave") ~= nil then -- [RFA] past the
+			rfa_custom_missions_leave(true) -- [RFA] CUSTOM MISSIONS menu it lands in, to the main menu
+		end -- [RFA]
 		-- Same as pause menu's exit
 		rf4_failure_quit_game()
 	end
