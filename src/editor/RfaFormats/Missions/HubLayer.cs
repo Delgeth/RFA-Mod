@@ -89,7 +89,9 @@ public static class HubLayer
     /// <summary>The most objects the hubs of one level may put into it (handles &lt;zone&gt;FD0F01..FF).</summary>
     public const int MostObjects = 255;
 
-    public static int ObjectCount(IEnumerable<MissionHub> hubs) => hubs.Sum(h => 2 + 3 * h.Givers.Count);
+    public static int ObjectCount(IEnumerable<MissionHub> hubs) => hubs.Sum(h => 2 + 3 * h.Givers.Count + h.Givers.Count(HasRing));
+
+    static bool HasRing(MissionGiver g) => g.Ring && g.RingEffect.Trim().Length > 0;
 
     /// <summary>
     /// Puts the hubs' objects into their level's zone (its handle byte <paramref name="handleZone"/>), after taking out
@@ -97,7 +99,7 @@ public static class HubLayer
     /// </summary>
     public static List<ZoneObject> AddToLevel(IReadOnlyList<MissionHub> hubs, ZoneFile zone, byte handleZone)
     {
-        if (ObjectCount(hubs) > MostObjects) throw new InvalidOperationException($"a level's hubs can put at most {MostObjects} objects into it (3 a giver, 2 a hub)");
+        if (ObjectCount(hubs) > MostObjects) throw new InvalidOperationException($"a level's hubs can put at most {MostObjects} objects into it (3 a giver, 4 with a ring, 2 a hub)");
         uint next = 1;
         uint NewHandle() => ((uint)handleZone << 24) | LevelMark | next++;
         // The flags the zone's handlers have (the world zones' are 0).
@@ -134,6 +136,9 @@ public static class HubLayer
                 ZoneObject trigger = Trigger(zone, NewHandle(), giver.AtPosition, giver.Radius);
                 triggers.Add(trigger);
                 added.Add(trigger);
+                // The ring's effect streamed in at the node (the game's ground markers are streamed effects: without
+                // this, sf_ef_play_looping plays nothing).
+                if (HasRing(giver)) added.Add(EffectStreamer(zone, NewHandle(), giver.NodePosition, giver.RingEffect.Trim()));
             }
             Vector3 at = hub.Givers.Count > 0 ? hub.Givers[0].AtPosition : hub.StartPosition;
             ZoneObject owner = Add(zone, "object_dummy", NewHandle(), at, 0.5f, [Text("dummy_type", "None"), Place(at, 0)]);
@@ -198,6 +203,22 @@ public static class HubLayer
 
             // The person, once the hub's people have streamed in
             idle.OnEnter.Add(Act("sf_spawn_squad", Obj(person)));
+            // Their ring: a looping effect on the start node while the mission can be taken (sf_ef_play_looping into a
+            // variable, as the campaign's looping effects; stopped with sf_ef_stop_effect while a mission is on).
+            int ring = -1;
+            LogicCall? PlayRing()
+            {
+                if (ring < 0) return null;
+                LogicCall play = Act("sf_ef_play_looping", LogicValue.OfText(giver.RingEffect.Trim()), PositionOf(node));
+                play.Result = ring;
+                return play;
+            }
+            if (giver.Ring && giver.RingEffect.Trim().Length > 0)
+            {
+                ring = script.Variables.Count;
+                script.Variables.Add(new LogicValue { Name = $"Ring{i + 1}", Type = LogicValueType.Object, Handle = ZoneObject.None });
+                idle.OnEnter.Add(PlayRing()!);
+            }
             // (No sf_pf_human_set_mission_invulnerable: "must be called from within a mission".)
             Edge(wait, idle, Test("ec_always_true"), 3);
             // (Spawned once: the way back from Near goes to a state of its own.)
@@ -275,10 +296,16 @@ public static class HubLayer
             Edge(go, hidden, AnyOn(hub));
             Edge(go, back, Test("ec_always_true"), 15);
             hidden.OnEnter.Add(Act("sf_of_hide_object", Obj(node)));
+            if (ring >= 0) hidden.OnEnter.Add(Act("sf_ef_stop_effect", LogicValue.OfVariable(ring)));
             hidden.OnEnter.Add(Act("sf_pf_show_custom_use_message", talk(), LogicValue.OfBoolean(false)));
             hidden.OnEnter.Add(Act("sf_pf_show_custom_use_message", LogicValue.OfText(AcceptId), LogicValue.OfBoolean(false)));
             Edge(hidden, back, NoneOn(hub));
             back.OnEnter.Add(Act("sf_of_show_object", Obj(node)));
+            if (PlayRing() is { } again)
+            {
+                back.OnEnter.Add(Act("sf_ef_stop_effect", LogicValue.OfVariable(ring)));  // (from Go after the wait, it never stopped)
+                back.OnEnter.Add(again);
+            }
             Edge(back, respawn, Not(Test("ec_squad_is_alive", Obj(person))), 0.5f);
             respawn.OnEnter.Add(Act("sf_spawn_squad", Obj(person)));
             back.OnExit.Add(Act("sf_hf_remove_help_message"));

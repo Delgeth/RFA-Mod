@@ -127,6 +127,8 @@ public static class MissionLayer
         public readonly Dictionary<EventAction, List<ZoneObject>> ActionNodes = [];          // reinforcements' spawn nodes
         public readonly List<ZoneObject> Allies = [];                                        // friendly squads' nodes
         public readonly List<(VehiclePlacement Vehicle, ZoneObject Node)> Vehicles = [];     // its vehicles', exos' and turrets' nodes
+        public ZoneObject? Wave;                                                             // its object_spawn_wave (Waves)
+        public Dictionary<ZoneObject, (SquadPlacement Squad, ZoneObject? Target)> Orders = null!;  // every squad node's orders (shared)
     }
 
     /// <summary>A vehicle's, exo's or turret's spawn node, as the campaign's (spawned by the script: spawn_prob 0; a turret is there with the layer).</summary>
@@ -198,19 +200,45 @@ public static class MissionLayer
         ]);
         playerStart.Flags = 1;
 
+        // Every squad's spawn node, and the object its orders read a place from (hung under it, as the campaign's): a
+        // patrol and its route, a dummy to move to, a box to guard, the turret to man.
+        var orders = new Dictionary<ZoneObject, (SquadPlacement Squad, ZoneObject? Target)>();
+        ZoneObject SquadSpawn(SquadPlacement q, Parts p, bool ally = false, bool wave = false)
+        {
+            ZoneObject node = Add(zone, "object_squad_spawn_node", NewHandle(), q.At, 0.5f, SquadNode(q, closet: false, ally: ally, wave: wave));
+            ZoneObject? target = q.Orders switch
+            {
+                SquadOrders.Patrol when q.Path.Count >= 2 => PatrolRoute(zone, NewHandle, q),
+                SquadOrders.MoveTo => Add(zone, "object_dummy", NewHandle(), q.GoalPosition, 0.5f, [Text("dummy_type", "None"), Place(q.GoalPosition, 0)]),
+                SquadOrders.Guard => GuardBox(zone, NewHandle(), q.GoalPosition, q.GoalRadius),
+                SquadOrders.UseTurret => p.Vehicles.Where(v => v.Vehicle.Kind == VehicleKind.Turret)
+                                                   .OrderBy(v => Vector3.Distance(v.Vehicle.At, q.At)).Select(v => v.Node).FirstOrDefault(),
+                _ => null,
+            };
+            if (target != null) zone.Attach(node, target);
+            orders[node] = (q, target);
+            return node;
+        }
+
         // The objectives' objects
         var parts = new List<Parts>();
         for (int i = 0; i < mission.Objectives.Count; i++)
         {
             MissionObjective objective = mission.Objectives[i];
-            var p = new Parts();
+            var p = new Parts { Orders = orders };
             parts.Add(p);
+            // Its vehicles first (a squad may man one of its turrets)
+            foreach (VehiclePlacement v in objective.Vehicles) p.Vehicles.Add((v, VehicleNode(zone, NewHandle(), v)));
             switch (objective.Kind)
             {
                 case ObjectiveKind.KillSquads:
                 case ObjectiveKind.Survive:
-                    foreach (SquadPlacement squad in objective.Squads)
-                        p.Nodes.Add(Add(zone, "object_squad_spawn_node", NewHandle(), squad.At, 0.5f, SquadNode(squad, closet: false)));
+                    foreach (SquadPlacement squad in objective.Squads) p.Nodes.Add(SquadSpawn(squad, p, wave: objective.HasWaves));
+                    if (objective.HasWaves && objective.Squads.Count > 0)
+                    {
+                        p.Wave = Add(zone, "object_spawn_wave", NewHandle(), objective.Squads[0].At, 0.5f, WaveProperties(objective.Waves, objective.Squads[0].At));
+                        p.Array = $"RFA_W{i + 1}";
+                    }
                     break;
                 case ObjectiveKind.MonsterCloset:
                     p.Closet = Add(zone, "object_dummy", NewHandle(), objective.AreaPosition, 0.5f,
@@ -226,22 +254,19 @@ public static class MissionLayer
                 case ObjectiveKind.ReachArea:
                 case ObjectiveKind.Escort:
                 case ObjectiveKind.UseConsole:
-                    p.Trigger = Trigger(zone, NewHandle(), objective.AreaPosition, objective.Radius);
+                    p.Trigger = Trigger(zone, NewHandle(), objective.AreaPosition, objective.Radius, objective.AreaShape);
                     p.Marker = Add(zone, "object_dummy", NewHandle(), objective.AreaPosition, 0.5f,
                                    [Text("dummy_type", "None"), Place(objective.AreaPosition, 0)]);
                     break;
             }
             // Attackers (squads that aren't what it is about), allies, and its vehicles
             if (objective.TakesAttackers)
-                foreach (SquadPlacement squad in objective.Squads)
-                    p.Nodes.Add(Add(zone, "object_squad_spawn_node", NewHandle(), squad.At, 0.5f, SquadNode(squad, closet: false)));
+                foreach (SquadPlacement squad in objective.Squads) p.Nodes.Add(SquadSpawn(squad, p));
             if (objective.HasAllies)
-                foreach (SquadPlacement squad in objective.Allies)
-                    p.Allies.Add(Add(zone, "object_squad_spawn_node", NewHandle(), squad.At, 0.5f, SquadNode(squad, closet: false)));
-            foreach (VehiclePlacement v in objective.Vehicles) p.Vehicles.Add((v, VehicleNode(zone, NewHandle(), v)));
+                foreach (SquadPlacement squad in objective.Allies) p.Allies.Add(SquadSpawn(squad, p, ally: true));
             if (objective.StartsWhen == ObjectiveStart.WhenPlayerReaches)
             {
-                p.StartTrigger = Trigger(zone, NewHandle(), objective.StartAreaPosition, objective.StartRadius);
+                p.StartTrigger = Trigger(zone, NewHandle(), objective.StartAreaPosition, objective.StartRadius, objective.StartShape);
                 p.StartMarker = Add(zone, "object_dummy", NewHandle(), objective.StartAreaPosition, 0.5f,
                                     [Text("dummy_type", "None"), Place(objective.StartAreaPosition, 0)]);
             }
@@ -269,7 +294,7 @@ public static class MissionLayer
             ]);
             respawn.Flags = 1;
         }
-        ZoneObject? areaTrigger = mission.AreaOn ? Trigger(zone, NewHandle(), mission.AreaPosition, mission.AreaRadius) : null;
+        ZoneObject? areaTrigger = mission.AreaOn ? Trigger(zone, NewHandle(), mission.AreaPosition, mission.AreaRadius, mission.AreaShape) : null;
         ZoneObject? startVehicle = mission.StartVehicle is { } sv ? VehicleNode(zone, NewHandle(), sv) : null;
 
         // The scripted events' objects: the areas that set them off, a dummy where each of their actions happens (an
@@ -278,15 +303,18 @@ public static class MissionLayer
         for (int i = 0; i < mission.Objectives.Count; i++)
             foreach (MissionEvent ev in mission.Objectives[i].Events)
             {
-                if (ev.When == EventWhen.PlayerReachesArea) parts[i].EventTriggers[ev] = Trigger(zone, NewHandle(), ev.AreaPosition, ev.Radius);
+                if (ev.HasArea) parts[i].EventTriggers[ev] = Trigger(zone, NewHandle(), ev.AreaPosition, ev.Radius, ev.Shape);
                 foreach (EventAction action in ev.Actions)
                 {
                     if (action.HasPlace)
                         parts[i].ActionPlaces[action] = Add(zone, "object_dummy", NewHandle(), action.AtPosition, 0.5f,
                                                             [Text("dummy_type", "None"), Place(action.AtPosition, action.Facing)]);
+                    // An effect is streamed in by an effect_streaming_node near it (as the campaign's layers have them);
+                    // without one, a streamed effect (most of them) never shows.
+                    if (action.Kind == EventActionKind.Effect && action.Name.Trim().Length > 0)
+                        EffectStreamer(zone, NewHandle(), action.AtPosition, action.Name.Trim());
                     if (action.Kind == EventActionKind.Reinforcements)
-                        parts[i].ActionNodes[action] = action.Squads
-                            .Select(q => Add(zone, "object_squad_spawn_node", NewHandle(), q.At, 0.5f, SquadNode(q, closet: false))).ToList();
+                        parts[i].ActionNodes[action] = action.Squads.Select(q => SquadSpawn(q, parts[i])).ToList();
                 }
             }
 
@@ -307,6 +335,43 @@ public static class MissionLayer
 
     internal static ZoneObject Add(ZoneFile zone, string cls, uint handle, Vector3 at, float half, IReadOnlyList<NewProperty> properties) =>
         zone.AddNew(NameHashes.ClassHash(cls), handle, properties, at - new Vector3(half), at + new Vector3(half));
+
+    /// <summary>
+    /// A trigger_region of a shape: a sphere of radius <paramref name="r"/>, or a box as the campaign's (trigger_shape box,
+    /// turned by its oP, BB its box in its own space: across and along its facing, from a metre under its place up to its
+    /// height; the zone's box round it all).
+    /// </summary>
+    internal static ZoneObject Trigger(ZoneFile zone, uint handle, Vector3 at, float r, RegionShape? shape)
+    {
+        if (shape is not { Box: true } b) return Trigger(zone, handle, at, r);
+        byte[] box = new byte[24];
+        float[] values = [-b.Width / 2, -1, -b.Depth / 2, b.Width / 2, b.Height - 1, b.Depth / 2];
+        for (int i = 0; i < 6; i++) BitConverter.TryWriteBytes(box.AsSpan(i * 4), values[i]);
+        float reach = MathF.Max(MathF.Sqrt(b.Width * b.Width + b.Depth * b.Depth) / 2, b.Height);
+        return Add(zone, "trigger_region", handle, at, reach,
+        [
+            Value("enabled", [1]),
+            Text("trigger_shape", "box"),
+            Value("jump_pad_velocity", new byte[12]),
+            Place(at, b.Facing),
+            Value("outer_radius", BitConverter.GetBytes(MathF.Min(b.Width, b.Depth) / 2)),
+            new NewProperty(ZoneProperty.ValueType, TriggerBox, box),
+            Text("jump_pad_type", "Set"),
+        ]);
+    }
+
+    /// <summary>
+    /// An effect_streaming_node, as the campaign's (Mission_06, Mission_08A): it loads a streamed effect (effects.xtbl's
+    /// Streaming_Category) while its zone is in, so the script can play it there. Properties: an unnamed u8 1
+    /// (0x43EE9014), oP, Streamed_Effect.
+    /// </summary>
+    internal static ZoneObject EffectStreamer(ZoneFile zone, uint handle, Vector3 at, string effect) =>
+        Add(zone, "effect_streaming_node", handle, at, 0.5f,
+        [
+            new NewProperty(ZoneProperty.ValueType, 0x43EE9014, [1]),
+            Place(at, 0),
+            Text("Streamed_Effect", effect),
+        ]);
 
     /// <summary>A trigger_region sphere, as the campaign's mission layers have them.</summary>
     internal static ZoneObject Trigger(ZoneFile zone, uint handle, Vector3 at, float r)
@@ -331,9 +396,12 @@ public static class MissionLayer
 
     /// <summary>
     /// A squad spawn node, as Path to War's (its "Move Attack" orders made "Standard", see the class); a monster
-    /// closet's as the campaign's ("Immediate Attack", the player known, leash High).
+    /// closet's as the campaign's ("Immediate Attack", the player known, leash High). Otherwise its default_orders are
+    /// the squad's orders (an order that takes a place reads it from what the node hangs under), its leash and whether it
+    /// knows where the player is as set; a spawn wave's squads (spawned by the wave, with no orders from the script)
+    /// rush the player unless told otherwise, and know where they are.
     /// </summary>
-    internal static NewProperty[] SquadNode(SquadPlacement squad, bool closet) =>
+    internal static NewProperty[] SquadNode(SquadPlacement squad, bool closet, bool ally = false, bool wave = false) =>
     [
         Text("squad_def", squad.Squad.Trim()),
         Text("special_anim_state", "Default"),
@@ -347,12 +415,108 @@ public static class MissionLayer
         Text("exo_type", squad.Riding == VehicleKind.Exo && squad.RideType.Trim().Length > 0 ? squad.RideType.Trim() : "rf_exo"),
         Value("squad_vehicle", [(byte)(squad.Riding == VehicleKind.Vehicle ? 1 : 0)]),
         Text("vehicle_type", squad.Riding == VehicleKind.Vehicle && squad.RideType.Trim().Length > 0 ? squad.RideType.Trim() : "Default Guerilla"),
-        Value("force_player_knowledge", [(byte)(closet ? 1 : 0)]),
+        Value("force_player_knowledge", [(byte)(closet || wave || squad.KnowsPlayer ? 1 : 0)]),
         Value("squad_exo", [(byte)(squad.Riding == VehicleKind.Exo ? 1 : 0)]),
         Text("ambient_action_type", "civ_stand_greet_b"),
-        Text("default_orders", closet ? "Immediate Attack" : "Standard"),
-        Text("leash_distance", closet ? "High" : "None"),
+        Text("default_orders", closet || (wave && squad.Orders == SquadOrders.Default) ? "Immediate Attack" : SquadOrderNames.GameName(squad.Orders, ally)),
+        Text("leash_distance", squad.Leash.Trim().Length > 0 ? squad.Leash.Trim() : closet ? "High" : "None"),
     ];
+
+    /// <summary>
+    /// A patrol's route, as the campaign's: a PATROL navpoint at each point (just_pos, navpoint_data version 4, obj_links to
+    /// the points before and after it: an open chain, walked back and forth or looped by the patrol's looping_patrol), and
+    /// the object_patrol at the first naming it (patrol_start), facing the second; the squad's node hangs under the patrol.
+    /// </summary>
+    static ZoneObject PatrolRoute(ZoneFile zone, Func<uint> newHandle, SquadPlacement q)
+    {
+        IReadOnlyList<Vector3> points = q.PathPoints;
+        uint[] handles = points.Select(_ => newHandle()).ToArray();
+        for (int i = 0; i < points.Count; i++)
+        {
+            var links = new List<uint>();
+            if (i > 0) links.Add(handles[i - 1]);
+            if (i + 1 < points.Count) links.Add(handles[i + 1]);
+            byte[] at = new byte[12];
+            for (int k = 0; k < 3; k++) BitConverter.TryWriteBytes(at.AsSpan(k * 4), k == 0 ? points[i].X : k == 1 ? points[i].Y : points[i].Z);
+            Add(zone, "Navpoint", handles[i], points[i], 0.5f,
+            [
+                Value("just_pos", at),
+                new NewProperty(ZoneProperty.ListType, NameHashes.PropertyHash("navpoint_data"), PatrolNavpointData()),
+                new NewProperty(ZoneProperty.ListType, NameHashes.PropertyHash("obj_links"), [.. links.SelectMany(BitConverter.GetBytes)]),
+            ]);
+        }
+        Vector3 way = points[1] - points[0];
+        float facing = MathF.Atan2(way.X, way.Z) * 180 / MathF.PI;
+        return Add(zone, "object_patrol", newHandle(), points[0], 0.5f,
+        [
+            Value("looping_patrol", [(byte)(q.Loop ? 1 : 0)]),
+            Value("combat_ready", [(byte)(q.WeaponsReady ? 1 : 0)]),
+            Value("patrol_start", BitConverter.GetBytes(handles[0])),
+            Place(points[0], facing),
+            Value("no_check_in", [1]),
+            Value("override_patrol", [1]),
+        ]);
+    }
+
+    /// <summary>A patrol navpoint's navpoint_data as the campaign's (Mission_04's): version 4, PATROL, radius 0.85, speed 3, on no navigation cell.</summary>
+    static byte[] PatrolNavpointData()
+    {
+        byte[] d = new byte[40];
+        BitConverter.TryWriteBytes(d.AsSpan(0), 4);
+        BitConverter.TryWriteBytes(d.AsSpan(4), 1);
+        d[9] = 0xD6; d[10] = 0xD7;
+        BitConverter.TryWriteBytes(d.AsSpan(12), 0.85f);
+        BitConverter.TryWriteBytes(d.AsSpan(16), 3f);
+        BitConverter.TryWriteBytes(d.AsSpan(20), 1);
+        for (int k = 32; k < 40; k++) d[k] = 0xFF;
+        return d;
+    }
+
+    /// <summary>An area for a squad to guard, as the campaign's: an object_bounding_box (bounding_box_type None, BB from the ground up 10 m).</summary>
+    static ZoneObject GuardBox(ZoneFile zone, uint handle, Vector3 at, float r)
+    {
+        byte[] box = new byte[24];
+        float[] values = [-r, 0, -r, r, 10, r];
+        for (int k = 0; k < 6; k++) BitConverter.TryWriteBytes(box.AsSpan(k * 4), values[k]);
+        return Add(zone, "object_bounding_box", handle, at, r, [Text("bounding_box_type", "None"), Place(at, 0), Value("BB", box)]);
+    }
+
+    /// <summary>
+    /// A spawn wave's properties, in the order the campaign's have them: each of its 10 waves' trigger, points and delays
+    /// (unused waves 0), and how many waves it has (an unnamed int, 0x2E3A55FA).
+    /// </summary>
+    static IReadOnlyList<NewProperty> WaveProperties(IReadOnlyList<SpawnWave> waves, Vector3 at)
+    {
+        string[] order =
+        [
+            "wave_4_max_delay", "wave_4_trigger", "wave_6_min_delay", "wave_2_points", "wave_8_trigger", "wave_10_trigger", "wave_9_min_delay",
+            "wave_3_trigger", "wave_5_trigger", "wave_4_points", "wave_9_trigger", "wave_10_max_delay", "wave_6_trigger", "wave_2_min_delay",
+            "wave_1_max_delay", "wave_1_min_delay", "OP", "wave_7_min_delay", "wave_6_points", "wave_8_max_delay", "wave_3_points",
+            "wave_2_max_delay", "wave_5_max_delay", "wave_7_trigger", "wave_10_min_delay", "wave_9_points", "wave_4_min_delay",
+            "wave_3_min_delay", "wave_1_points", "#count", "wave_6_max_delay", "wave_8_min_delay", "wave_3_max_delay", "wave_1_trigger",
+            "wave_7_points", "wave_8_points", "wave_9_max_delay", "wave_2_trigger", "wave_10_points", "wave_7_max_delay", "wave_5_min_delay",
+            "wave_5_points",
+        ];
+        int count = Math.Min(waves.Count, SpawnWave.MostWaves);
+        var properties = new List<NewProperty>();
+        foreach (string name in order)
+        {
+            if (name == "OP") { properties.Add(Place(at, 0)); continue; }
+            if (name == "#count") { properties.Add(new NewProperty(ZoneProperty.ValueType, 0x2E3A55FA, BitConverter.GetBytes(count))); continue; }
+            string[] bits = name.Split('_');  // wave, n, what(, delay)
+            int n = int.Parse(bits[1]) - 1;
+            SpawnWave? w = n < count ? waves[n] : null;
+            byte[] value = bits[2] switch
+            {
+                "trigger" => BitConverter.GetBytes(w?.Trigger ?? 0),
+                "points" => BitConverter.GetBytes(w?.Points ?? 0),
+                "min" => BitConverter.GetBytes(w?.MinDelay ?? 0f),
+                _ => BitConverter.GetBytes(w?.MaxDelay ?? 0f),
+            };
+            properties.Add(Value(name, value));
+        }
+        return properties;
+    }
 
     internal static NewProperty Text(string name, string text) =>
         new(ZoneProperty.TextType, NameHashes.PropertyHash(name), [.. Encoding.Latin1.GetBytes(text), 0]);
@@ -550,10 +714,22 @@ public static class MissionLayer
                 foreach (ZoneObject node in p.Nodes) begin.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
                 foreach (ZoneObject node in p.Nodes)
                 {
-                    begin.OnEnter.Add(Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer()));
+                    begin.OnEnter.AddRange(OrdersFor(p, node, ally: false));
                     begin.OnEnter.Add(Act("sf_of_highlight_squad", Obj(node), LogicValue.OfText("attack_large")));
                 }
                 foreach (ZoneObject node in p.Nodes) end.OnEnter.Add(Act("sf_of_remove_squad_highlight", Obj(node)));
+            }
+
+            // The game's spawn waves: the wave started with its squads' nodes (an array of them) as its first squads and
+            // its pool; stopped when the objective is done.
+            void StartWaves()
+            {
+                var array = new LogicArray { Most = p.Nodes.Count, Name = new FixedText(p.Array!), Unknown = 3 };
+                foreach (ZoneObject node in p.Nodes) array.Elements.Add(Obj(node));
+                script.Arrays.Add(array);
+                begin.OnEnter.Add(Act("sf_spawn_wave_start", Obj(p.Wave!), LogicValue.OfText(p.Array!)));
+                begin.OnEnter.Add(Act("sf_spawn_wave_pool", Obj(p.Wave!), LogicValue.OfText(p.Array!)));
+                end.OnEnter.Insert(0, Act("sf_spawn_wave_end", Obj(p.Wave!)));
             }
 
             // Its vehicles and exos spawned (a turret is there with the layer)
@@ -563,12 +739,13 @@ public static class MissionLayer
                 foreach (ZoneObject node in p.Nodes)
                 {
                     begin.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
-                    begin.OnEnter.Add(Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer()));
+                    begin.OnEnter.AddRange(OrdersFor(p, node, ally: false));
                 }
-            // Allies: spawned, marked to defend; killed, the mission is failed
+            // Allies: spawned (with their orders, but an escort's), marked to defend; killed, the mission is failed
             foreach (ZoneObject node in p.Allies)
             {
                 begin.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
+                if (objective.Kind != ObjectiveKind.Escort) begin.OnEnter.AddRange(OrdersFor(p, node, ally: true));
                 begin.OnEnter.Add(Act("sf_of_highlight_squad", Obj(node), LogicValue.OfText("defend_medium")));
                 end.OnEnter.Add(Act("sf_of_remove_squad_highlight", Obj(node)));
             }
@@ -685,6 +862,17 @@ public static class MissionLayer
                     break;
                 }
 
+                case ObjectiveKind.KillSquads when p.Wave != null:
+                {
+                    // Waves: once the last has come (ec_gem_spawn_wave_complete), done when none of its squads are left.
+                    StartWaves();
+                    LogicState last = machine.AddState($"O{i + 1}_Last");
+                    states.Add(last);
+                    Edge(begin, last, Test("ec_gem_spawn_wave_complete", Obj(p.Wave!)));
+                    Edge(last, end, Test("ec_ar_n_squads_left_alive", LogicValue.OfWhole(0), LogicValue.OfText(p.Array!)), 2);
+                    break;
+                }
+
                 case ObjectiveKind.KillSquads:
                     SpawnAndAttack();
                     CountKills(begin, () => Join(LogicConditionKind.And, p.Nodes.Select(n => Not(Test("ec_squad_is_alive", Obj(n)))).ToList()), $"O{i + 1}_K");
@@ -707,7 +895,8 @@ public static class MissionLayer
 
                 case ObjectiveKind.Survive:
                 {
-                    SpawnAndAttack();
+                    if (p.Wave != null) StartWaves();
+                    else SpawnAndAttack();
                     string timer = $"Hold{i + 1}";
                     begin.OnEnter.Add(Act("sf_lf_start_local_timer", LogicValue.OfText(timer), Ms(objective.Seconds)));
                     begin.OnEnter.Add(Act("sf_gf_hud_set_countdown", Ms(objective.Seconds), text.Clone()));
@@ -779,6 +968,39 @@ public static class MissionLayer
         return script;
     }
 
+    /// <summary>
+    /// The order a spawned squad is given (sf_af_orders, as the campaign's scripts give them): an enemy's default is to
+    /// attack the player, an ally's to keep its own; Rush, Hold and Stalk are against the player; Patrol, Move to, Guard and
+    /// Man a turret name what the node hangs under; an ambush waits by its node's orders alone.
+    /// </summary>
+    static IEnumerable<LogicCall> OrdersFor(Parts p, ZoneObject node, bool ally)
+    {
+        if (!p.Orders.TryGetValue(node, out var known))
+        {
+            if (!ally) yield return Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer());
+            yield break;
+        }
+        (SquadPlacement squad, ZoneObject? target) = known;
+        switch (squad.Orders)
+        {
+            case SquadOrders.Default:
+                if (!ally) yield return Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer());
+                break;
+            case SquadOrders.Rush:
+            case SquadOrders.Hold:
+            case SquadOrders.Stalk:
+                yield return Act("sf_af_orders", Obj(node), LogicValue.OfText(SquadOrderNames.GameName(squad.Orders, ally)), LogicValue.OfPlayer());
+                break;
+            case SquadOrders.Patrol:
+            case SquadOrders.MoveTo:
+            case SquadOrders.Guard:
+            case SquadOrders.UseTurret:
+                if (target != null) yield return Act("sf_af_orders", Obj(node), LogicValue.OfText(SquadOrderNames.GameName(squad.Orders, ally)), Obj(target));
+                else if (!ally) yield return Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer());
+                break;
+        }
+    }
+
     static LogicCall SetVariable(int index, bool value)
     {
         LogicCall call = Act("sf_vf_set_boolean", LogicValue.OfBoolean(value));
@@ -787,7 +1009,7 @@ public static class MissionLayer
     }
 
     /// <summary>An object's position, as an argument (a vector naming the object).</summary>
-    static LogicValue PositionOf(ZoneObject o) => new() { Type = LogicValueType.Vector, Form = 1, Handle = o.Handle, HandleNumber = (int)o.Number };
+    internal static LogicValue PositionOf(ZoneObject o) => new() { Type = LogicValueType.Vector, Form = 1, Handle = o.Handle, HandleNumber = (int)o.Number };
 
     /// <summary>
     /// A scripted event's state machine: waiting for its objective (its "started" variable; "done" for the end), then,
@@ -816,7 +1038,20 @@ public static class MissionLayer
                 LogicState armed = machine.AddState("Armed");
                 Edge(wait, armed, Var(started));
                 if (ev.When == EventWhen.AfterSeconds) Edge(armed, fire, Test("ec_always_true"), ev.Seconds);
-                else Edge(armed, fire, Test("ec_object_in_trigger", LogicValue.OfPlayer(), Obj(p.EventTriggers[ev])));
+                else
+                {
+                    LogicValue trigger() => Obj(p.EventTriggers[ev]);
+                    LogicCondition? set = ev.When switch
+                    {
+                        EventWhen.PlayerLeavesArea => Test("ec_gem_object_exit_trigger", LogicValue.OfPlayer(), trigger()),
+                        EventWhen.EnemyEntersArea => Test("ec_gem_any_human_enter_trigger", trigger()),
+                        EventWhen.AllyReachesArea when p.Allies.Count > 0 =>
+                            Join(LogicConditionKind.Or, p.Allies.Select(n => Test("ec_squad_is_in_trigger", Obj(n), trigger())).ToList()),
+                        EventWhen.AllyReachesArea => null,
+                        _ => Test("ec_object_in_trigger", LogicValue.OfPlayer(), trigger()),
+                    };
+                    if (set != null) Edge(armed, fire, set);
+                }
                 Edge(armed, over, Var(finished));
                 break;
             }
@@ -846,7 +1081,7 @@ public static class MissionLayer
                 case EventActionKind.Reinforcements:
                     foreach (ZoneObject node in p.ActionNodes[action]) fire.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
                     foreach (ZoneObject node in p.ActionNodes[action])
-                        fire.OnEnter.Add(Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer()));
+                        fire.OnEnter.AddRange(OrdersFor(p, node, ally: false));
                     break;
                 case EventActionKind.Message:
                     fire.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(EventMessageId(mission, objective, index, a))));

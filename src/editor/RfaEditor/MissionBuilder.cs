@@ -48,12 +48,47 @@ interface IMissionLevel
 
     /// <summary>A file of the game's as the game sees it, or null.</summary>
     byte[]? MissionReadFile(string fileName);
+
+    /// <summary>
+    /// The nearest point of the level's nav mesh (where the game puts people) to a point and how far it is (infinite if
+    /// none is within about 50 m); null if the level has no nav mesh.
+    /// </summary>
+    (Vector3 Point, float Distance)? MissionNavNearest(Vector3 at);
 }
 
-enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed, EventArea, EventPlace, Giver, StartNode, Ally, Vehicle }
+enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed, EventArea, EventPlace, Giver, StartNode, Ally, Vehicle, PathPoint, Goal, NodeRing }
 
-/// <summary>A place of a mission to show in the level's view: a point, or a sphere (<paramref name="Radius"/> over 0).</summary>
-sealed record MissionMarker(Vector3 At, float Radius, MissionMarkerKind Kind, bool Picked);
+/// <summary>What a mission place is drawn as in the level's view: the model of a squad's leader, a character, a vehicle spawn group's first vehicle, an exo or a turret.</summary>
+enum MissionLook { None, Squad, Character, VehicleSet, Exo, Turret }
+
+/// <summary>
+/// A place of a mission to show in the level's view: a point, or a sphere (<paramref name="Radius"/> over 0). Drawn with
+/// <see cref="Look"/>'s model when it has one; one with <see cref="MoveTo"/> can be picked and dragged in the view
+/// (<see cref="TurnTo"/>: turned, its facing in degrees), and <see cref="Remove"/> and <see cref="Duplicate"/> offered.
+/// </summary>
+sealed record MissionMarker(Vector3 At, float Radius, MissionMarkerKind Kind, bool Picked)
+{
+    /// <summary>What it is, the same each time the markers are made again (its owner and which of its places).</summary>
+    public (object Owner, string Slot)? Key { get; init; }
+    public string Label { get; init; } = "";
+    public MissionLook Look { get; init; }
+    public string LookName { get; init; } = "";
+    public float? Facing { get; init; }
+    public Action<Vector3>? MoveTo { get; init; }
+    public Action<float>? TurnTo { get; init; }
+    /// <summary>Picked in the view: shown in the builder (its objective or giver picked).</summary>
+    public Action? Pick { get; init; }
+    public Action? Remove { get; init; }
+    public Action? Duplicate { get; init; }
+    /// <summary>A line drawn from it through these points (a patrol's route, the way to a squad's goal).</summary>
+    public IReadOnlyList<Vector3>? Line { get; init; }
+    /// <summary>An area's shape: a box is drawn as one (turned to its facing), a sphere as a ring of <see cref="Radius"/>.</summary>
+    public RegionShape? Shape { get; init; }
+    /// <summary>People spawn here (a squad, a giver): put on the nav mesh when let go near it.</summary>
+    public bool OnNavMesh { get; init; }
+    /// <summary>What is wrong with where it is (off the nav mesh), shown over it in red; empty if nothing.</summary>
+    public string Warning { get; init; } = "";
+}
 
 /// <summary>
 /// The mission builder: the custom missions played on the open level (the main menu's CUSTOM MISSIONS), each a name,
@@ -204,7 +239,7 @@ sealed partial class MissionBuilder : UserControl
 
     sealed record SquadRow(SquadPlacement Squad)
     {
-        public override string ToString() => $"{Squad.Squad} at {Where(Squad.At)}";
+        public override string ToString() => $"{Squad.Squad} at {Where(Squad.At)}" + (Squad.OrdersSummary.Length > 0 ? $" ({Squad.OrdersSummary})" : "");
     }
 
     static string Where(Vector3 v) => string.Format(CultureInfo.InvariantCulture, "{0:0.0}, {1:0.0}, {2:0.0}", v.X, v.Y, v.Z);
@@ -303,6 +338,12 @@ sealed partial class MissionBuilder : UserControl
     async void OnBuild(object sender, RoutedEventArgs e)
     {
         if (!Save()) return;
+        // People placed off this level's nav mesh: the game puts them elsewhere (said, not stopped).
+        foreach (CustomMission m in list.Missions.Where(OnThisLevel))
+            for (int i = 0; i < m.Objectives.Count; i++)
+                foreach (SquadPlacement q in m.Objectives[i].Squads.Concat(m.Objectives[i].Allies).Where(q => q.Riding == null))
+                    if (NavWarning(q.At) is { Length: > 0 } warning)
+                        level.MissionLog($"Missions: {m.Name}, objective {i + 1}, {q.Squad} at {Where(q.At)}: {warning}");
         var button = (Button)sender;
         button.IsEnabled = false;
         status.Text = "Building the pack...";
@@ -473,7 +514,7 @@ sealed partial class MissionBuilder : UserControl
         missionPanel.Children.Add(areaOn);
         var areaWhere = new TextBlock { Text = Where(m.AreaPosition), VerticalAlignment = VerticalAlignment.Center };
         areaPart.Children.Add(Labelled("Middle", areaWhere));
-        areaPart.Children.Add(Labelled("Radius (m)", NumberBox(m.AreaRadius, r => { if (r < 10) return false; m.AreaRadius = r; return true; })));
+        ShapeEditor(areaPart, m.AreaShape, () => m.AreaRadius, r => m.AreaRadius = r, 10, UpdateMarkers);
         areaPart.Children.Add(Labelled("Seconds to return", NumberBox(m.LeaveSeconds, t => { if (t < 1) return false; m.LeaveSeconds = t; return true; })));
         areaPart.Children.Add(Buttons(
             MakeButton("Where the view points", (_, _) => { m.AreaPosition = level.MissionAimPoint(); areaWhere.Text = Where(m.AreaPosition); Changed(); }),
@@ -548,11 +589,11 @@ sealed partial class MissionBuilder : UserControl
             foreach (var (name, kind) in kinds)
             {
                 var item = new MenuItem { Header = "    " + name };
-                item.Click += (_, _) => AddObjective(objectives, kind);
+                item.Click += (_, _) => { if ((int)kind == -1) AddObjective(objectives, ObjectiveKind.KillSquads, waves: true); else AddObjective(objectives, kind); };
                 addMenu.Items.Add(item);
             }
         }
-        Group("Fight", ("Kill squads", ObjectiveKind.KillSquads), ("Monster closet", ObjectiveKind.MonsterCloset),
+        Group("Fight", ("Kill squads", ObjectiveKind.KillSquads), ("Fight waves", (ObjectiveKind)(-1)), ("Monster closet", ObjectiveKind.MonsterCloset),
               ("Hold out", ObjectiveKind.Survive), ("Destroy vehicles", ObjectiveKind.DestroyVehicles));
         Group("Go somewhere", ("Reach an area", ObjectiveKind.ReachArea), ("Escort allies", ObjectiveKind.Escort),
               ("Get in a vehicle", ObjectiveKind.EnterVehicle));
@@ -629,11 +670,18 @@ sealed partial class MissionBuilder : UserControl
         UpdateMarkers();
     }
 
-    void AddObjective(ListBox objectives, ObjectiveKind kind)
+    void AddObjective(ListBox objectives, ObjectiveKind kind, bool waves = false)
     {
         if (mission == null) return;
         var o = new MissionObjective { Kind = kind };
         Vector3 aim = level.MissionAimPoint();
+        if (waves)
+        {
+            // A start like the campaign's smaller fights: 3 waves of 6 points, each when 2 or less are left; spawned from 3 places.
+            for (int w = 0; w < 3; w++) o.Waves.Add(new SpawnWave());
+            for (int k = 0; k < 3; k++)
+                o.Squads.Add(new SquadPlacement { Squad = DefaultSquad(kind), At = Grounded(aim + new Vector3(4 * (k - 1), 0, 0)), Orders = SquadOrders.Rush });
+        }
         switch (kind)
         {
             case ObjectiveKind.ReachArea:
@@ -728,9 +776,12 @@ sealed partial class MissionBuilder : UserControl
         {
             case ObjectiveKind.KillSquads:
                 SquadsEditor(part, o, refreshList);
-                part.Children.Add(Note("The squads spawn together when the objective starts, are marked, and attack the player. It is done once all are killed. " +
-                                       "For waves, add another Kill squads objective after this one (Copy makes one to change). " +
-                                       "The mission's spawn resource gets the people each squad needs (16 at most)."));
+                part.Children.Add(Note(o.Waves.Count > 0
+                    ? "The squads above are where the waves spawn from (each spawned again and again). Done once the last wave has come and every squad is killed. " +
+                      "The mission's spawn resource gets the people each squad needs (16 at most)."
+                    : "The squads spawn together when the objective starts, are marked, and carry out their orders (by default they attack the player). " +
+                      "It is done once all are killed. For waves, turn on Waves below. The mission's spawn resource gets the people each squad needs (16 at most)."));
+                WavesEditor(part, o, refreshList);
                 break;
             case ObjectiveKind.MonsterCloset:
             {
@@ -749,7 +800,8 @@ sealed partial class MissionBuilder : UserControl
                 part.Children.Add(Labelled("Seconds", NumberBox(o.Seconds, t => { if (t < 5) return false; o.Seconds = t; return true; }, refreshList)));
                 SquadsEditor(part, o, refreshList);
                 part.Children.Add(Note("A countdown on the HUD (with the HUD line); the objective is done when it runs out. " +
-                                       "The squads (none is fine) spawn when it starts, are marked, and attack the player meanwhile."));
+                                       "The squads (none is fine) spawn when it starts, are marked, and carry out their orders meanwhile (or come in waves, below)."));
+                WavesEditor(part, o, refreshList);
                 break;
             case ObjectiveKind.ReachArea:
                 AreaEditor(part, o, refreshList);
@@ -847,7 +899,7 @@ sealed partial class MissionBuilder : UserControl
                 {
                     var where = new TextBlock { Text = Where(o.StartAreaPosition), VerticalAlignment = VerticalAlignment.Center };
                     startPart.Children.Add(Labelled("Area's middle", where));
-                    startPart.Children.Add(Labelled("Area's radius (m)", NumberBox(o.StartRadius, r => { if (r < 1) return false; o.StartRadius = r; return true; })));
+                    ShapeEditor(startPart, o.StartShape, () => o.StartRadius, r => o.StartRadius = r, 1, () => { refreshList(); UpdateMarkers(); });
                     startPart.Children.Add(Buttons(
                         MakeButton("Where the view points", (_, _) => { o.StartAreaPosition = level.MissionAimPoint(); where.Text = Where(o.StartAreaPosition); Changed(); }),
                         MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { o.StartAreaPosition = p.Position; where.Text = Where(o.StartAreaPosition); Changed(); } })));
@@ -925,8 +977,10 @@ sealed partial class MissionBuilder : UserControl
         var squads = new ListBox { MinHeight = 80, MaxHeight = 160 };
         void FillSquads()
         {
+            SquadPlacement? keep = (squads.SelectedItem as SquadRow)?.Squad ?? orderSquad;
             squads.Items.Clear();
             foreach (SquadPlacement s in list) squads.Items.Add(new SquadRow(s));
+            foreach (SquadRow row in squads.Items) if (row.Squad == keep) squads.SelectedItem = row;
             UpdateMarkers();
         }
         FillSquads();
@@ -941,7 +995,7 @@ sealed partial class MissionBuilder : UserControl
                     return;
                 }
                 if (type.Text.Trim().Length == 0) return;
-                list.Add(new SquadPlacement { Squad = type.Text.Trim(), At = level.MissionAimPoint() + new Vector3(0, 0.5f, 0) });
+                list.Add(new SquadPlacement { Squad = type.Text.Trim(), At = Grounded(level.MissionAimPoint()) });
                 Changed(); FillSquads(); refreshList(); RefreshMissionRow();
             }),
             MakeButton("Make the picked one this squad", (_, _) =>
@@ -951,11 +1005,23 @@ sealed partial class MissionBuilder : UserControl
         part.Children.Add(Buttons(
             MakeButton("Move it where the view points", (_, _) =>
             {
-                if (squads.SelectedItem is SquadRow r) { r.Squad.At = level.MissionAimPoint() + new Vector3(0, 0.5f, 0); Changed(); FillSquads(); }
+                if (squads.SelectedItem is SquadRow r) { r.Squad.At = Grounded(level.MissionAimPoint()); Changed(); FillSquads(); }
             }),
             MakeButton("Remove it", (_, _) =>
             {
                 if (squads.SelectedItem is SquadRow r) { list.Remove(r.Squad); Changed(); FillSquads(); refreshList(); RefreshMissionRow(); }
+            }),
+            MakeButton("Put them all on the nav mesh", (_, _) =>
+            {
+                int moved = 0;
+                foreach (SquadPlacement q in list.Where(q => q.Riding == null))
+                {
+                    Vector3 to = Grounded(q.At);
+                    if (Vector3.Distance(to, q.At) > 0.05f) { q.At = to; moved++; }
+                }
+                if (moved > 0) { Changed(); FillSquads(); }
+                level.MissionLog($"Missions: {moved} squad{(moved == 1 ? "" : "s")} put on the nav mesh" +
+                                 (list.Any(q => q.Riding == null && NavWarning(q.At).Length > 0) ? "; some are too far from it to move (more than 12 m): place them again." : "."));
             })));
         part.Children.Add(squads);
 
@@ -974,7 +1040,17 @@ sealed partial class MissionBuilder : UserControl
             rideType.Text = q?.RideType ?? "";
             filling = false;
         }
-        squads.SelectionChanged += (_, _) => ShowRide();
+        var ordersPart = new StackPanel();
+        bool ally = label.StartsWith("Ally", StringComparison.Ordinal);
+        squads.SelectionChanged += (_, _) =>
+        {
+            ShowRide();
+            ordersPart.Children.Clear();
+            if ((squads.SelectedItem as SquadRow)?.Squad is not { } q) return;
+            orderSquad = q;
+            if (kind != ObjectiveKind.MonsterCloset) OrdersEditor(ordersPart, q, ally, () => { squads.Items.Refresh(); refreshList(); });
+            UpdateMarkers();
+        };
         ride.SelectionChanged += (_, _) =>
         {
             if (filling || (squads.SelectedItem as SquadRow)?.Squad is not { } q) return;
@@ -990,6 +1066,12 @@ sealed partial class MissionBuilder : UserControl
         };
         part.Children.Add(Labelled("Picked squad comes", ride));
         part.Children.Add(Labelled("Its vehicle / exo", rideType));
+        part.Children.Add(ordersPart);
+        if (squads.SelectedItem is SquadRow first)
+        {
+            ShowRide();
+            if (kind != ObjectiveKind.MonsterCloset) OrdersEditor(ordersPart, first.Squad, ally, () => { squads.Items.Refresh(); refreshList(); });
+        }
     }
 
     /// <summary>Names for a vehicle's spawn group, an exo's type or a turret's type, from the zone schema (and its tables).</summary>
@@ -1093,7 +1175,7 @@ sealed partial class MissionBuilder : UserControl
     {
         var where = new TextBlock { Text = Where(o.AreaPosition), VerticalAlignment = VerticalAlignment.Center };
         part.Children.Add(Labelled("Middle", where));
-        part.Children.Add(Labelled("Radius (m)", NumberBox(o.Radius, r => { if (r < 1) return false; o.Radius = r; return true; }, refreshList)));
+        ShapeEditor(part, o.AreaShape, () => o.Radius, r => o.Radius = r, 1, () => { refreshList(); UpdateMarkers(); });
         part.Children.Add(Buttons(
             MakeButton("Where the view points", (_, _) => { o.AreaPosition = level.MissionAimPoint(); where.Text = Where(o.AreaPosition); Changed(); UpdateMarkers(); }),
             MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { o.AreaPosition = p.Position; where.Text = Where(o.AreaPosition); Changed(); UpdateMarkers(); } })));
@@ -1222,7 +1304,8 @@ sealed partial class MissionBuilder : UserControl
 
         // When
         var when = new ComboBox { Width = 300, HorizontalAlignment = HorizontalAlignment.Left };
-        foreach (string w in new[] { "When the objective starts", "A while after it starts", "When the player reaches an area", "When the objective is done" }) when.Items.Add(w);
+        foreach (string w in new[] { "When the objective starts", "A while after it starts", "When the player reaches an area", "When the objective is done",
+                                     "When the player leaves an area", "When an enemy gets into an area", "When an ally gets to an area" }) when.Items.Add(w);
         when.SelectedIndex = (int)ev.When;
         part.Children.Add(Labelled("When", when));
         var whenPart = new StackPanel();
@@ -1232,14 +1315,21 @@ sealed partial class MissionBuilder : UserControl
             whenPart.Children.Clear();
             if (ev.When == EventWhen.AfterSeconds)
                 whenPart.Children.Add(Labelled("Seconds after", NumberBox(ev.Seconds, t => { if (t < 0.1f) return false; ev.Seconds = t; return true; }, refreshEvents)));
-            else if (ev.When == EventWhen.PlayerReachesArea)
+            else if (ev.HasArea)
             {
                 var where = new TextBlock { Text = Where(ev.AreaPosition), VerticalAlignment = VerticalAlignment.Center };
                 whenPart.Children.Add(Labelled("Area's middle", where));
-                whenPart.Children.Add(Labelled("Area's radius (m)", NumberBox(ev.Radius, r => { if (r < 1) return false; ev.Radius = r; return true; }, refreshEvents)));
+                ShapeEditor(whenPart, ev.Shape, () => ev.Radius, r => ev.Radius = r, 1, () => { refreshEvents(); UpdateMarkers(); });
                 whenPart.Children.Add(Buttons(
                     MakeButton("Where the view points", (_, _) => { ev.AreaPosition = level.MissionAimPoint(); where.Text = Where(ev.AreaPosition); Changed(); }),
                     MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { ev.AreaPosition = p.Position; where.Text = Where(ev.AreaPosition); Changed(); } })));
+                whenPart.Children.Add(Note(ev.When switch
+                {
+                    EventWhen.PlayerLeavesArea => "Happens the moment the player steps out of the area (they have to have been in it).",
+                    EventWhen.EnemyEntersArea => "Happens when any enemy (any non-player, unfriendly person) gets into the area: a breach, a gate overrun.",
+                    EventWhen.AllyReachesArea => "Happens when one of this objective's ally squads (Protect, Escort) is in the area.",
+                    _ => "Happens when the player gets into the area.",
+                }));
             }
         }
         when.SelectionChanged += (_, _) =>
@@ -1247,7 +1337,8 @@ sealed partial class MissionBuilder : UserControl
             var chosen = (EventWhen)Math.Max(0, when.SelectedIndex);
             if (chosen == ev.When) return;
             ev.When = chosen;
-            Changed(); refreshEvents(); ShowWhen();
+            if (ev.HasArea && ev.AreaPosition == Vector3.Zero) ev.AreaPosition = level.MissionAimPoint();
+            Changed(); refreshEvents(); ShowWhen(); UpdateMarkers();
         };
         ShowWhen();
 
@@ -1477,7 +1568,7 @@ sealed partial class MissionBuilder : UserControl
                 List<CustomMission> here = list.Missions.Where(OnThisLevel).ToList();
                 if (here.Count == 0) { MessageBox.Show(Host, "Make a mission on this level first: a giver offers one of this level's missions.", "Missions"); return; }
                 CustomMission offered = here.FirstOrDefault(m => h.Givers.All(g => !g.Mission.Equals(m.Name, StringComparison.OrdinalIgnoreCase))) ?? here[0];
-                var g = new MissionGiver { Mission = offered.Name, Squad = DefaultGiverSquad(), AtPosition = level.MissionAimPoint() };
+                var g = new MissionGiver { Mission = offered.Name, Squad = DefaultGiverSquad(), AtPosition = Grounded(level.MissionAimPoint()) };
                 h.Givers.Add(g);
                 giver = g;
                 Changed(); FillGivers(); RefreshMissionRow();
@@ -1513,13 +1604,35 @@ sealed partial class MissionBuilder : UserControl
         part.Children.Add(Labelled("Stands at", where));
         part.Children.Add(Labelled("Facing (degrees)", NumberBox(g.Facing, f => { g.Facing = f; UpdateMarkers(); return true; })));
         part.Children.Add(Buttons(
-            MakeButton("Where the view points", (_, _) => { g.AtPosition = level.MissionAimPoint(); where.Text = Where(g.AtPosition); Changed(); refresh(); }),
+            MakeButton("Where the view points", (_, _) => { g.AtPosition = Grounded(level.MissionAimPoint()); where.Text = Where(g.AtPosition); Changed(); refresh(); }),
             MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { g.AtPosition = p.Position; where.Text = Where(g.AtPosition); Changed(); refresh(); } })));
         part.Children.Add(Labelled("Talking distance (m)", NumberBox(g.Radius, r => { if (r < 1) return false; g.Radius = r; return true; })));
         var prompt = new TextBox { Text = g.Prompt };
         prompt.LostFocus += (_, _) => { if (prompt.Text != g.Prompt) { g.Prompt = prompt.Text; Changed(); } };
         part.Children.Add(Labelled("\"Press\" line", prompt));
         part.Children.Add(Note("The mission start node stands 1.5 m behind them (on the map as the mission's start)."));
+
+        // Their ring
+        var ring = new CheckBox { Content = "An animated ring on the mission node while the mission can be taken", IsChecked = g.Ring, Margin = new Thickness(0, 6, 0, 3) };
+        var effect = new ComboBox
+        {
+            IsEditable = true, IsEnabled = g.Ring, Text = g.RingEffect,
+            ItemsSource = new[] { MissionGiver.DefaultRing, "gp_marker_area_flat_a", "gp_marker_flare_blue_a", "icon_salvage_marker_a" },
+        };
+        ring.Click += (_, _) => { g.Ring = ring.IsChecked == true; effect.IsEnabled = g.Ring; Changed(); };
+        void TakeEffect(string chosen)
+        {
+            chosen = chosen.Trim();
+            if (chosen.Length == 0 || chosen == g.RingEffect) return;
+            g.RingEffect = chosen;
+            Changed();
+        }
+        effect.LostFocus += (_, _) => TakeEffect(effect.Text);
+        effect.SelectionChanged += (_, _) => { if (effect.SelectedItem is string chosen) TakeEffect(chosen); };
+        part.Children.Add(ring);
+        part.Children.Add(Labelled("Ring effect", effect));
+        part.Children.Add(Note("A looping effect of the game's (effects.xtbl) played on the node: gp_marker_ground_a is its flat ground marker, " +
+                               "gp_marker_flare_blue_a a blue flare. It goes while any of the hub's missions is on, and comes back after."));
 
         // What they say
         part.Children.Add(Heading("Dialog"));
@@ -1563,63 +1676,5 @@ sealed partial class MissionBuilder : UserControl
         voice.LostFocus += (_, _) => { if (voice.Text.Trim() != line.Voice) { line.Voice = voice.Text.Trim(); Changed(); } };
         voice.SelectionChanged += (_, _) => { if (voice.SelectedItem is string chosen && chosen != line.Voice) { line.Voice = chosen; Changed(); } };
         into.Children.Add(Labelled("Voice line", voice));
-    }
-
-    // ---- In the level's view ------------------------------------------------------------------------
-
-    /// <summary>The picked mission's places shown in the level's view (the picked objective's brighter); none without one.</summary>
-    void UpdateMarkers()
-    {
-        if (!showMarkers) { level.ShowMissionMarkers([]); return; }
-        var markers = new List<MissionMarker>();
-        if (hub is { } hb)
-        {
-            markers.Add(new MissionMarker(hb.StartPosition, 0, MissionMarkerKind.Start, true));
-            foreach (MissionGiver g in hb.Givers)
-            {
-                markers.Add(new MissionMarker(g.AtPosition, 0, MissionMarkerKind.Giver, g == giver));
-                markers.Add(new MissionMarker(g.NodePosition, 0, MissionMarkerKind.StartNode, g == giver));
-                markers.Add(new MissionMarker(g.AtPosition, g.Radius, MissionMarkerKind.EventArea, g == giver));
-            }
-        }
-        if (mission is { } m)
-        {
-            markers.Add(new MissionMarker(m.StartPosition, 0, MissionMarkerKind.Start, true));
-            if (m.StartVehicle is { } ride) markers.Add(new MissionMarker(ride.At, 0, MissionMarkerKind.Vehicle, true));
-            if (m.AreaOn) markers.Add(new MissionMarker(m.AreaPosition, m.AreaRadius, MissionMarkerKind.MissionArea, false));
-            foreach (MissionObjective o in m.Objectives)
-            {
-                bool picked = o == objective;
-                foreach (SquadPlacement s in o.Squads) markers.Add(new MissionMarker(s.At, 0, MissionMarkerKind.Squad, picked));
-                if (o.StartsWhen == ObjectiveStart.WhenPlayerReaches) markers.Add(new MissionMarker(o.StartAreaPosition, o.StartRadius, MissionMarkerKind.StartArea, picked));
-                if (o.Checkpoint) markers.Add(new MissionMarker(o.RespawnPosition, 0, MissionMarkerKind.Respawn, picked));
-                foreach (LevelObject g in o.RemoveWhenDone) markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, picked));
-                foreach (MissionEvent ev in o.Events)
-                {
-                    bool chosen = picked && ev == pickedEvent;
-                    if (ev.When == EventWhen.PlayerReachesArea) markers.Add(new MissionMarker(ev.AreaPosition, ev.Radius, MissionMarkerKind.EventArea, chosen));
-                    foreach (EventAction a in ev.Actions)
-                    {
-                        if (a.HasPlace) markers.Add(new MissionMarker(a.AtPosition, 0, MissionMarkerKind.EventPlace, chosen));
-                        foreach (SquadPlacement q in a.Squads) markers.Add(new MissionMarker(q.At, 0, MissionMarkerKind.Squad, chosen));
-                        foreach (LevelObject g in a.Objects) markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, chosen));
-                    }
-                }
-                foreach (SquadPlacement s in o.Allies) markers.Add(new MissionMarker(s.At, 0, MissionMarkerKind.Ally, picked));
-                foreach (VehiclePlacement v in o.Vehicles) markers.Add(new MissionMarker(v.At, 0, MissionMarkerKind.Vehicle, picked));
-                switch (o.Kind)
-                {
-                    case ObjectiveKind.ReachArea:
-                    case ObjectiveKind.Escort:
-                    case ObjectiveKind.UseConsole:
-                        markers.Add(new MissionMarker(o.AreaPosition, o.Radius, MissionMarkerKind.Area, picked)); break;
-                    case ObjectiveKind.MonsterCloset: markers.Add(new MissionMarker(o.AreaPosition, 0, MissionMarkerKind.Closet, picked)); break;
-                    case ObjectiveKind.DestroyTarget or ObjectiveKind.Defend when o.Target != 0xFFFFFFFF:
-                        markers.Add(new MissionMarker(CustomMission.Vec(o.TargetPosition), 0, MissionMarkerKind.Target, picked));
-                        break;
-                }
-            }
-        }
-        level.ShowMissionMarkers(markers);
     }
 }

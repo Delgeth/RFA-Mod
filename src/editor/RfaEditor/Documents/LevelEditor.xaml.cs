@@ -105,7 +105,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     }
 
     // What the mouse is doing in the 3D view
-    enum Drag { None, Look, Slide, Circle, Handle, Sculpt, NavMesh }
+    enum Drag { None, Look, Slide, Circle, Handle, Sculpt, NavMesh, Grab }
     Drag drag;
     Point dragFrom;
     Point? pressedAt;
@@ -280,8 +280,8 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         else if (drag == Drag.Look) { }                             // flying: the keys move the camera
         else if (control && shift && e.Key == Key.C) CopyProperties();
         else if (control && shift && e.Key == Key.V) PasteProperties();
-        else if (control && e.Key == Key.D) DuplicateSelected();
-        else if (e.Key == Key.Delete) DeleteSelected();
+        else if (control && e.Key == Key.D) { if (!MissionPlaceKey(duplicate: true)) DuplicateSelected(); }
+        else if (e.Key == Key.Delete) { if (!MissionPlaceKey(duplicate: false)) DeleteSelected(); }
         else if (e.Key == Key.Q) SetTool(LevelTool.Select);
         else if (e.Key == Key.W) SetTool(LevelTool.Move);
         else if (e.Key == Key.E) SetTool(LevelTool.Rotate);
@@ -346,6 +346,9 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     {
         CommitEdit();
         selected = obj;
+        bool hadPlace = missionPicked != null;
+        missionPicked = null;  // (a mission place picked in the view: see LevelEditor.Missions.cs)
+        if (hadPlace) missionBuilder?.PlaceMoving();  // (its beam taken away)
         StartEdit();
         hotAxis = null;
         ShowSelection();
@@ -2146,6 +2149,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     /// <summary>The handles on the picked object, sized to look the same however far away it is.</summary>
     void ShowGizmo()
     {
+        if (ShowMissionGizmo()) return;
         LevelTool shown = selected == null || !Editable(selected) || tool == LevelTool.Sculpt || (tool == LevelTool.Rotate && !selected.CanTurn) ? LevelTool.Select : tool;
         if (shown == LevelTool.Select)
         {
@@ -2327,6 +2331,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         dragFrom = point;
         if (e.ChangedButton == MouseButton.Right)
         {
+            rightPressedAt = point;
             drag = Drag.Look;
             lastFrame = DateTime.Now;
             CompositionTarget.Rendering += Fly;
@@ -2349,7 +2354,12 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         {
             if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) drag = Drag.Circle;
             else if (selected != null && Editable(selected) && gizmo.HandleAt(GizmoViewport, point) is Axis axis) BeginHandleDrag(axis, point);
-            else pressedAt = point;
+            else if (MissionHandlesShown && gizmo.HandleAt(GizmoViewport, point) is Axis placeAxis && BeginMissionDrag(placeAxis, point)) { }
+            else
+            {
+                pressedAt = point;
+                if (BeginMissionGrab(point)) drag = Drag.Grab;  // a mission place under the mouse: dragged along the ground once the mouse moves
+            }
         }
         ViewArea.CaptureMouse();
         e.Handled = true;
@@ -2382,6 +2392,9 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
             case Drag.Handle:
                 DragHandle(point);
                 break;
+            case Drag.Grab:
+                if (pressedAt is Point down && (point - down).Length >= 4) GrabMissionPlace(point);
+                break;
             case Drag.Sculpt:
             case Drag.NavMesh:
                 brushAt = point;
@@ -2399,7 +2412,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
                     ShowNavMeshBrush();
                     break;
                 }
-                Axis? hot = selected != null && Editable(selected) ? gizmo.HandleAt(GizmoViewport, point) : null;
+                Axis? hot = (selected != null && Editable(selected)) || MissionHandlesShown ? gizmo.HandleAt(GizmoViewport, point) : null;
                 if (hot != hotAxis)
                 {
                     hotAxis = hot;
@@ -2412,14 +2425,19 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
 
     void OnViewMouseUp(object sender, MouseButtonEventArgs e)
     {
-        if (drag == Drag.Handle) EndHandleDrag();
+        if (drag == Drag.Grab && missionGrabbing) EndMissionGrab();
+        else if (drag == Drag.Handle && missionDragging) EndMissionDrag();
+        else if (drag == Drag.Handle) EndHandleDrag();
         else if (drag == Drag.Sculpt) EndStroke();
         else if (drag == Drag.NavMesh) EndNavMeshStroke();
         else if (e.ChangedButton == MouseButton.Left && pressedAt is Point down && (e.GetPosition(ViewArea) - down).Length < 4) PickAt(down);
+        missionGrab = null;
         if (drag == Drag.Look) CompositionTarget.Rendering -= Fly;
         drag = Drag.None;
         pressedAt = null;
         ViewArea.ReleaseMouseCapture();
+        if (e.ChangedButton == MouseButton.Right && rightPressedAt is Point right && (e.GetPosition(ViewArea) - right).Length < 4) ShowMissionMenu(right);
+        rightPressedAt = null;
     }
 
     void OnViewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -2456,16 +2474,25 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     void PickAt(Point point)
     {
         ZoneObject? obj = null;
+        double nearest = double.MaxValue;
         foreach (RayMeshGeometry3DHitTestResult hit in HitsAt(point, sceneContent, relatedContent, geometryContent, terrainContent))
         {
-            if (hit.VisualHit == geometryContent || hit.VisualHit == terrainContent) break;  // level geometry or ground in front: nothing behind it is picked
+            if (hit.VisualHit == geometryContent || hit.VisualHit == terrainContent) { nearest = hit.DistanceToRayOrigin; break; }  // level geometry or ground in front: nothing behind it is picked
             if (ObjectOf(hit) is ZoneObject found)
             {
                 obj = found;
+                nearest = hit.DistanceToRayOrigin;
                 break;
             }
         }
+        // A mission's place (LevelEditor.Missions.cs) in front of what was hit: that is picked.
+        if (MissionPlaceAt(point) is { } place && place.Distance <= nearest + 0.5)
+        {
+            PickMissionPlace(place.Marker);
+            return;
+        }
         PickInOutliner(obj);
+        if (obj == null) ShowMissionPick();
     }
 
     /// <summary>Picks an object (or nothing) without moving the camera, showing it in the outliner too.</summary>
@@ -2502,6 +2529,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
 
     void DragHandle(Point point)
     {
+        if (missionDragging) { DragMissionPlace(point); return; }
         if (selected == null || hotAxis is not Axis axis) return;
         Vector3 direction = Gizmo.GameDirection(axis);
         if (tool == LevelTool.Move)

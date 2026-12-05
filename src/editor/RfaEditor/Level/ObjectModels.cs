@@ -59,6 +59,23 @@ sealed class ObjectModels(GameAssets assets, ZoneNames names, Func<string, Model
         return model == null ? null : [new ObjectPart(model, null, Matrix4x4.Identity)];
     }
 
+    /// <summary>The models a mission place is drawn with (see <see cref="MissionLook"/>), or null if it has none (or they can't be found yet).</summary>
+    public IReadOnlyList<ObjectPart>? Of(MissionLook look, string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return null;
+        if (look == MissionLook.Turret) return TurretModels(name);
+        string? model = look switch
+        {
+            MissionLook.Squad => SquadModel(name),
+            MissionLook.Character => CharacterModel(name),
+            MissionLook.VehicleSet => VehicleSpawnModel(name) ?? VehicleModel(name),
+            MissionLook.Exo => ExoModel(name),
+            _ => null,
+        };
+        return model == null ? null : [new ObjectPart(model, null, Matrix4x4.Identity)];
+    }
+
     /// <summary>A turret's base, middle and top, each on the tag of the one below; null if any can't be found.</summary>
     IReadOnlyList<ObjectPart>? TurretModels(string turret)
     {

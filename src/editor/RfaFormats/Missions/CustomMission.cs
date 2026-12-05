@@ -43,6 +43,8 @@ public sealed class CustomMission
     public float[] AreaCentre { get; set; } = [0, 0, 0];
     public float AreaRadius { get; set; } = 150;
     public float LeaveSeconds { get; set; } = 10;
+    /// <summary>The mission area's shape: the sphere of <see cref="AreaRadius"/>, or a box.</summary>
+    public RegionShape AreaShape { get; set; } = new();
 
     [JsonIgnore] public Vector3 AreaPosition { get => Vec(AreaCentre); set => AreaCentre = Arr(value); }
 
@@ -90,9 +92,10 @@ public sealed class CustomMission
         if (Name.Length == 0 || NameFrom(Name) != Name) return "its name must be lower case letters, digits and _";
         if (Level.Length == 0) return "it has no level";
         if (Objectives.Count == 0) return "it has no objectives";
-        if (AreaOn && AreaRadius < 10) return "its mission area's radius is under 10 m";
+        if (AreaOn && !AreaShape.Box && AreaRadius < 10) return "its mission area's radius is under 10 m";
+        if (AreaOn && AreaShape.Problem() is { } shape) return $"its mission area: {shape}";
         if (AreaOn && LeaveSeconds < 1) return "its mission area gives under a second to come back";
-        if (AreaOn && Vector3.Distance(StartPosition, AreaPosition) > AreaRadius) return "the player starts outside its mission area";
+        if (AreaOn && !AreaShape.Contains(AreaPosition, AreaRadius, StartPosition)) return "the player starts outside its mission area";
         if (UpgradeTier is < 0 or > 5) return "its upgrade tier is 0 (left as it is) to 5";
         if (RewardSalvage < 0) return "its salvage reward is under 0";
         if (Weapons.Any(w => w.Trim().Length == 0)) return "a weapon given at the start has no name";
@@ -100,6 +103,9 @@ public sealed class CustomMission
         if (StartVehicle is { Kind: VehicleKind.Turret }) return "the player can't start in a turret (start them at it instead)";
         for (int i = 0; i < Objectives.Count; i++)
             if (Objectives[i].Problem() is { } problem) return $"objective {i + 1}: {problem}";
+        int patrols = Objectives.SelectMany(o => o.Squads.Concat(o.Allies).Concat(o.Events.SelectMany(e => e.Actions.SelectMany(a => a.Squads))))
+                                .Count(q => q.Orders == SquadOrders.Patrol);
+        if (patrols > SquadPlacement.MostPatrols) return $"{patrols} patrolling squads: the game holds at most {SquadPlacement.MostPatrols} patrols at once";
         return null;
     }
 
@@ -190,6 +196,8 @@ public sealed class MissionObjective
     // Reach an area (its middle); a monster closet (its point)
     public float[] Area { get; set; } = [0, 0, 0];
     public float Radius { get; set; } = 8;
+    /// <summary>The area's shape (Reach an area, Escort, Use something): the sphere of <see cref="Radius"/>, or a box.</summary>
+    public RegionShape AreaShape { get; set; } = new();
 
     // Hold out
     public float Seconds { get; set; } = 60;
@@ -202,6 +210,7 @@ public sealed class MissionObjective
     public float StartDelay { get; set; } = 5;
     public float[] StartArea { get; set; } = [0, 0, 0];
     public float StartRadius { get; set; } = 8;
+    public RegionShape StartShape { get; set; } = new();
 
     /// <summary>A line on the HUD before it starts (the game's help message box), for <see cref="BriefingSeconds"/>; empty: none.</summary>
     public string Briefing { get; set; } = "";
@@ -226,6 +235,13 @@ public sealed class MissionObjective
     public string Prompt { get; set; } = "Use";
     /// <summary>A boss health bar for its first vehicle (Destroy vehicles), with this name on it (empty: none).</summary>
     public string BossName { get; set; } = "";
+    /// <summary>
+    /// Kill squads and Hold out: its squads come in the game's spawn waves (none: all at once). Its squads are then the
+    /// waves' spawn nodes, each spawned again and again; Kill squads is done once the last wave has come and none are left.
+    /// </summary>
+    public List<SpawnWave> Waves { get; set; } = [];
+    [JsonIgnore] public bool TakesWaves => Kind is ObjectiveKind.KillSquads or ObjectiveKind.Survive;
+    [JsonIgnore] public bool HasWaves => TakesWaves && Waves.Count > 0;
 
     [JsonIgnore] public Vector3 StartAreaPosition { get => CustomMission.Vec(StartArea); set => StartArea = CustomMission.Arr(value); }
     [JsonIgnore] public Vector3 RespawnPosition { get => CustomMission.Vec(Respawn); set => Respawn = CustomMission.Arr(value); }
@@ -241,11 +257,12 @@ public sealed class MissionObjective
     /// <summary>A line for lists.</summary>
     [JsonIgnore] public string Summary => Kind switch
     {
+        ObjectiveKind.KillSquads when Waves.Count > 0 => $"Fight {Waves.Count} wave{(Waves.Count == 1 ? "" : "s")} from {Squads.Count} spawn{(Squads.Count == 1 ? "" : "s")}",
         ObjectiveKind.KillSquads => $"Kill {Squads.Count} squad{(Squads.Count == 1 ? "" : "s")}",
-        ObjectiveKind.ReachArea => $"Reach the area ({Radius:0.#} m)",
+        ObjectiveKind.ReachArea => $"Reach the area ({AreaShape.Describe(Radius)})",
         ObjectiveKind.DestroyTarget => $"Destroy {(TargetLabel.Length > 0 ? TargetLabel : "a target")}",
         ObjectiveKind.MonsterCloset => $"Monster closet: {Squads.Count} squad{(Squads.Count == 1 ? "" : "s")}",
-        ObjectiveKind.Survive => $"Hold out {Seconds:0} s" + (Squads.Count > 0 ? $" against {Squads.Count} squad{(Squads.Count == 1 ? "" : "s")}" : ""),
+        ObjectiveKind.Survive => $"Hold out {Seconds:0} s" + (Squads.Count > 0 ? $" against {(Waves.Count > 0 ? $"{Waves.Count} waves from " : "")}{Squads.Count} squad{(Squads.Count == 1 ? "" : "s")}" : ""),
         ObjectiveKind.Protect => $"Protect {Allies.Count} squad{(Allies.Count == 1 ? "" : "s")} for {Seconds:0} s",
         ObjectiveKind.Escort => $"Escort {Allies.Count} squad{(Allies.Count == 1 ? "" : "s")} to the area",
         ObjectiveKind.Defend => $"Defend {(TargetLabel.Length > 0 ? TargetLabel : "a target")} for {Seconds:0} s",
@@ -292,7 +309,8 @@ public sealed class MissionObjective
         ObjectiveKind.KillSquads when Squads.Count == 0 => "no squads to kill",
         ObjectiveKind.KillSquads when Squads.Count > MaxSquads => $"at most {MaxSquads} squads in one objective (add another objective for the next wave)",
         ObjectiveKind.KillSquads when Squads.Any(s => s.Squad.Trim().Length == 0) => "a squad has no squad type",
-        ObjectiveKind.ReachArea when Radius < 1 => "the area's radius is under 1 m",
+        ObjectiveKind.ReachArea when !AreaShape.Box && Radius < 1 => "the area's radius is under 1 m",
+        ObjectiveKind.ReachArea or ObjectiveKind.Escort or ObjectiveKind.UseConsole when AreaShape.Problem() is { } shape => $"its area: {shape}",
         ObjectiveKind.DestroyTarget when Target == 0xFFFFFFFF => "no target picked",
         ObjectiveKind.MonsterCloset when Squads.Count == 0 => "no squads come out of the closet",
         ObjectiveKind.MonsterCloset when Squads.Count > MaxSquads => $"at most {MaxSquads} squads in one closet",
@@ -300,7 +318,7 @@ public sealed class MissionObjective
         ObjectiveKind.Survive when Squads.Count > MaxSquads => $"at most {MaxSquads} squads in one objective",
         ObjectiveKind.Protect or ObjectiveKind.Escort when Allies.Count == 0 => "no allies to look after",
         ObjectiveKind.Protect or ObjectiveKind.Defend when Seconds < 5 => "under 5 seconds to hold out",
-        ObjectiveKind.Escort or ObjectiveKind.UseConsole when Radius < 1 => "the area's radius is under 1 m",
+        ObjectiveKind.Escort or ObjectiveKind.UseConsole when !AreaShape.Box && Radius < 1 => "the area's radius is under 1 m",
         ObjectiveKind.Defend when Target == 0xFFFFFFFF => "no target picked",
         ObjectiveKind.EnterVehicle when Vehicles.Count == 0 || Vehicles[0].Kind == VehicleKind.Turret => "its first vehicle (the one to get in) must be a vehicle or an exo",
         ObjectiveKind.DestroyVehicles when Vehicles.Count == 0 => "no vehicles to destroy",
@@ -309,13 +327,20 @@ public sealed class MissionObjective
         _ when Allies.Any(s => s.Squad.Trim().Length == 0) => "an ally squad has no squad type",
         _ when (HasSquads || TakesAttackers) && Squads.Any(s => s.Squad.Trim().Length == 0) => "a squad has no squad type",
         _ when Vehicles.Select(v => v.Problem()).FirstOrDefault(x => x != null) is { } vp => vp,
+        _ when Squads.Concat(Allies).Select(q => q.Problem()).FirstOrDefault(x => x != null) is { } sp => sp,
+        _ when HasWaves && Squads.Count == 0 => "waves but no squads to spawn them from",
+        _ when HasWaves && Waves.Count > SpawnWave.MostWaves => $"at most {SpawnWave.MostWaves} waves",
+        _ when HasWaves && Waves.Select(w => w.Problem()).FirstOrDefault(x => x != null) is { } wp => wp,
+        _ when Squads.Concat(Allies).Any(q => q.Orders == SquadOrders.UseTurret) && Vehicles.All(v => v.Kind != VehicleKind.Turret) => "a squad mans a turret, but the objective has no turret",
         _ when HasSquads && Squads.Any(s => s.Squad.Trim().Length == 0) => "a squad has no squad type",
         _ when TimeLimit is > 0 and < 5 => "a time limit under 5 seconds",
         _ when StartsWhen == ObjectiveStart.AfterDelay && StartDelay < 0.5f => "a wait before it under half a second",
-        _ when StartsWhen == ObjectiveStart.WhenPlayerReaches && StartRadius < 1 => "the area that starts it is under 1 m",
+        _ when StartsWhen == ObjectiveStart.WhenPlayerReaches && !StartShape.Box && StartRadius < 1 => "the area that starts it is under 1 m",
+        _ when StartsWhen == ObjectiveStart.WhenPlayerReaches && StartShape.Problem() is { } startShape => $"the area that starts it: {startShape}",
         _ when Briefing.Trim().Length > 0 && BriefingSeconds < 1 => "its briefing shows under a second",
         _ when Checkpoint && RespawnPosition == Vector3.Zero => "its checkpoint has no place to start again",
         _ when Events.Select((e, i) => (e.Problem(), i)).FirstOrDefault(x => x.Item1 != null) is ({ } problem, int at) => $"event {at + 1}: {problem}",
+        _ when Events.Any(e => e.When == EventWhen.AllyReachesArea) && !(HasAllies && Allies.Count > 0) => "an event waits for an ally to get somewhere, but the objective has no allies",
         _ => null,
     };
 
@@ -343,6 +368,12 @@ public enum EventWhen
     PlayerReachesArea,
     /// <summary>When it is done.</summary>
     ObjectiveDone,
+    /// <summary>When the player leaves an area while it is going on (ec_gem_object_exit_trigger).</summary>
+    PlayerLeavesArea,
+    /// <summary>When an enemy (any non-player, unfriendly person) gets into an area (ec_gem_any_human_enter_trigger).</summary>
+    EnemyEntersArea,
+    /// <summary>When one of the objective's ally squads gets into an area (ec_squad_is_in_trigger).</summary>
+    AllyReachesArea,
 }
 
 public enum EventActionKind
@@ -377,15 +408,21 @@ public sealed class MissionEvent
     public float Seconds { get; set; } = 5;
     public float[] Area { get; set; } = [0, 0, 0];
     public float Radius { get; set; } = 8;
+    public RegionShape Shape { get; set; } = new();
     public List<EventAction> Actions { get; set; } = [];
 
     [JsonIgnore] public Vector3 AreaPosition { get => CustomMission.Vec(Area); set => Area = CustomMission.Arr(value); }
+    /// <summary>Whether it is set off by an area (a trigger region).</summary>
+    [JsonIgnore] public bool HasArea => When is EventWhen.PlayerReachesArea or EventWhen.PlayerLeavesArea or EventWhen.EnemyEntersArea or EventWhen.AllyReachesArea;
 
     [JsonIgnore] public string Summary => When switch
     {
         EventWhen.ObjectiveStarts => "When it starts",
         EventWhen.AfterSeconds => $"{Seconds:0.#} s after it starts",
-        EventWhen.PlayerReachesArea => $"When the player reaches an area ({Radius:0.#} m)",
+        EventWhen.PlayerReachesArea => $"When the player reaches an area ({Shape.Describe(Radius)})",
+        EventWhen.PlayerLeavesArea => $"When the player leaves an area ({Shape.Describe(Radius)})",
+        EventWhen.EnemyEntersArea => $"When an enemy gets into an area ({Shape.Describe(Radius)})",
+        EventWhen.AllyReachesArea => $"When an ally gets to an area ({Shape.Describe(Radius)})",
         _ => "When it is done",
     } + ": " + (Actions.Count == 0 ? "(nothing yet)" : string.Join(", ", Actions.Select(a => a.Summary)));
 
@@ -393,7 +430,8 @@ public sealed class MissionEvent
     {
         if (Actions.Count == 0) return "it does nothing";
         if (When == EventWhen.AfterSeconds && Seconds < 0.1f) return "its wait is under 0.1 s";
-        if (When == EventWhen.PlayerReachesArea && Radius < 1) return "its area is under 1 m";
+        if (HasArea && !Shape.Box && Radius < 1) return "its area is under 1 m";
+        if (HasArea && Shape.Problem() is { } shape) return $"its area: {shape}";
         return Actions.Select(a => a.Problem()).FirstOrDefault(p => p != null);
     }
 }
@@ -471,6 +509,168 @@ public sealed class SquadPlacement
     /// <summary>The vehicle's spawn group (vehicle_type) or the exo's exo_type.</summary>
     public string RideType { get; set; } = "";
     [JsonIgnore] public Vector3 At { get => CustomMission.Vec(Position); set => Position = CustomMission.Arr(value); }
+
+    // ---- How they behave (see SquadOrders)
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public SquadOrders Orders { get; set; } = SquadOrders.Default;
+    /// <summary>A patrol's route (Patrol): its points in order, walked from the first.</summary>
+    public List<float[]> Path { get; set; } = [];
+    /// <summary>A patrol walks its route again and again (looping_patrol); else once.</summary>
+    public bool Loop { get; set; } = true;
+    /// <summary>A patrol walks with its weapons out (combat_ready).</summary>
+    public bool WeaponsReady { get; set; }
+    /// <summary>Where they go (Move to) or what they guard (Guard: the middle of the area).</summary>
+    public float[] Goal { get; set; } = [0, 0, 0];
+    /// <summary>The guarded area's size (Guard).</summary>
+    public float GoalRadius { get; set; } = 10;
+    /// <summary>How far they may chase from where they're meant to be (leash_distance): "" for the default, None, Low, Medium, High.</summary>
+    public string Leash { get; set; } = "";
+    /// <summary>They know where the player is from the start (force_player_knowledge).</summary>
+    public bool KnowsPlayer { get; set; }
+
+    [JsonIgnore] public Vector3 GoalPosition { get => CustomMission.Vec(Goal); set => Goal = CustomMission.Arr(value); }
+    [JsonIgnore] public IReadOnlyList<Vector3> PathPoints => Path.Select(CustomMission.Vec).ToList();
+
+    /// <summary>A short line for lists: the orders, when not the default.</summary>
+    [JsonIgnore] public string OrdersSummary => Orders switch
+    {
+        SquadOrders.Default => "",
+        SquadOrders.Patrol => $"patrols {Path.Count} points",
+        _ => SquadOrderNames.Name(Orders).ToLowerInvariant(),
+    };
+
+    public string? Problem() => Orders switch
+    {
+        _ when Squad.Trim().Length == 0 => "a squad has no squad type",
+        SquadOrders.Patrol when Path.Count < 2 => $"{Squad}'s patrol has under 2 points",
+        SquadOrders.MoveTo or SquadOrders.Guard when GoalPosition == Vector3.Zero => $"{Squad} has nowhere to go",
+        SquadOrders.Guard when GoalRadius < 2 => $"{Squad}'s area to guard is under 2 m",
+        _ => null,
+    };
+
+    /// <summary>The most patrols the game holds at once (its object_patrol pool).</summary>
+    public const int MostPatrols = 24;
+}
+
+/// <summary>
+/// What a squad does once spawned, as the campaign's squads do it: the squad node's default_orders and the object it hangs
+/// under (orders that take a place read it from the node's parent), and the order the script gives it (sf_af_orders).
+/// </summary>
+public enum SquadOrders
+{
+    /// <summary>Enemies attack the player ("Attack"); allies keep with them ("Standard").</summary>
+    Default,
+    /// <summary>Charge straight at the player ("Immediate Attack"), as the campaign's aliens.</summary>
+    Rush,
+    /// <summary>Stay where they are and fight from there ("LC Stationary").</summary>
+    Hold,
+    /// <summary>Lie in wait until the player comes near ("Ambush Ground").</summary>
+    Ambush,
+    /// <summary>Walk a route until they see the player ("Patrol": an object_patrol and its navpoints).</summary>
+    Patrol,
+    /// <summary>Move to a place, fighting on the way ("Move Attack" to an object_dummy).</summary>
+    MoveTo,
+    /// <summary>Hold an area and fight in it ("Defend": an object_bounding_box).</summary>
+    Guard,
+    /// <summary>Hunt the player, keeping out of sight ("Stalk").</summary>
+    Stalk,
+    /// <summary>Man the objective's nearest turret ("Use Turret": its turret node).</summary>
+    UseTurret,
+}
+
+public static class SquadOrderNames
+{
+    public static string Name(SquadOrders o) => o switch
+    {
+        SquadOrders.Default => "Default (enemies attack, allies follow)",
+        SquadOrders.Rush => "Rush the player",
+        SquadOrders.Hold => "Hold position",
+        SquadOrders.Ambush => "Ambush",
+        SquadOrders.Patrol => "Patrol a route",
+        SquadOrders.MoveTo => "Move to a place",
+        SquadOrders.Guard => "Guard an area",
+        SquadOrders.Stalk => "Stalk the player",
+        SquadOrders.UseTurret => "Man a turret",
+        _ => o.ToString(),
+    };
+
+    /// <summary>The squad node's default_orders for them (the game's names).</summary>
+    public static string GameName(SquadOrders o, bool ally) => o switch
+    {
+        SquadOrders.Rush => "Immediate Attack",
+        SquadOrders.Hold => "LC Stationary",
+        SquadOrders.Ambush => "Ambush Ground",
+        SquadOrders.Patrol => "Patrol",
+        SquadOrders.MoveTo => "Move Attack",
+        SquadOrders.Guard => "Defend",
+        SquadOrders.Stalk => "Stalk",
+        SquadOrders.UseTurret => "Use Turret",
+        _ => "Standard",
+    };
+
+    public static readonly string[] Leashes = ["", "None", "Low", "Medium", "High"];
+}
+
+/// <summary>
+/// One wave of the game's spawn waves (object_spawn_wave, as rf4_spawn_wave.xtbl describes them): it comes once what is left
+/// of the squads is worth <see cref="Trigger"/> or less (squads.xtbl squad_value: most squads 2, some 4), and spawns squads
+/// worth <see cref="Points"/>, one every <see cref="MinDelay"/> to <see cref="MaxDelay"/> seconds.
+/// </summary>
+public sealed class SpawnWave
+{
+    public int Trigger { get; set; } = 2;
+    public int Points { get; set; } = 6;
+    public float MinDelay { get; set; } = 1;
+    public float MaxDelay { get; set; } = 2;
+
+    public string? Problem() => Points < 1 ? "a wave spawns nothing (points under 1)"
+        : Trigger < 0 ? "a wave's trigger is under 0"
+        : MinDelay < 0 || MaxDelay < MinDelay ? "a wave's delays are wrong (the most under the least)"
+        : null;
+
+    public const int MostWaves = 10;
+}
+
+/// <summary>
+/// The shape of an area the game checks with a trigger_region: a sphere (the area's radius, kept where it is used), or a
+/// box (as 9 in 10 of the campaign's are): <see cref="Width"/> across and <see cref="Depth"/> along its facing, from a
+/// metre under its middle up to <see cref="Height"/>, turned to <see cref="Facing"/> degrees.
+/// </summary>
+public sealed class RegionShape
+{
+    public bool Box { get; set; }
+    public float Width { get; set; } = 10;
+    public float Depth { get; set; } = 10;
+    public float Height { get; set; } = 6;
+    public float Facing { get; set; }
+
+    public string Describe(float radius) => Box ? $"{Width:0.#} × {Depth:0.#} m box" : $"{radius:0.#} m";
+
+    public string? Problem() => !Box ? null
+        : Width < 0.5f || Depth < 0.5f ? "its box is under half a metre across"
+        : Height < 1 ? "its box is under a metre high"
+        : null;
+
+    /// <summary>Whether a point is inside, for an area with its middle at <paramref name="middle"/>.</summary>
+    public bool Contains(Vector3 middle, float radius, Vector3 point)
+    {
+        if (!Box) return Vector3.Distance(middle, point) <= radius;
+        float a = Facing * MathF.PI / 180, s = MathF.Sin(a), c = MathF.Cos(a);
+        Vector3 d = point - middle;
+        float across = d.X * c - d.Z * s, along = d.X * s + d.Z * c;  // (the box's right is (c, 0, -s), its forward (s, 0, c))
+        return MathF.Abs(across) <= Width / 2 && MathF.Abs(along) <= Depth / 2 && d.Y >= -1 && d.Y <= Height - 1;
+    }
+
+    /// <summary>The box's corners on the map (x, z), in order round it.</summary>
+    public IReadOnlyList<Vector2> Corners(Vector3 middle)
+    {
+        float a = Facing * MathF.PI / 180, s = MathF.Sin(a), c = MathF.Cos(a);
+        var right = new Vector2(c, -s) * (Width / 2);
+        var forward = new Vector2(s, c) * (Depth / 2);
+        var m = new Vector2(middle.X, middle.Z);
+        return [m - right - forward, m + right - forward, m + right + forward, m - right + forward];
+    }
 }
 
 /// <summary>
@@ -531,6 +731,11 @@ public sealed class MissionGiver
     public float Facing { get; set; }
     /// <summary>How near the player must be to talk (m).</summary>
     public float Radius { get; set; } = 3;
+    /// <summary>A looping effect on their mission start node while the mission can be taken (an animated ring on the ground).</summary>
+    public bool Ring { get; set; } = true;
+    /// <summary>The ring's effect (effects.xtbl): gp_marker_ground_a, the game's flat ground marker, by default.</summary>
+    public string RingEffect { get; set; } = DefaultRing;
+    public const string DefaultRing = "gp_marker_ground_a";
     /// <summary>The "press X" line.</summary>
     public string Prompt { get; set; } = "Talk";
     /// <summary>What they say when talked to, line by line, before the mission is offered.</summary>

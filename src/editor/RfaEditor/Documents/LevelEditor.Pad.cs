@@ -1467,14 +1467,17 @@ public partial class LevelEditor
                         "turn it with the right stick and push it away or pull it nearer with the left. X duplicates what the reticle is on " +
                         "(or opens the Add list on nothing: D-pad / left stick to scroll, LB / RB a page, A opens a folder or adds the object in your hand, B goes back or closes), " +
                         "Y deletes, B puts a held object back (or switches to the sculptor and back), D-pad up snaps, the left stick pressed turns magnets on and off, left / right turn 15°, " +
-                        "down looks at the picked object. View undoes, Menu saves.");
+                        "down looks at the picked object. View undoes, Menu saves. Mission places (squads, givers, vehicles, areas...) are grabbed, " +
+                        "duplicated (X), deleted (Y) and turned (D-pad) the same way; a held one follows the ground under the reticle, RT and the " +
+                        "right stick turn it. Y on nothing opens the mission's Add menu (D-pad / left stick to choose, A adds there, B closes).");
         }
 
         if (AddPopup.IsOpen) { PadAddList(state, pressed, now); return; }
-        if (pressed.HasFlag(PadButtons.Back)) { if (carrying) DropHeld(); Undo(); }
-        if (pressed.HasFlag(PadButtons.Start)) { if (carrying) DropHeld(); Save(); }
+        if (padMenu is { IsOpen: true }) { PadMissionMenu(state, pressed, now); return; }
+        if (pressed.HasFlag(PadButtons.Back)) { if (carrying) DropHeld(); if (padCarryingPlace) DropHeldPlace(); Undo(); }
+        if (pressed.HasFlag(PadButtons.Start)) { if (carrying) DropHeld(); if (padCarryingPlace) DropHeldPlace(); Save(); }
 
-        bool manipulating = carrying && tool != LevelTool.Sculpt && state.RightTrigger > 0.2f;
+        bool manipulating = (carrying || padCarryingPlace) && tool != LevelTool.Sculpt && state.RightTrigger > 0.2f;
         bool moved = false;
         if (!manipulating) moved = PadFly(state, seconds);
         SetZoom(state.Holds(PadButtons.RightStick) ? 0.4 : 1);
@@ -1587,12 +1590,29 @@ public partial class LevelEditor
             PadHolding(state, pressed, now, seconds, manipulating);
             return;
         }
+        if (padCarryingPlace)
+        {
+            PadHoldingPlace(state, pressed, now, seconds, manipulating);
+            return;
+        }
 
         // What the reticle is on: looked for ten times a second, or when a button is pressed.
         if (now >= nextTargetLook || pressed != PadButtons.None)
         {
             nextTargetLook = now.AddSeconds(0.1);
             padTarget = ObjectAtMiddle();
+            padPlaceTarget = ViewArea.ActualWidth > 0 ? MissionPlaceInFront(ViewMiddle) : null;
+        }
+        // A mission's place in front: the controller works on it (see LevelEditor.Missions.cs).
+        if (padPlaceTarget != null)
+        {
+            if (!PadPlace(padPlaceTarget, pressed))
+            {
+                if (pressed.HasFlag(PadButtons.DpadUp)) ToggleSnap();
+                else if (pressed.HasFlag(PadButtons.LeftStick)) ToggleMagnets();
+                else if (pressed.HasFlag(PadButtons.B)) ChooseSculpt();
+            }
+            return;
         }
         ZoneObject? target = padTarget;
         ShowReticle(target == null ? ReticleLook.Free : Editable(target) ? ReticleLook.OnObject : ReticleLook.OnLocked, target);
@@ -1626,6 +1646,7 @@ public partial class LevelEditor
                 DeleteSelected();
                 padTarget = null;
             }
+            else if (target == null) OpenMissionMenuFromPad();
         }
         else if (pressed.HasFlag(PadButtons.B)) ChooseSculpt();
         else if (pressed.HasFlag(PadButtons.DpadUp)) ToggleSnap();
