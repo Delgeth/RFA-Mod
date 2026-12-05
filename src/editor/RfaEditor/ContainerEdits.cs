@@ -179,8 +179,31 @@ static class ContainerEdits
     /// </summary>
     public static List<string> UpdateLooseSize(Workspace workspace, string fileName, int oldSize, int newSize)
     {
+        List<string> changed = UpdateLooseSize(workspace, fileName, oldSize, newSize, anySize: false);
+        // None gave the old size, but some name it with another than the new: a list left naming a size the file never got
+        // (a save that failed between the two: the level never finished loading). Those are set right too.
+        if (changed.Count == 0 && NamedWithOtherSize(workspace, fileName, newSize))
+            changed = UpdateLooseSize(workspace, fileName, oldSize, newSize, anySize: true);
+        return changed;
+    }
+
+    static bool NamedWithOtherSize(Workspace workspace, string fileName, int size)
+    {
+        foreach ((string archive, string list) in workspace.AssetLists())
+        {
+            AsmFile asm;
+            try { asm = AsmFile.Read(workspace.Read(archive, list)); }
+            catch (InvalidDataException) { continue; }
+            if (asm.Containers.SelectMany(c => c.Primitives).Any(p => p.Name.Equals(fileName, StringComparison.OrdinalIgnoreCase) && p.HeaderSize != size && p.HeaderSize != 0))
+                return true;
+        }
+        return false;
+    }
+
+    static List<string> UpdateLooseSize(Workspace workspace, string fileName, int oldSize, int newSize, bool anySize)
+    {
         var changed = new List<string>();
-        if (oldSize == newSize) return changed;
+        if (oldSize == newSize && !anySize) return changed;
         using IDisposable batch = workspace.Batch();
         foreach ((string archive, string list) in workspace.AssetLists())
         {
@@ -191,7 +214,8 @@ static class ContainerEdits
             foreach (AsmContainer container in asm.Containers)
                 foreach (AsmPrimitive primitive in container.Primitives)
                 {
-                    if (primitive.Name.Equals(fileName, StringComparison.OrdinalIgnoreCase) && primitive.HeaderSize == oldSize)
+                    if (primitive.Name.Equals(fileName, StringComparison.OrdinalIgnoreCase) && primitive.HeaderSize != newSize
+                        && (primitive.HeaderSize == oldSize || anySize && primitive.HeaderSize != 0))
                     {
                         primitive.HeaderSize = newSize;
                         any = true;

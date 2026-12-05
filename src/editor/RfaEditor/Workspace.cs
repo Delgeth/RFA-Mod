@@ -175,6 +175,16 @@ public sealed class Workspace
         return OverrideFor(archive, fileName) is string overridden ? File.ReadAllBytes(overridden) : ReadOriginal(archive, fileName);
     }
 
+    /// <summary>
+    /// Lets go of what reading kept: the condensed archives' whole data blocks and the last container. They're read again
+    /// when next needed; called once no level is open, so closing levels gives the memory back.
+    /// </summary>
+    public void ForgetReadData()
+    {
+        foreach (Packfile pack in archives.Values) pack.ForgetData();
+        lastContainer = null;
+    }
+
     /// <summary>A .str2_pc container in an archive, as the game will see it (your rebuilt one if you
     /// have one). The last one opened is kept.</summary>
     public Packfile Container(string archive, string containerName)

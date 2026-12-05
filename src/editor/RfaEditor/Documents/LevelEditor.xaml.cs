@@ -39,7 +39,7 @@ namespace RfaEditor;
 ///   Ctrl+D              duplicate the picked object       Del  delete it
 ///   Ctrl+Z / Ctrl+Y     undo / redo                       Ctrl+S  save
 /// </summary>
-public partial class LevelEditor : UserControl, IEditorDocument
+public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
 {
     const double AngleStep = Math.PI / 12;  // snapping turns to 15 degrees
 
@@ -749,10 +749,20 @@ public partial class LevelEditor : UserControl, IEditorDocument
         }
     }
 
-    /// <summary>When the tab closes: stop listening.</summary>
+    bool released;
+
+    public void Release() => Closing();
+
+    /// <summary>When the tab closes: stop listening, and let go of what it shows (so nothing that outlives it keeps it).</summary>
     void Closing()
     {
+        if (released) return;
+        released = true;
         context.Assets.IndexBecameReady -= OnIndexReady;
+        CompositionTarget.Rendering -= NavMeshFrame;
+        CompositionTarget.Rendering -= Fly;
+        StopFrameStats();
+        ShowMissionMarkersOff();
         CompositionTarget.Rendering -= FollowFrame;
         CompositionTarget.Rendering -= DrawGpuView;
         CompositionTarget.Rendering -= PadFrame;
@@ -763,6 +773,10 @@ public partial class LevelEditor : UserControl, IEditorDocument
         settledTimer.Stop();
         liveTimer.Stop();
         gameLink.Dispose();
+        // What it drew and its panels' parts, let go of now (the panels may still be showing them until another tab's come)
+        SceneViewport.Children.Clear();
+        assetBrowser = null;
+        missionBuilder = null;
     }
 
     // ---- Adding and deleting objects -----------------------------------------------------------
@@ -2577,16 +2591,20 @@ public partial class LevelEditor : UserControl, IEditorDocument
     {
         if (inContainer != null)  // its sentence ends with a full stop; the places are listed with "; "
             return ContainerEdits.Put(Workspace, inArchive, inContainer, new Dictionary<string, byte[]> { [name] = bytes }).TrimEnd('.');
-        // Loose in its archive: the asset lists giving its size (the game sets memory aside by it) follow it.
+        // Loose in its archive: the asset lists giving its size (the game sets memory aside by it) follow it, once it is
+        // written. (Sized first, a zone that then couldn't be written, the file in use, left a list naming a size the
+        // file hasn't: the game's "Streaming read error" on it, and a level that never finishes loading.)
         int sizeBefore = Workspace.Read(inArchive, name).Length;
-        string sized = ContainerEdits.UpdateLooseSize(Workspace, name, sizeBefore, bytes.Length) is { Count: > 0 } lists
-            ? $" (its size updated in {string.Join(", ", lists)})" : "";
+        string saved;
         if (bytes.AsSpan().SequenceEqual(Workspace.ReadOriginal(inArchive, name)))
         {
             Workspace.DeleteOverride(inArchive, name);
-            return $"{name} in {inArchive} is the game's own" + sized;
+            saved = $"{name} in {inArchive} is the game's own";
         }
-        return "saved " + Workspace.RelativeToMod(Workspace.WriteOverride(inArchive, name, bytes)) + sized;
+        else saved = "saved " + Workspace.RelativeToMod(Workspace.WriteOverride(inArchive, name, bytes));
+        string sized = ContainerEdits.UpdateLooseSize(Workspace, name, sizeBefore, bytes.Length) is { Count: > 0 } lists
+            ? $" (its size updated in {string.Join(", ", lists)})" : "";
+        return saved + sized;
     }
 
     void OnSave(object sender, RoutedEventArgs e) => Save();
@@ -2719,6 +2737,7 @@ public partial class LevelEditor : UserControl, IEditorDocument
     public bool ConfirmClose()
     {
         CommitEdit();
+        if (!ConfirmMissionsClose()) return false;
         if (!unsaved)
         {
             Closing();

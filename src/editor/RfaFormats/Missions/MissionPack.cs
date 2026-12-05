@@ -337,9 +337,9 @@ public static class MissionPack
 
     /// <summary>Every vehicle and exo a mission spawns, its squads' rides included (turrets aren't in a spawn resource).</summary>
     static IEnumerable<(VehicleKind Kind, string Type)> RidesOf(CustomMission m) =>
-        m.Objectives.SelectMany(o => o.Vehicles).Concat(m.StartVehicle is { } sv ? new[] { sv } : Array.Empty<VehiclePlacement>()).Select(v => (v.Kind, v.Type.Trim()))
-            .Concat(SquadsOf(m).Where(q => q.Riding != null && q.RideType.Trim().Length > 0).Select(q => (q.Riding!.Value, q.RideType.Trim())))
-            .Where(r => r.Kind != VehicleKind.Turret && r.Item2.Length > 0);
+        m.Objectives.SelectMany(o => o.Vehicles).Concat(m.StartVehicle is { } sv ? new[] { sv } : Array.Empty<VehiclePlacement>()).Select(v => (Kind: v.Kind, Type: v.Type.Trim()))
+            .Concat(SquadsOf(m).Where(q => q.Riding != null && q.RideType.Trim().Length > 0).Select(q => (Kind: q.Riding!.Value, Type: q.RideType.Trim())))
+            .Where(r => r.Kind != VehicleKind.Turret && r.Type.Length > 0);
 
     /// <summary>The vehicles (vehicles.xtbl) a vehicle spawn group (spawn_group_vehicle.xtbl) is made of; the name itself if the table doesn't have it.</summary>
     static IEnumerable<string> VehiclesOfGroup(string? groupsTable, string group)

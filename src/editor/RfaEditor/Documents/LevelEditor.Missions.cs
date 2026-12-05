@@ -12,13 +12,34 @@ namespace RfaEditor;
 // where the middle of the view points and targets from the picked object.
 public partial class LevelEditor : IMissionLevel
 {
+    // The builder is this level's part in the window's Missions panel (it follows the zone tab you work in, as the
+    // outliner and inspector do), made the first time it's shown; Game > Missions... brings the panel forward.
+    MissionBuilder? missionBuilder;
+
+    FrameworkElement MissionsPanel()
+    {
+        if (missionBuilder != null) return missionBuilder;
+        string gameFolder = context.Workspace.GameFolder;
+        missionBuilder = new MissionBuilder(this, gameFolder, gameFolder,
+            () => context.Workspace.ReadAsGameSeesIt("squads.xtbl") is { } table ? Encoding.Latin1.GetString(table) : null);
+        return missionBuilder;
+    }
+
     void OnMissions(object sender, RoutedEventArgs e)
     {
-        if (Window.GetWindow(this) is not { } window) return;
-        string gameFolder = context.Workspace.GameFolder;
-        MissionBuilder.Open(window, this, gameFolder, gameFolder,
-            () => context.Workspace.ReadAsGameSeesIt("squads.xtbl") is { } table ? Encoding.Latin1.GetString(table) : null);
+        MissionsPanel();
+        context.ShowPanel?.Invoke("missions");
     }
+
+    void ShowMissionMarkersOff()
+    {
+        if (missionContent == null) return;
+        SceneViewport.Children.Remove(missionContent);
+        missionContent = null;
+    }
+
+    /// <summary>Whether the missions may be left as they are (asked to save them if changed); false: stay.</summary>
+    bool ConfirmMissionsClose() => missionBuilder?.ConfirmLeave() ?? true;
 
     string IMissionLevel.MissionLevelName => CustomMission.LevelOf(zoneName);
 
@@ -49,6 +70,20 @@ public partial class LevelEditor : IMissionLevel
 
     string? IMissionLevel.MissionGameTable(string fileName) =>
         context.Workspace.ReadAsGameSeesIt(fileName) is { } data ? Encoding.Latin1.GetString(data) : null;
+
+    string? IMissionLevel.MissionOpenFile(string fileName)
+    {
+        if (context.Assets.PlacesOf(fileName).Select(p => ((string Archive, string? Container)?)p).FirstOrDefault() is not { } place)
+            return $"{fileName} isn't in the game's files.";
+        RfaFormats.Packfile pack = place.Container == null ? context.Workspace.Archive(place.Archive) : context.Workspace.Container(place.Archive, place.Container);
+        if (pack.Find(fileName) is not { } entry) return $"{fileName} couldn't be found in {place.Container ?? place.Archive}.";
+        var file = new GameFile(pack, entry, place.Archive, place.Container);
+        if (fileName.EndsWith(".xtbl", StringComparison.OrdinalIgnoreCase)) context.OpenTable(file);
+        else context.OpenLevel(file);
+        return null;
+    }
+
+    byte[]? IMissionLevel.MissionReadFile(string fileName) => context.Assets.ReadAnywhere(fileName);
 
     // ---- Hubs: their objects in this level's zone (HubLayer.AddToLevel), one undoable change.
     string? IMissionLevel.MissionPutHubs(IReadOnlyList<MissionHub> hubs)

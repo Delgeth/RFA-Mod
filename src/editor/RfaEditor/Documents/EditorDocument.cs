@@ -9,6 +9,13 @@ namespace RfaEditor;
 /// inspector (the selected thing's details, bottom right), which the window shows while its tab is
 /// the chosen one.
 /// </summary>
+/// <summary>A document that holds things to let go of when its tab is gone (events it listens to, the graphics card's resources).</summary>
+interface IReleasable
+{
+    /// <summary>Its tab is closed (asked or not): stop listening and let go, so it can be freed.</summary>
+    void Release();
+}
+
 interface IEditorDocument
 {
     /// <summary>The tab's text; starts with "* " while there are unsaved changes.</summary>
@@ -54,6 +61,9 @@ public sealed class EditorContext
     // over when they start (see MainWindow.Shell.cs).
     public required Action<GameFile> OpenTable { get; set; }
     public required Action<GameFile> OpenLevel { get; set; }
+
+    /// <summary>Brings a panel of the window forward (by its id, as in Shell\MainPage.xaml.cs), once the window has its panels.</summary>
+    public Action<string>? ShowPanel { get; set; }
 }
 
 static class DocumentParts

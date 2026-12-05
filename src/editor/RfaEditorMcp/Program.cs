@@ -489,7 +489,7 @@ sealed class Program
             foreach (var (key, value) in rowData)
             {
                 var field = entry.Elements.FirstOrDefault(f => f.Name.Equals(key, StringComparison.OrdinalIgnoreCase));
-                if (field != null)
+                if (field != null && value != null)
                 {
                     SetFieldFromJson(field, value);
                 }
@@ -518,7 +518,7 @@ sealed class Program
             foreach (var (key, value) in rowData)
             {
                 var field = newEntry.Elements.FirstOrDefault(f => f.Name.Equals(key, StringComparison.OrdinalIgnoreCase));
-                if (field != null)
+                if (field != null && value != null)
                 {
                     SetFieldFromJson(field, value);
                 }
@@ -667,7 +667,7 @@ sealed class Program
         uint classHash = NameHashes.ClassHash(className);
         if (classHash == 0) throw new ArgumentException($"Unknown class: {className}");
 
-        var schema = _assets.ZoneSchema;
+        var schema = _assets?.ZoneSchema;
         var classDef = schema?.Classes.FirstOrDefault(c => c.Hash == classHash);
         if (classDef == null) throw new ArgumentException($"Class {className} not in zone schema");
 
@@ -689,7 +689,7 @@ sealed class Program
             foreach (var (key, value) in properties)
             {
                 var propDef = classDef.Properties.FirstOrDefault(p => p.Name.Equals(key, StringComparison.OrdinalIgnoreCase));
-                if (propDef != null && propDef.Exported)
+                if (propDef != null && propDef.Exported && value != null)
                 {
                     var (type, valueBytes) = CreatePropertyValueFromSchema(propDef, value);
                     newProps.Add(new NewProperty(type, propDef.Hash, valueBytes));
@@ -743,7 +743,7 @@ sealed class Program
                 foreach (var (key, value) in props)
                 {
                     var propDef = classDef.Properties.FirstOrDefault(p => p.Name.Equals(key, StringComparison.OrdinalIgnoreCase));
-                    if (propDef != null)
+                    if (propDef != null && value != null)
                     {
                         var existing = obj.Properties.FirstOrDefault(p => p.NameHash == propDef.Hash);
                         if (existing != null)
@@ -1077,7 +1077,7 @@ sealed class Program
             {
                 foreach (var item in jArr)
                 {
-                    if (def.Item != null)
+                    if (def.Item != null && item != null)
                     {
                         var itemVal = CreatePropertyValue(def.Item, item);
                         arr.AddRange(itemVal.Value);
@@ -1148,13 +1148,13 @@ sealed class Program
                             {
                                 if (field.ZoneSize > 0 && itemArr.Count > 0)
                                 {
-                                    float f = itemArr[0].GetValue<float>();
+                                    float f = itemArr[0]?.GetValue<float>() ?? 0f;
                                     byte[] fieldBytes = BitConverter.GetBytes(f);
                                     arr.AddRange(fieldBytes);
                                 }
                                 else if (field.Type == SchemaType.Text)
                                 {
-                                    string text = itemArr[0].GetValue<string>();
+                                    string text = itemArr[0]?.GetValue<string>() ?? "";
                                     byte[] textBytes = Encoding.Latin1.GetBytes(text + "\0");
                                     arr.AddRange(textBytes);
                                 }

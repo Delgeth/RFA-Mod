@@ -190,9 +190,12 @@ public sealed class Packfile
         if (!IsCondensed)
             return Inflate(readBytes(entry.StoredAt, (int)entry.CompressedSize), (int)entry.Size);
 
-        condensedData ??= Inflate(readBytes(DataStart, (int)CompressedDataSize), (int)DataSize);
-        return condensedData.AsSpan((int)entry.Offset, (int)entry.Size).ToArray();
+        byte[] data = condensedData ??= Inflate(readBytes(DataStart, (int)CompressedDataSize), (int)DataSize);
+        return data.AsSpan((int)entry.Offset, (int)entry.Size).ToArray();
     }
+
+    /// <summary>Lets go of a condensed packfile's data block (read again when a file of it is next read).</summary>
+    public void ForgetData() => condensedData = null;
 
     /// <summary>
     /// The bytes of several files, decompressed, in the order given. From a condensed packfile they

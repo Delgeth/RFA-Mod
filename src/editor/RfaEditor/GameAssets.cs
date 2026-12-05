@@ -677,6 +677,16 @@ public sealed class GameAssets
     }
 
     /// <summary>A model by its c-file name, or null if it can't be found or read.</summary>
+    /// <summary>Lets go of the models and pictures of textures read for levels (read again when next asked for).</summary>
+    public void ForgetModelsAndTextures()
+    {
+        lock (assetLock)
+        {
+            models.Clear();
+            bitmaps.Clear();
+        }
+    }
+
     public ModelFile? Model(string name, string nearArchive, string? nearContainer)
     {
         lock (assetLock)

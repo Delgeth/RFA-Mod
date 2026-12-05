@@ -36,6 +36,7 @@ public partial class LevelEditor : IDocumentParts
         "menu" => MenuPanel,
         "status" => StatusPanel,
         "assets" => AssetsPanel(),
+        "missions" => MissionsPanel(),
         _ => null,
     };
 

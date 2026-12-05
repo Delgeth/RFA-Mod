@@ -548,6 +548,7 @@ public partial class LevelEditor
         {
             byte[] layerBytes = back ? navMeshBefore! : after;
             navLayer = NavigationLayer.Read(layerBytes);
+            if (navMesh == null) return;
             if (ChosenNavMeshLayer == 0) navMesh = navMesh with { People = navLayer };
             else navMesh = navMesh with { Vehicles = navLayer };
             navMeshBytes = navMesh.ToBytes();
@@ -579,7 +580,7 @@ public partial class LevelEditor
             otherLayer = ChosenNavMeshLayer == 0 ? navMesh.Vehicles : navMesh.People;
 
             // Check for isolated sub-islands
-            if (NavigationLayer.HasIsolatedSubIslands(navMesh.People?.Cells ?? navLayer.Cells))
+            if ((navMesh.People?.Cells ?? navLayer?.Cells) is { } builtCells && NavigationLayer.HasIsolatedSubIslands(builtCells))
             {
                 context.Log("NavMesh: WARNING - Isolated sub-islands detected! This will break pathfinding. Use the sculpt tool to connect walkable areas, or use 'Regenerate MOPP & Islands' with Shift to rebuild.");
             }
@@ -823,6 +824,7 @@ public partial class LevelEditor
         if (modified.Count > 0)
         {
             layer = layer with { Cells = cells };
+            if (navMesh == null) return modified.Count;
             if (ChosenNavMeshLayer == 0) navMesh = navMesh with { People = layer };
             else navMesh = navMesh with { Vehicles = layer };
         }

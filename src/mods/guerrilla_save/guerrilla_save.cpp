@@ -542,11 +542,17 @@ std::vector<std::string> Words(const std::string& line, char separator) {
 // those aren't ported, so a safehouse counts when it is enabled (Guerrilla too skips the visible test in
 // one of its world's modes, World +0x2694 == 1).
 // Without it, guerrilla_hud's safehouses.txt: each "shop|x|y|z" (a safehouse's upgrade shop, at its spot).
+// A text file of ours opened to read (_wfopen_s: no C4996), or null.
+FILE* OpenTextFile(const std::wstring& path) {
+    FILE* file = nullptr;
+    return _wfopen_s(&file, path.c_str(), L"r") == 0 ? file : nullptr;
+}
+
 void ReadSpots() {
     if (g_spotsRead) return;
     g_spotsRead = true;
     char line[512];
-    if (FILE* file = _wfopen((rfa::RootDir() + L"\\mods\\guerrilla_save\\respawns.txt").c_str(), L"r")) {
+    if (FILE* file = OpenTextFile(rfa::RootDir() + L"\\mods\\guerrilla_save\\respawns.txt")) {
         while (fgets(line, sizeof(line), file)) {
             if (line[0] == '#' || line[0] == ';') continue;
             std::vector<std::string> w = Words(std::string(line, strcspn(line, "\n")), ' ');
@@ -573,7 +579,7 @@ void ReadSpots() {
         rfa::Log("Respawns: %u places from mods\\guerrilla_save\\respawns.txt", static_cast<unsigned>(g_spots.size()));
         return;
     }
-    if (FILE* file = _wfopen((rfa::RootDir() + L"\\mods\\guerrilla_hud\\safehouses.txt").c_str(), L"r")) {
+    if (FILE* file = OpenTextFile(rfa::RootDir() + L"\\mods\\guerrilla_hud\\safehouses.txt")) {
         while (fgets(line, sizeof(line), file)) {
             std::vector<std::string> w = Words(std::string(line, strcspn(line, "\n")), '|');
             if (w.size() < 4 || w[0] != "shop") continue;

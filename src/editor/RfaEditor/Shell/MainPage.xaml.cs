@@ -25,7 +25,7 @@ public partial class MainPage : UserControl
     readonly EditorContext context;
     readonly Action<IEditorDocument?, string?> activeChanged;  // the window shows the tab's menus, place and status
     readonly Dictionary<string, (IEditorDocument Document, LayoutDocument Tab, string Where)> documents = new(StringComparer.OrdinalIgnoreCase);
-    readonly ContentControl outlinerHost = new(), inspectorHost = new(), assetsHost = new();
+    readonly ContentControl outlinerHost = new(), inspectorHost = new(), assetsHost = new(), missionsHost = new();
     readonly List<ShellPanel> panels;
     readonly DockLayout layout;
     IEditorDocument? active;
@@ -52,7 +52,9 @@ public partial class MainPage : UserControl
             })),
             new ShellPanel("log", "Log", LogView(log)),
             new ShellPanel("assets", "Assets", OnPanel(assetsHost), Beside: "log"),
+            new ShellPanel("missions", "Missions", OnPanel(missionsHost), Beside: "assets"),
         ];
+        context.ShowPanel = ShowPanel;
         if (game != null) panels.Add(new ShellPanel("game", "Game", game));
         layout = new DockLayout(DockManager, "main", id => panels.FirstOrDefault(panel => panel.Id == id)?.View);
         layout.Restore();
@@ -209,9 +211,20 @@ public partial class MainPage : UserControl
         inspectorHost.Content = document?.Inspector;
         assetsHost.Content = (document as IDocumentParts)?.PartFor("assets")
                              ?? Hint("Open a zone to add things to it from here: copies of its own objects, the game's chunks and level geometry, and new objects.");
+        missionsHost.Content = (document as IDocumentParts)?.PartFor("missions")
+                               ?? Hint("Open a zone to build custom missions and hubs on it here (Game > Missions...): objectives, squads, vehicles, events, the pack.");
         if (document == active && document != null) return;
         active = document;
         activeChanged(document, document == null ? null : documents.Values.FirstOrDefault(d => d.Document == document).Where);
+    }
+
+    /// <summary>Brings a panel forward: its tab picked, its window or pinned side shown.</summary>
+    internal void ShowPanel(string id)
+    {
+        if (DockManager.Layout.Descendents().OfType<LayoutAnchorable>().FirstOrDefault(a => a.ContentId == id) is not { } place) return;
+        if (place.IsAutoHidden) place.ToggleAutoHide();
+        place.IsSelected = true;
+        place.IsActive = true;
     }
 
     static TextBlock Hint(string text) => new()
@@ -229,8 +242,34 @@ public partial class MainPage : UserControl
     void OnDocumentClosed(object? sender, DocumentClosedEventArgs e)
     {
         string? key = documents.FirstOrDefault(d => d.Value.Tab == e.Document).Key;
-        if (key != null) documents.Remove(key);
+        if (key != null) Forget(key);
         ShowParts(documents.Values.FirstOrDefault(d => d.Tab.IsSelected).Document);
+    }
+
+    /// <summary>
+    /// A tab gone: the document lets go of what it held, the tab of the document, and once the window is idle the memory
+    /// is given back (with no level left open, the models, textures and archive data read for levels too).
+    /// </summary>
+    void Forget(string key)
+    {
+        if (!documents.Remove(key, out var open)) return;
+        (open.Document as IReleasable)?.Release();
+        open.Tab.Content = null;
+        if (outlinerHost.Content == open.Document.Outliner) outlinerHost.Content = null;
+        if (inspectorHost.Content == open.Document.Inspector) inspectorHost.Content = null;
+        bool levelsLeft = documents.Values.Any(d => d.Document is LevelEditor);
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, () =>
+        {
+            if (!levelsLeft && !documents.Values.Any(d => d.Document is LevelEditor))
+            {
+                context.Assets.ForgetModelsAndTextures();
+                context.Workspace.ForgetReadData();
+            }
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        });
     }
 
     // ---- The game, docked ----------------------------------------------------------------------
@@ -294,7 +333,7 @@ public partial class MainPage : UserControl
     internal void CloseTab(string key)
     {
         if (!documents.TryGetValue(key, out var open)) return;
-        documents.Remove(key);
+        Forget(key);
         open.Tab.Close();
         ShowParts(documents.Values.FirstOrDefault(d => d.Tab.IsSelected).Document);
     }
@@ -310,7 +349,7 @@ public partial class MainPage : UserControl
             if (!document.ConfirmClose()) return false;
             // It has agreed and let go of what it held, so its tab goes too, even if the window stays
             // open after all (another may still say no).
-            documents.Remove(key);
+            Forget(key);
             tab.Close();
         }
         return true;

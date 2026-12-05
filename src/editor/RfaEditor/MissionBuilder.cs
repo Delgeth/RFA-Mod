@@ -42,6 +42,12 @@ interface IMissionLevel
 
     /// <summary>A table of the game's as the game sees it (yours if you changed it), as text; null if there's none.</summary>
     string? MissionGameTable(string fileName);
+
+    /// <summary>Opens a file of the game's (a zone or layer as a level, a table in the table editor); why not, or null.</summary>
+    string? MissionOpenFile(string fileName);
+
+    /// <summary>A file of the game's as the game sees it, or null.</summary>
+    byte[]? MissionReadFile(string fileName);
 }
 
 enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed, EventArea, EventPlace, Giver, StartNode, Ally, Vehicle }
@@ -57,7 +63,7 @@ sealed record MissionMarker(Vector3 At, float Radius, MissionMarkerKind Kind, bo
 /// object. Saved in build\dlc07\custom_missions.json; Build pack writes the pack the game plays them from (see
 /// <see cref="MissionPack"/>).
 /// </summary>
-sealed class MissionBuilder : Window
+sealed partial class MissionBuilder : UserControl
 {
     readonly IMissionLevel level;
     readonly string root, gameFolder;
@@ -66,69 +72,82 @@ sealed class MissionBuilder : Window
     CustomMissionList list;
     List<string> squadNames = [];
 
-    readonly ListBox missionList = new() { MinHeight = 200 };
+    readonly ListBox missionList = new() { MinHeight = 120 };
+    readonly TextBlock leftTitle = new() { FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6), TextWrapping = TextWrapping.Wrap };
     readonly StackPanel details = new() { Margin = new Thickness(12, 0, 0, 0) };
+    // What the right side shows: the details scrolled (a hub, nothing picked), or a mission's tabs (each scrolled itself).
+    readonly ContentControl detailsHost = new() { Focusable = false };
+    ScrollViewer? detailsScroll;
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
     CustomMission? mission;
     MissionHub? hub;
     MissionGiver? giver;
     MissionObjective? objective;
-    bool changed;
+    // Unsaved changes: the missions' (shared by every level's builder), not this panel's.
+    bool showMarkers = true;  // the mission's places drawn in the level's view
 
-    static MissionBuilder? open;
-
-    /// <summary>Opens the builder for a level (or brings it forward, for that level).</summary>
-    public static void Open(Window owner, IMissionLevel level, string root, string gameFolder, Func<string?> baseSquads)
+    bool changed
     {
-        if (open != null)
-        {
-            if (open.level == level) { open.Activate(); return; }
-            open.Close();
-            if (open != null) return;  // (kept open: unsaved changes)
-        }
-        open = new MissionBuilder(owner, level, root, gameFolder, baseSquads);
-        open.Closed += (_, _) => { open?.level.ShowMissionMarkers([]); open = null; };
-        open.Show();
+        get => unsavedLists.GetValueOrDefault(missionsPath);
+        set => unsavedLists[missionsPath] = value;
     }
 
-    MissionBuilder(Window owner, IMissionLevel level, string root, string gameFolder, Func<string?> baseSquads)
+    /// <summary>The window this panel is in (where its message boxes go).</summary>
+    Window Host => Window.GetWindow(this) ?? Application.Current.MainWindow;
+
+    // Every builder (one a level open) edits the same missions: the list read once from its file.
+    static readonly Dictionary<string, CustomMissionList> lists = new(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, bool> unsavedLists = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Asked when its level is closed: unsaved missions saved, left as they are, or the level kept open.</summary>
+    public bool ConfirmLeave()
+    {
+        level.ShowMissionMarkers([]);
+        if (!changed) return true;
+        MessageBoxResult answer = MessageBox.Show(Host, "Save the custom missions before closing the level?", "Missions", MessageBoxButton.YesNoCancel);
+        if (answer == MessageBoxResult.Cancel) return false;
+        return answer == MessageBoxResult.No || Save();
+    }
+
+    public MissionBuilder(IMissionLevel level, string root, string gameFolder, Func<string?> baseSquads)
     {
         this.level = level;
         this.root = root;
         this.gameFolder = gameFolder;
         this.baseSquads = baseSquads;
         missionsPath = MissionPack.MissionsFile(root);
-        Owner = owner;
-        Title = $"Missions on {level.MissionLevelName}";
-        Width = 940;
-        Height = 680;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        if (owner.TryFindResource("WindowBrush") is Brush back) Background = back;
-        if (owner.TryFindResource("TextBrush") is Brush fore) Foreground = fore;
+        if (Application.Current?.TryFindResource("TextBrush") is Brush fore) Foreground = fore;
 
-        try { list = CustomMissionList.Load(missionsPath); }
-        catch (Exception ex)
+        if (lists.TryGetValue(missionsPath, out CustomMissionList? known)) list = known;
+        else
         {
-            list = new CustomMissionList();
-            MessageBox.Show(owner, $"The custom missions file couldn't be read ({missionsPath}): {ex.Message}\n\nSaving will write a new one.", "Missions");
+            try { list = CustomMissionList.Load(missionsPath); }
+            catch (Exception ex)
+            {
+                list = new CustomMissionList();
+                level.MissionLog($"Missions: the custom missions file couldn't be read ({missionsPath}): {ex.Message}. Saving will write a new one.");
+            }
+            lists[missionsPath] = list;
         }
         try { squadNames = MissionPack.SquadNames(gameFolder, baseSquads()); }
         catch (Exception ex) { level.MissionLog($"Missions: the squads couldn't be listed ({ex.Message})."); }
 
         // Left: this level's missions
-        var left = new DockPanel { Width = 230 };
+        var left = new DockPanel { Width = 210 };
         var leftButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
         leftButtons.Children.Add(MakeButton("New mission", OnNewMission));
         leftButtons.Children.Add(MakeButton("New hub", OnNewHub));
         leftButtons.Children.Add(MakeButton("Delete", OnDeleteMission));
         DockPanel.SetDock(leftButtons, Dock.Bottom);
-        var leftTitle = new TextBlock { Text = "Missions on this level", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 6) };
+        leftTitle.Text = $"Missions on {level.MissionLevelName}" + (changed ? " *" : "");
         DockPanel.SetDock(leftTitle, Dock.Top);
         left.Children.Add(leftTitle);
         left.Children.Add(leftButtons);
-        left.Children.Add(missionList);
+        left.Children.Add(MissionLists());
         missionList.SelectionChanged += (_, _) =>
         {
+            if (missionList.SelectedItem == null && gameMission != null) return;  // (cleared for a game's mission)
+            gameMission = null;
             mission = missionList.SelectedItem is MissionRow r ? r.Mission : null;
             hub = missionList.SelectedItem is HubRow h ? h.Hub : null;
             objective = null;
@@ -139,6 +158,9 @@ sealed class MissionBuilder : Window
         // Bottom: what happened, save and build
         var bottom = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
         var bottomButtons = new StackPanel { Orientation = Orientation.Horizontal };
+        var markersOn = new CheckBox { Content = "Show in the view", IsChecked = true, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        markersOn.Click += (_, _) => { showMarkers = markersOn.IsChecked == true; UpdateMarkers(); };
+        bottomButtons.Children.Add(markersOn);
         bottomButtons.Children.Add(MakeButton("Save", (_, _) => Save()));
         var build = MakeButton("Build pack", OnBuild);
         build.ToolTip = "Save, then write the custom missions pack (build\\dlc07\\pc\\cache) with every mission, for the game's CUSTOM MISSIONS menu. Restart the game to play them.";
@@ -148,20 +170,15 @@ sealed class MissionBuilder : Window
         bottom.Children.Add(status);
         DockPanel.SetDock(bottom, Dock.Bottom);
 
-        var main = new DockPanel { Margin = new Thickness(12) };
+        var main = new DockPanel { Margin = new Thickness(6) };
         main.Children.Add(bottom);
         DockPanel.SetDock(left, Dock.Left);
         main.Children.Add(left);
-        main.Children.Add(new ScrollViewer { Content = details, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        detailsScroll = new ScrollViewer { Content = details, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        detailsHost.Content = detailsScroll;
+        main.Children.Add(detailsHost);
         Content = main;
 
-        Closing += (_, e) =>
-        {
-            if (!changed) return;
-            MessageBoxResult answer = MessageBox.Show(this, "Save the missions before closing?", "Missions", MessageBoxButton.YesNoCancel);
-            if (answer == MessageBoxResult.Cancel) e.Cancel = true;
-            else if (answer == MessageBoxResult.Yes && !Save()) e.Cancel = true;
-        };
 
         int others = list.Missions.Count(m => !OnThisLevel(m));
         status.Text = others > 0 ? $"{others} mission{(others == 1 ? "" : "s")} on other levels (open a level to see its own). Build pack writes all of them." : "Missions are saved in " + missionsPath;
@@ -202,7 +219,7 @@ sealed class MissionBuilder : Window
     void Changed()
     {
         changed = true;
-        if (!Title.EndsWith('*')) Title += " *";
+        if (!leftTitle.Text.EndsWith('*')) leftTitle.Text += " *";
         UpdateMarkers();
     }
 
@@ -239,7 +256,7 @@ sealed class MissionBuilder : Window
     {
         if (hub != null)
         {
-            if (MessageBox.Show(this, $"Delete the hub {hub.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+            if (MessageBox.Show(Host, $"Delete the hub {hub.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
             list.Hubs.Remove(hub);
             hub = null;
             Changed();
@@ -247,7 +264,7 @@ sealed class MissionBuilder : Window
             return;
         }
         if (mission == null) return;
-        if (MessageBox.Show(this, $"Delete the mission {mission.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        if (MessageBox.Show(Host, $"Delete the mission {mission.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
         list.Missions.Remove(mission);
         Changed();
         FillMissionList(null);
@@ -267,18 +284,18 @@ sealed class MissionBuilder : Window
                 if (h.Problem(list.Missions) is { } problem) throw new InvalidOperationException($"hub {h.Name}: {problem}");
             if (level.MissionPutHubs(hubsHere) is { } put) level.MissionLog("Missions: " + put);
             changed = false;
-            Title = Title.TrimEnd(' ', '*');
+            leftTitle.Text = leftTitle.Text.TrimEnd(' ', '*');
             status.Text = $"Saved: {missionsPath}";
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            MessageBox.Show(this, $"The missions couldn't be saved: {ex.Message}", "Missions");
+            MessageBox.Show(Host, $"The missions couldn't be saved: {ex.Message}", "Missions");
             return false;
         }
         catch (InvalidOperationException ex)
         {
-            MessageBox.Show(this, $"The missions were saved, but the hub couldn't be put into the level: {ex.Message}", "Missions");
+            MessageBox.Show(Host, $"The missions were saved, but the hub couldn't be put into the level: {ex.Message}", "Missions");
             return false;
         }
     }
@@ -307,7 +324,41 @@ sealed class MissionBuilder : Window
 
     // ---- The picked mission -------------------------------------------------------------------------
 
-    static TextBlock Heading(string text) => new() { Text = text, FontWeight = FontWeights.SemiBold, FontSize = 14, Margin = new Thickness(0, 12, 0, 4) };
+    /// <summary>A section's title: <see cref="Sectioned"/> makes it a fold (an expander) holding what follows it.</summary>
+    static TextBlock Heading(string text, string? key = null) =>
+        new() { Text = text, FontWeight = FontWeights.SemiBold, FontSize = 14, Margin = new Thickness(0, 12, 0, 4), Tag = "heading:" + (key ?? text) };
+
+    /// <summary>The sections folded away (by key), kept while the window is open; these start folded.</summary>
+    readonly HashSet<string> folded = ["Flow", "Scripted events", "Vehicles, exos and turrets", "Dialog"];
+
+    /// <summary>
+    /// Makes each heading in the panel (not in what it holds) a fold: an expander titled by it, holding what follows up
+    /// to the next heading. Whether one is open is remembered by its key.
+    /// </summary>
+    void Sectioned(Panel panel)
+    {
+        List<UIElement> items = panel.Children.Cast<UIElement>().ToList();
+        panel.Children.Clear();
+        StackPanel? body = null;
+        foreach (UIElement item in items)
+        {
+            if (item is TextBlock { Tag: string tag } heading && tag.StartsWith("heading:", StringComparison.Ordinal))
+            {
+                string key = tag["heading:".Length..];
+                body = new StackPanel { Margin = new Thickness(16, 2, 0, 4) };
+                var title = new TextBlock { Text = heading.Text, FontWeight = FontWeights.SemiBold, FontSize = 14 };
+                var fold = new Expander { Header = title, Content = body, IsExpanded = !folded.Contains(key), Margin = new Thickness(0, 10, 0, 0) };
+                if (TryFindResource("TextBrush") is Brush fore) fold.Foreground = fore;
+                fold.Expanded += (_, _) => folded.Remove(key);
+                fold.Collapsed += (_, _) => folded.Add(key);
+                panel.Children.Add(fold);
+            }
+            else if (body != null) body.Children.Add(item);
+            else panel.Children.Add(item);
+        }
+    }
+
+    int missionTab;  // the mission's tab shown (Mission, Player, Objectives), kept as missions are picked
     static TextBlock Note(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap, Opacity = 0.75, Margin = new Thickness(0, 2, 0, 4) };
 
     static FrameworkElement Labelled(string label, FrameworkElement control, double width = 120)
@@ -344,6 +395,12 @@ sealed class MissionBuilder : Window
     void ShowDetails()
     {
         details.Children.Clear();
+        detailsHost.Content = detailsScroll;
+        if (gameMission != null)
+        {
+            ShowGameMission(gameMission);
+            return;
+        }
         if (hub != null)
         {
             ShowHub(hub);
@@ -357,8 +414,10 @@ sealed class MissionBuilder : Window
             return;
         }
         CustomMission m = mission;
+        var missionPanel = new StackPanel();
+        var playerPanel = new StackPanel();
 
-        details.Children.Add(Heading("Mission"));
+        missionPanel.Children.Add(Heading("Mission"));
         var name = new TextBox { Text = m.Name };
         name.LostFocus += (_, _) =>
         {
@@ -366,13 +425,13 @@ sealed class MissionBuilder : Window
             if (wanted.Length == 0 || wanted == m.Name) { name.Text = m.Name; return; }
             if (list.Missions.Any(o => o != m && o.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase)))
             {
-                MessageBox.Show(this, $"Another mission is named {wanted}.", "Missions");
+                MessageBox.Show(Host, $"Another mission is named {wanted}.", "Missions");
                 name.Text = m.Name;
                 return;
             }
             if (wanted.EndsWith(MissionHub.Suffix, StringComparison.Ordinal))
             {
-                MessageBox.Show(this, "A mission's name can't end in _hub (that's how the game's loader knows a hub).", "Missions");
+                MessageBox.Show(Host, "A mission's name can't end in _hub (that's how the game's loader knows a hub).", "Missions");
                 name.Text = m.Name;
                 return;
             }
@@ -383,17 +442,17 @@ sealed class MissionBuilder : Window
             Changed();
             RefreshMissionRow();
         };
-        details.Children.Add(Labelled("Name", name));
-        details.Children.Add(Note("Lower case letters, digits and _; the menu shows it in capitals (rfa_canyon_raid: RFA CANYON RAID)."));
+        missionPanel.Children.Add(Labelled("Name", name));
+        missionPanel.Children.Add(Note("Lower case letters, digits and _; the menu shows it in capitals (rfa_canyon_raid: RFA CANYON RAID)."));
         var description = new TextBox { Text = m.Description };
         description.LostFocus += (_, _) => { if (description.Text != m.Description) { m.Description = description.Text; Changed(); } };
-        details.Children.Add(Labelled("Description", description));
+        missionPanel.Children.Add(Labelled("Description", description));
 
-        details.Children.Add(Heading("Player start"));
+        missionPanel.Children.Add(Heading("Player start"));
         var startText = new TextBlock { Text = Where(m.StartPosition), VerticalAlignment = VerticalAlignment.Center };
-        details.Children.Add(Labelled("Position", startText));
-        details.Children.Add(Labelled("Facing (degrees)", NumberBox(m.StartFacing, f => { m.StartFacing = f; return true; })));
-        details.Children.Add(Buttons(
+        missionPanel.Children.Add(Labelled("Position", startText));
+        missionPanel.Children.Add(Labelled("Facing (degrees)", NumberBox(m.StartFacing, f => { m.StartFacing = f; return true; })));
+        missionPanel.Children.Add(Buttons(
             MakeButton("Where the view points", (_, _) => { m.StartPosition = level.MissionAimPoint() + new Vector3(0, 0.5f, 0); startText.Text = Where(m.StartPosition); Changed(); }),
             MakeButton("At the picked object", (_, _) =>
             {
@@ -401,7 +460,7 @@ sealed class MissionBuilder : Window
             })));
 
         // The mission's area
-        details.Children.Add(Heading("Mission area"));
+        missionPanel.Children.Add(Heading("Mission area"));
         var areaOn = new CheckBox { Content = "Fail the mission if the player stays out of the area", IsChecked = m.AreaOn, Margin = new Thickness(0, 3, 0, 3) };
         var areaPart = new StackPanel { IsEnabled = m.AreaOn };
         areaOn.Click += (_, _) =>
@@ -411,7 +470,7 @@ sealed class MissionBuilder : Window
             areaPart.IsEnabled = m.AreaOn;
             Changed();
         };
-        details.Children.Add(areaOn);
+        missionPanel.Children.Add(areaOn);
         var areaWhere = new TextBlock { Text = Where(m.AreaPosition), VerticalAlignment = VerticalAlignment.Center };
         areaPart.Children.Add(Labelled("Middle", areaWhere));
         areaPart.Children.Add(Labelled("Radius (m)", NumberBox(m.AreaRadius, r => { if (r < 10) return false; m.AreaRadius = r; return true; })));
@@ -420,13 +479,13 @@ sealed class MissionBuilder : Window
             MakeButton("Where the view points", (_, _) => { m.AreaPosition = level.MissionAimPoint(); areaWhere.Text = Where(m.AreaPosition); Changed(); }),
             MakeButton("At the player start", (_, _) => { m.AreaPosition = m.StartPosition; areaWhere.Text = Where(m.AreaPosition); Changed(); })));
         areaPart.Children.Add(Note("Out of the sphere, the HUD counts down; the mission is failed unless the player comes back in time."));
-        details.Children.Add(areaPart);
+        missionPanel.Children.Add(areaPart);
 
         // The player at the start
-        details.Children.Add(Heading("Player"));
+        playerPanel.Children.Add(Heading("Weapons, tier and reward"));
         var reset = new CheckBox { Content = "Take their weapons away first", IsChecked = m.ResetWeapons, Margin = new Thickness(0, 3, 0, 3) };
         reset.Click += (_, _) => { m.ResetWeapons = reset.IsChecked == true; Changed(); };
-        details.Children.Add(reset);
+        playerPanel.Children.Add(reset);
         IReadOnlyList<string> weaponNames = [];
         try { weaponNames = level.MissionChoices("sf_pf_give_player_weapon", 0, "weapon"); } catch (Exception) { }
         var weapons = new TextBox { Text = string.Join(", ", m.Weapons) };
@@ -436,17 +495,17 @@ sealed class MissionBuilder : Window
             if (!given.SequenceEqual(m.Weapons)) { m.Weapons = given; Changed(); }
             weapons.Text = string.Join(", ", m.Weapons);
         };
-        details.Children.Add(Labelled("Weapons given", weapons));
+        playerPanel.Children.Add(Labelled("Weapons given", weapons));
         var weaponPick = new ComboBox { ItemsSource = weaponNames };
-        details.Children.Add(Buttons(MakeButton("Add the weapon picked here:", (_, _) =>
+        playerPanel.Children.Add(Buttons(MakeButton("Add the weapon picked here:", (_, _) =>
         {
             if (weaponPick.SelectedItem is not string w || m.Weapons.Contains(w, StringComparer.OrdinalIgnoreCase)) return;
             m.Weapons.Add(w); weapons.Text = string.Join(", ", m.Weapons); Changed();
         })));
-        details.Children.Add(weaponPick);
-        details.Children.Add(Note("weapons.xtbl names, comma-separated; the first is the one in hand. (The game's scripts give magnet_gun, standard_bullet_pistol, ...)"));
-        details.Children.Add(Labelled("Upgrade tier (0: leave)", NumberBox(m.UpgradeTier, t => { if (t is < 0 or > 5) return false; m.UpgradeTier = (int)t; return true; })));
-        details.Children.Add(Labelled("Salvage reward", NumberBox(m.RewardSalvage, t => { if (t < 0) return false; m.RewardSalvage = (int)t; return true; })));
+        playerPanel.Children.Add(weaponPick);
+        playerPanel.Children.Add(Note("weapons.xtbl names, comma-separated; the first is the one in hand. (The game's scripts give magnet_gun, standard_bullet_pistol, ...)"));
+        playerPanel.Children.Add(Labelled("Upgrade tier (0: leave)", NumberBox(m.UpgradeTier, t => { if (t is < 0 or > 5) return false; m.UpgradeTier = (int)t; return true; })));
+        playerPanel.Children.Add(Labelled("Salvage reward", NumberBox(m.RewardSalvage, t => { if (t < 0) return false; m.RewardSalvage = (int)t; return true; })));
         var startsIn = new CheckBox { Content = "Starts in a vehicle or exo", IsChecked = m.StartVehicle != null, Margin = new Thickness(0, 3, 0, 3) };
         var ridePart = new StackPanel();
         void ShowRide()
@@ -466,40 +525,49 @@ sealed class MissionBuilder : Window
                 : null;
             Changed(); ShowRide(); UpdateMarkers();
         };
-        details.Children.Add(startsIn);
-        details.Children.Add(ridePart);
+        playerPanel.Children.Add(startsIn);
+        playerPanel.Children.Add(ridePart);
         ShowRide();
 
-        details.Children.Add(Heading("Objectives (in order)"));
-        var objectives = new ListBox { MinHeight = 90, MaxHeight = 170 };
+        // Objectives: their list on the left, the picked one's parts on the right
+        var objectives = new ListBox { MinHeight = 240, MaxHeight = 460 };
         for (int i = 0; i < m.Objectives.Count; i++) objectives.Items.Add(new ObjectiveRow(i, m.Objectives[i]));
-        var objectivePart = new StackPanel();
+        var objectivePart = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
         objectives.SelectionChanged += (_, _) =>
         {
             objective = objectives.SelectedItem is ObjectiveRow r ? r.Objective : null;
             ShowObjective(objectivePart, () => objectives.Items.Refresh());
             UpdateMarkers();
         };
-        details.Children.Add(objectives);
-        details.Children.Add(Buttons(
-            MakeButton("+ Kill squads", (_, _) => AddObjective(objectives, ObjectiveKind.KillSquads)),
-            MakeButton("+ Monster closet", (_, _) => AddObjective(objectives, ObjectiveKind.MonsterCloset)),
-            MakeButton("+ Hold out", (_, _) => AddObjective(objectives, ObjectiveKind.Survive))));
-        details.Children.Add(Buttons(
-            MakeButton("+ Reach an area", (_, _) => AddObjective(objectives, ObjectiveKind.ReachArea)),
-            MakeButton("+ Destroy a target", (_, _) => AddObjective(objectives, ObjectiveKind.DestroyTarget)),
-            MakeButton("+ Use something", (_, _) => AddObjective(objectives, ObjectiveKind.UseConsole))));
-        details.Children.Add(Buttons(
-            MakeButton("+ Protect allies", (_, _) => AddObjective(objectives, ObjectiveKind.Protect)),
-            MakeButton("+ Escort allies", (_, _) => AddObjective(objectives, ObjectiveKind.Escort)),
-            MakeButton("+ Defend a target", (_, _) => AddObjective(objectives, ObjectiveKind.Defend))));
-        details.Children.Add(Buttons(
-            MakeButton("+ Get in a vehicle", (_, _) => AddObjective(objectives, ObjectiveKind.EnterVehicle)),
-            MakeButton("+ Destroy vehicles", (_, _) => AddObjective(objectives, ObjectiveKind.DestroyVehicles))));
-        details.Children.Add(Buttons(
+        var add = MakeButton("+ Add objective ▾", (_, _) => { });
+        var addMenu = new ContextMenu();
+        void Group(string title, params (string Name, ObjectiveKind Kind)[] kinds)
+        {
+            if (addMenu.Items.Count > 0) addMenu.Items.Add(new Separator());
+            addMenu.Items.Add(new MenuItem { Header = title, IsEnabled = false, FontWeight = FontWeights.SemiBold });
+            foreach (var (name, kind) in kinds)
+            {
+                var item = new MenuItem { Header = "    " + name };
+                item.Click += (_, _) => AddObjective(objectives, kind);
+                addMenu.Items.Add(item);
+            }
+        }
+        Group("Fight", ("Kill squads", ObjectiveKind.KillSquads), ("Monster closet", ObjectiveKind.MonsterCloset),
+              ("Hold out", ObjectiveKind.Survive), ("Destroy vehicles", ObjectiveKind.DestroyVehicles));
+        Group("Go somewhere", ("Reach an area", ObjectiveKind.ReachArea), ("Escort allies", ObjectiveKind.Escort),
+              ("Get in a vehicle", ObjectiveKind.EnterVehicle));
+        Group("Defend", ("Protect allies", ObjectiveKind.Protect), ("Defend a target", ObjectiveKind.Defend));
+        Group("Do something", ("Destroy a target", ObjectiveKind.DestroyTarget), ("Use something", ObjectiveKind.UseConsole));
+        add.ContextMenu = addMenu;
+        add.Click += (_, _) => { addMenu.PlacementTarget = add; addMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; addMenu.IsOpen = true; };
+        var listSide = new StackPanel { Width = 250 };
+        listSide.Children.Add(new TextBlock { Text = "In order (each after the last)", Opacity = 0.75, Margin = new Thickness(0, 0, 0, 4) });
+        listSide.Children.Add(objectives);
+        listSide.Children.Add(Buttons(add));
+        listSide.Children.Add(Buttons(
             MakeButton("Up", (_, _) => MoveObjective(objectives, -1)),
             MakeButton("Down", (_, _) => MoveObjective(objectives, 1)),
-            MakeButton("Duplicate", (_, _) =>
+            MakeButton("Copy", (_, _) =>
             {
                 if (objective == null) return;
                 var copy = System.Text.Json.JsonSerializer.Deserialize<MissionObjective>(System.Text.Json.JsonSerializer.Serialize(objective))!;
@@ -518,7 +586,24 @@ sealed class MissionBuilder : Window
                 RefreshObjectives(objectives);
                 RefreshMissionRow();
             })));
-        details.Children.Add(objectivePart);
+        var objectivesPanel = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(listSide, Dock.Left);
+        objectivesPanel.Children.Add(listSide);
+        objectivesPanel.Children.Add(objectivePart);
+
+        Sectioned(missionPanel);
+        Sectioned(playerPanel);
+        var tabs = new TabControl { Background = Brushes.Transparent };
+        TabItem Tab(string title, UIElement content) =>
+            new() { Header = title, Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(6) } };
+        tabs.Items.Add(Tab("Mission", missionPanel));
+        tabs.Items.Add(Tab("Player", playerPanel));
+        tabs.Items.Add(Tab("Objectives", objectivesPanel));
+        tabs.SelectedIndex = Math.Clamp(missionTab, 0, 2);
+        tabs.SelectionChanged += (_, e) => { if (e.Source == tabs) missionTab = tabs.SelectedIndex; };
+        tabs.Margin = new Thickness(12, 0, 0, 0);
+        detailsHost.Content = tabs;
+
         if (objective != null && m.Objectives.Contains(objective))
             foreach (ObjectiveRow r in objectives.Items) if (r.Objective == objective) objectives.SelectedItem = r;
         if (objectives.SelectedItem == null && objectives.Items.Count > 0) objectives.SelectedIndex = 0;
@@ -529,7 +614,7 @@ sealed class MissionBuilder : Window
     (uint Handle, uint Number, string Label, Vector3 Position, string Class)? Picked()
     {
         if (level.MissionPickedObject() is { } p) return p;
-        MessageBox.Show(this, "Pick an object of this level in the view or the outliner first.", "Missions");
+        MessageBox.Show(Host, "Pick an object of this level in the view or the outliner first.", "Missions");
         return null;
     }
 
@@ -619,6 +704,12 @@ sealed class MissionBuilder : Window
 
     void ShowObjective(StackPanel part, Action refreshList)
     {
+        ShowObjectiveParts(part, refreshList);
+        Sectioned(part);
+    }
+
+    void ShowObjectiveParts(StackPanel part, Action refreshList)
+    {
         part.Children.Clear();
         if (objective == null)
         {
@@ -626,7 +717,8 @@ sealed class MissionBuilder : Window
             return;
         }
         MissionObjective o = objective;
-        part.Children.Add(Heading(KindName(o.Kind)));
+        int number = mission?.Objectives.IndexOf(o) ?? -1;
+        part.Children.Add(Heading($"Objective {number + 1}: {KindName(o.Kind)}", "Objective"));
         var text = new TextBox { Text = o.Text };
         text.LostFocus += (_, _) => { if (text.Text != o.Text) { o.Text = text.Text; Changed(); refreshList(); } };
         part.Children.Add(Labelled("HUD line", text));
@@ -637,7 +729,7 @@ sealed class MissionBuilder : Window
             case ObjectiveKind.KillSquads:
                 SquadsEditor(part, o, refreshList);
                 part.Children.Add(Note("The squads spawn together when the objective starts, are marked, and attack the player. It is done once all are killed. " +
-                                       "For waves, add another Kill squads objective after this one (Duplicate makes a copy to change). " +
+                                       "For waves, add another Kill squads objective after this one (Copy makes one to change). " +
                                        "The mission's spawn resource gets the people each squad needs (16 at most)."));
                 break;
             case ObjectiveKind.MonsterCloset:
@@ -845,7 +937,7 @@ sealed class MissionBuilder : Window
             {
                 if (list.Count >= MissionObjective.MaxSquads)
                 {
-                    MessageBox.Show(this, $"At most {MissionObjective.MaxSquads} squads at once: add another objective or event for the next wave.", "Missions");
+                    MessageBox.Show(Host, $"At most {MissionObjective.MaxSquads} squads at once: add another objective or event for the next wave.", "Missions");
                     return;
                 }
                 if (type.Text.Trim().Length == 0) return;
@@ -975,7 +1067,7 @@ sealed class MissionBuilder : Window
         part.Children.Add(Buttons(
             MakeButton("+ Vehicle where the view points", (_, _) =>
             {
-                if (o.Vehicles.Count >= MissionObjective.MaxVehicles) { MessageBox.Show(this, $"At most {MissionObjective.MaxVehicles} vehicles in one objective.", "Missions"); return; }
+                if (o.Vehicles.Count >= MissionObjective.MaxVehicles) { MessageBox.Show(Host, $"At most {MissionObjective.MaxVehicles} vehicles in one objective.", "Missions"); return; }
                 var v = new VehiclePlacement { Kind = VehicleKind.Vehicle, Type = VehiclePlacement.DefaultType(VehicleKind.Vehicle), At = level.MissionAimPoint() + new Vector3(0, 0.5f, 0) };
                 o.Vehicles.Add(v); Changed(); Fill(); refreshList();
                 foreach (VehicleRow r in vehicles.Items) if (r.Vehicle == v) vehicles.SelectedItem = r;
@@ -1339,7 +1431,7 @@ sealed class MissionBuilder : Window
             if (wanted == MissionHub.Suffix || wanted == h.Name) { name.Text = h.Name; return; }
             if (list.Hubs.Any(o => o != h && o.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase)) || list.Missions.Any(o => o.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase)))
             {
-                MessageBox.Show(this, $"Another hub or mission is named {wanted}.", "Missions");
+                MessageBox.Show(Host, $"Another hub or mission is named {wanted}.", "Missions");
                 name.Text = h.Name;
                 return;
             }
@@ -1383,7 +1475,7 @@ sealed class MissionBuilder : Window
             MakeButton("+ Giver where the view points", (_, _) =>
             {
                 List<CustomMission> here = list.Missions.Where(OnThisLevel).ToList();
-                if (here.Count == 0) { MessageBox.Show(this, "Make a mission on this level first: a giver offers one of this level's missions.", "Missions"); return; }
+                if (here.Count == 0) { MessageBox.Show(Host, "Make a mission on this level first: a giver offers one of this level's missions.", "Missions"); return; }
                 CustomMission offered = here.FirstOrDefault(m => h.Givers.All(g => !g.Mission.Equals(m.Name, StringComparison.OrdinalIgnoreCase))) ?? here[0];
                 var g = new MissionGiver { Mission = offered.Name, Squad = DefaultGiverSquad(), AtPosition = level.MissionAimPoint() };
                 h.Givers.Add(g);
@@ -1399,6 +1491,7 @@ sealed class MissionBuilder : Window
             })));
         details.Children.Add(giverPart);
         FillGivers();
+        Sectioned(details);
     }
 
     void ShowGiver(StackPanel part, MissionHub h, Action refresh)
@@ -1456,6 +1549,7 @@ sealed class MissionBuilder : Window
         part.Children.Add(new TextBlock { Text = "When it's turned down", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 2) });
         LineEditor(part, g.Declined, voices);
         part.Children.Add(Note("Leave a line's text and voice empty for none."));
+        Sectioned(part);
     }
 
     /// <summary>A dialog line's text, seconds on screen and voice line.</summary>
@@ -1476,6 +1570,7 @@ sealed class MissionBuilder : Window
     /// <summary>The picked mission's places shown in the level's view (the picked objective's brighter); none without one.</summary>
     void UpdateMarkers()
     {
+        if (!showMarkers) { level.ShowMissionMarkers([]); return; }
         var markers = new List<MissionMarker>();
         if (hub is { } hb)
         {
