@@ -76,7 +76,7 @@ public static class MissionPack
     /// <param name="gameFolder">The game's folder (Path to War's pack, the template, is read from it).</param>
     /// <param name="root">Where the pack goes: the folder the game runs in, with build\ in it.</param>
     /// <param name="baseSquadsTable">The game's squads.xtbl, as text (for the people each squad needs); null leaves Path to War's only.</param>
-    public static List<string> Build(string gameFolder, string root, CustomMissionList list, string? baseSquadsTable)
+    public static List<string> Build(string gameFolder, string root, CustomMissionList list, string? baseSquadsTable, string? vehicleGroupsTable = null)
     {
         var said = new List<string>();
         string template = TemplateFolder(gameFolder);
@@ -103,7 +103,7 @@ public static class MissionPack
         List<CustomMission> rows = [.. hubRows, .. missions];
         var squadsOf = new Dictionary<string, IEnumerable<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (CustomMission m in missions)
-            squadsOf[m.Name] = m.Objectives.SelectMany(o => o.Squads.Concat(o.Events.SelectMany(e => e.Actions).SelectMany(x => x.Squads))).Select(q => q.Squad);
+            squadsOf[m.Name] = SquadsOf(m).Select(q => q.Squad);
         foreach (MissionHub h in list.Hubs) squadsOf[h.Name] = h.Givers.Select(g => g.Squad);
 
         // The missions' layers, each in a container, listed in the asset list
@@ -134,7 +134,7 @@ public static class MissionPack
             entry.Primitives.Add(new AsmPrimitive { Name = layerFile, Type = 3, HeaderSize = layer.Length });
             asm.Containers.Add(entry);
             containers.Add((h.Name + ".str2_pc", container));
-            said.Add($"{h.Name}: a hub on {h.Level}, layer {layerFile}, {h.Givers.Count} mission giver{(h.Givers.Count == 1 ? "" : "s")}.");
+            said.Add($"{h.Name}: a hub on {h.Level} ({h.Givers.Count} mission giver{(h.Givers.Count == 1 ? "" : "s")}, in the level itself: save the level after saving the missions).");
         }
         missionFiles.Add(("DLC_Layer_Container.asm_pc", asm.ToBytes()));
         missionFiles.AddRange(containers);
@@ -185,7 +185,7 @@ public static class MissionPack
             var spawnRows = new List<string>();
             foreach (CustomMission m in rows)
             {
-                var (row, left) = SpawnResourceRow(m, squadsOf[m.Name], table, squadTables);
+                var (row, left) = SpawnResourceRow(m, squadsOf[m.Name], table, squadTables, vehicleGroupsTable);
                 spawnRows.Add(row);
                 if (left.Count > 0) said.Add($"{m.Name}: its spawn resource holds {MostCharacters} characters at most; left out: {string.Join(", ", left)} (their squads won't spawn).");
             }
@@ -331,7 +331,28 @@ public static class MissionPack
     /// A mission's own spawn resource: the people its squads are made of (squads.xtbl member_info), then Path to War's
     /// last mission's, at most <see cref="MostCharacters"/>; and that mission's player look. Also those left out.
     /// </summary>
-    static (string Row, List<string> Left) SpawnResourceRow(CustomMission m, IEnumerable<string> squadNames, string spawnTable, IReadOnlyList<string> squadTables)
+    /// <summary>Every squad a mission spawns: its objectives' (attackers, closets), allies, and events' reinforcements.</summary>
+    static IEnumerable<SquadPlacement> SquadsOf(CustomMission m) =>
+        m.Objectives.SelectMany(o => o.Squads.Concat(o.Allies).Concat(o.Events.SelectMany(e => e.Actions).SelectMany(x => x.Squads)));
+
+    /// <summary>Every vehicle and exo a mission spawns, its squads' rides included (turrets aren't in a spawn resource).</summary>
+    static IEnumerable<(VehicleKind Kind, string Type)> RidesOf(CustomMission m) =>
+        m.Objectives.SelectMany(o => o.Vehicles).Concat(m.StartVehicle is { } sv ? new[] { sv } : Array.Empty<VehiclePlacement>()).Select(v => (v.Kind, v.Type.Trim()))
+            .Concat(SquadsOf(m).Where(q => q.Riding != null && q.RideType.Trim().Length > 0).Select(q => (q.Riding!.Value, q.RideType.Trim())))
+            .Where(r => r.Kind != VehicleKind.Turret && r.Item2.Length > 0);
+
+    /// <summary>The vehicles (vehicles.xtbl) a vehicle spawn group (spawn_group_vehicle.xtbl) is made of; the name itself if the table doesn't have it.</summary>
+    static IEnumerable<string> VehiclesOfGroup(string? groupsTable, string group)
+    {
+        if (groupsTable != null && Row(groupsTable, "spawn_group_vehicle", group) is { } row)
+        {
+            var types = Regex.Matches(row, @"<vehicle_type>(.*?)</vehicle_type>").Select(x => x.Groups[1].Value.Trim()).Where(x => x.Length > 0).ToList();
+            if (types.Count > 0) return types;
+        }
+        return [group];
+    }
+
+    static (string Row, List<string> Left) SpawnResourceRow(CustomMission m, IEnumerable<string> squadNames, string spawnTable, IReadOnlyList<string> squadTables, string? vehicleGroupsTable = null)
     {
         var needed = new List<string>();
         foreach (string squad in squadNames.Select(n => n.Trim()).Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -349,7 +370,25 @@ public static class MissionPack
         var row = new StringBuilder();
         row.Append($"\t<spawn_resource_entry>\n\t\t<Name>{SpawnResourceName(m)}</Name>\n\t\t<_Editor>\n\t\t\t<Category>Missions/Quest</Category>\n\t\t\t</_Editor>\n\t\t<npc_list>\n");
         foreach (string c in characters) row.Append($"\t\t\t<npc_info>\n\t\t\t\t<npc_group>{Esc(c)}</npc_group>\n\t\t\t\t</npc_info>\n");
-        row.Append("\t\t\t</npc_list>\n").Append(player).Append("\t\t</spawn_resource_entry>\n");
+        row.Append("\t\t\t</npc_list>\n");
+        // The vehicles and exos it spawns (as the campaign's: Mission_14A's vehicle_list of Walker_Marauder_Heavy, exo_list of rf_exo)
+        var rides = RidesOf(m).ToList();
+        List<string> vehicles = rides.Where(r => r.Kind == VehicleKind.Vehicle).SelectMany(r => VehiclesOfGroup(vehicleGroupsTable, r.Type))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        List<string> exos = rides.Where(r => r.Kind == VehicleKind.Exo).Select(r => r.Type).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (vehicles.Count > 0)
+        {
+            row.Append("\t\t<vehicle_list>\n");
+            foreach (string v in vehicles) row.Append($"\t\t\t<vehicle_info>\n\t\t\t\t<vehicle_group>{Esc(v)}</vehicle_group>\n\t\t\t\t</vehicle_info>\n");
+            row.Append("\t\t\t</vehicle_list>\n");
+        }
+        if (exos.Count > 0)
+        {
+            row.Append("\t\t<exo_list>\n");
+            foreach (string x in exos) row.Append($"\t\t\t<exo_info>{Esc(x)}</exo_info>\n");
+            row.Append("\t\t\t</exo_list>\n");
+        }
+        row.Append(player).Append("\t\t</spawn_resource_entry>\n");
         return (row.ToString(), left);
     }
 

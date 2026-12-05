@@ -30,9 +30,21 @@ interface IMissionLevel
 
     /// <summary>Shows the mission's places in the level's view (none: takes them away).</summary>
     void ShowMissionMarkers(IReadOnlyList<MissionMarker> markers);
+
+    /// <summary>
+    /// Puts this level's hubs' objects (givers, start nodes, triggers, their script) into the level's zone, in place of
+    /// those put there before (none: takes them out). Returns a line for the log, or null when nothing changed.
+    /// </summary>
+    string? MissionPutHubs(IReadOnlyList<MissionHub> hubs);
+
+    /// <summary>The names a zone class's property takes (its schema's list, or the table it names): vehicle spawn groups, exo and turret types.</summary>
+    IReadOnlyList<string> MissionPropertyChoices(string className, string propertyName);
+
+    /// <summary>A table of the game's as the game sees it (yours if you changed it), as text; null if there's none.</summary>
+    string? MissionGameTable(string fileName);
 }
 
-enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed, EventArea, EventPlace, Giver, StartNode }
+enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed, EventArea, EventPlace, Giver, StartNode, Ally, Vehicle }
 
 /// <summary>A place of a mission to show in the level's view: a point, or a sphere (<paramref name="Radius"/> over 0).</summary>
 sealed record MissionMarker(Vector3 At, float Radius, MissionMarkerKind Kind, bool Picked);
@@ -248,6 +260,12 @@ sealed class MissionBuilder : Window
             foreach (CustomMission m in list.Missions.Where(OnThisLevel)) m.HandleZone = level.MissionHandleZone;
             foreach (MissionHub h in list.Hubs.Where(h => h.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase))) h.HandleZone = level.MissionHandleZone;
             list.Save(missionsPath);
+            // A hub is part of its level (it runs with no mission on): its objects go into the level's zone, saved
+            // with the level.
+            var hubsHere = list.Hubs.Where(h => h.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (MissionHub h in hubsHere)
+                if (h.Problem(list.Missions) is { } problem) throw new InvalidOperationException($"hub {h.Name}: {problem}");
+            if (level.MissionPutHubs(hubsHere) is { } put) level.MissionLog("Missions: " + put);
             changed = false;
             Title = Title.TrimEnd(' ', '*');
             status.Text = $"Saved: {missionsPath}";
@@ -256,6 +274,11 @@ sealed class MissionBuilder : Window
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             MessageBox.Show(this, $"The missions couldn't be saved: {ex.Message}", "Missions");
+            return false;
+        }
+        catch (InvalidOperationException ex)
+        {
+            MessageBox.Show(this, $"The missions were saved, but the hub couldn't be put into the level: {ex.Message}", "Missions");
             return false;
         }
     }
@@ -269,7 +292,8 @@ sealed class MissionBuilder : Window
         try
         {
             string? squads = baseSquads();
-            List<string> said = await Task.Run(() => MissionPack.Build(gameFolder, root, list, squads));
+            string? vehicleGroups = level.MissionGameTable("spawn_group_vehicle.xtbl");
+            List<string> said = await Task.Run(() => MissionPack.Build(gameFolder, root, list, squads, vehicleGroups));
             foreach (string line in said) level.MissionLog("Missions: " + line);
             status.Text = said.Count > 0 ? said[^1] : "Built.";
         }
@@ -398,6 +422,54 @@ sealed class MissionBuilder : Window
         areaPart.Children.Add(Note("Out of the sphere, the HUD counts down; the mission is failed unless the player comes back in time."));
         details.Children.Add(areaPart);
 
+        // The player at the start
+        details.Children.Add(Heading("Player"));
+        var reset = new CheckBox { Content = "Take their weapons away first", IsChecked = m.ResetWeapons, Margin = new Thickness(0, 3, 0, 3) };
+        reset.Click += (_, _) => { m.ResetWeapons = reset.IsChecked == true; Changed(); };
+        details.Children.Add(reset);
+        IReadOnlyList<string> weaponNames = [];
+        try { weaponNames = level.MissionChoices("sf_pf_give_player_weapon", 0, "weapon"); } catch (Exception) { }
+        var weapons = new TextBox { Text = string.Join(", ", m.Weapons) };
+        weapons.LostFocus += (_, _) =>
+        {
+            var given = weapons.Text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+            if (!given.SequenceEqual(m.Weapons)) { m.Weapons = given; Changed(); }
+            weapons.Text = string.Join(", ", m.Weapons);
+        };
+        details.Children.Add(Labelled("Weapons given", weapons));
+        var weaponPick = new ComboBox { ItemsSource = weaponNames };
+        details.Children.Add(Buttons(MakeButton("Add the weapon picked here:", (_, _) =>
+        {
+            if (weaponPick.SelectedItem is not string w || m.Weapons.Contains(w, StringComparer.OrdinalIgnoreCase)) return;
+            m.Weapons.Add(w); weapons.Text = string.Join(", ", m.Weapons); Changed();
+        })));
+        details.Children.Add(weaponPick);
+        details.Children.Add(Note("weapons.xtbl names, comma-separated; the first is the one in hand. (The game's scripts give magnet_gun, standard_bullet_pistol, ...)"));
+        details.Children.Add(Labelled("Upgrade tier (0: leave)", NumberBox(m.UpgradeTier, t => { if (t is < 0 or > 5) return false; m.UpgradeTier = (int)t; return true; })));
+        details.Children.Add(Labelled("Salvage reward", NumberBox(m.RewardSalvage, t => { if (t < 0) return false; m.RewardSalvage = (int)t; return true; })));
+        var startsIn = new CheckBox { Content = "Starts in a vehicle or exo", IsChecked = m.StartVehicle != null, Margin = new Thickness(0, 3, 0, 3) };
+        var ridePart = new StackPanel();
+        void ShowRide()
+        {
+            ridePart.Children.Clear();
+            if (m.StartVehicle is not { } v) return;
+            VehicleEditor(ridePart, v, UpdateMarkers);
+            var locked = new CheckBox { Content = "Kept in it until the mission is over", IsChecked = m.LockInVehicle, Margin = new Thickness(0, 3, 0, 3) };
+            locked.Click += (_, _) => { m.LockInVehicle = locked.IsChecked == true; Changed(); };
+            ridePart.Children.Add(locked);
+            ridePart.Children.Add(Note("Spawned at the start, and the player put into it (as the campaign's exo and walker missions). Not a turret."));
+        }
+        startsIn.Click += (_, _) =>
+        {
+            m.StartVehicle = startsIn.IsChecked == true
+                ? new VehiclePlacement { Kind = VehicleKind.Exo, Type = VehiclePlacement.DefaultType(VehicleKind.Exo), At = m.StartPosition, Facing = m.StartFacing }
+                : null;
+            Changed(); ShowRide(); UpdateMarkers();
+        };
+        details.Children.Add(startsIn);
+        details.Children.Add(ridePart);
+        ShowRide();
+
         details.Children.Add(Heading("Objectives (in order)"));
         var objectives = new ListBox { MinHeight = 90, MaxHeight = 170 };
         for (int i = 0; i < m.Objectives.Count; i++) objectives.Items.Add(new ObjectiveRow(i, m.Objectives[i]));
@@ -415,7 +487,15 @@ sealed class MissionBuilder : Window
             MakeButton("+ Hold out", (_, _) => AddObjective(objectives, ObjectiveKind.Survive))));
         details.Children.Add(Buttons(
             MakeButton("+ Reach an area", (_, _) => AddObjective(objectives, ObjectiveKind.ReachArea)),
-            MakeButton("+ Destroy a target", (_, _) => AddObjective(objectives, ObjectiveKind.DestroyTarget))));
+            MakeButton("+ Destroy a target", (_, _) => AddObjective(objectives, ObjectiveKind.DestroyTarget)),
+            MakeButton("+ Use something", (_, _) => AddObjective(objectives, ObjectiveKind.UseConsole))));
+        details.Children.Add(Buttons(
+            MakeButton("+ Protect allies", (_, _) => AddObjective(objectives, ObjectiveKind.Protect)),
+            MakeButton("+ Escort allies", (_, _) => AddObjective(objectives, ObjectiveKind.Escort)),
+            MakeButton("+ Defend a target", (_, _) => AddObjective(objectives, ObjectiveKind.Defend))));
+        details.Children.Add(Buttons(
+            MakeButton("+ Get in a vehicle", (_, _) => AddObjective(objectives, ObjectiveKind.EnterVehicle)),
+            MakeButton("+ Destroy vehicles", (_, _) => AddObjective(objectives, ObjectiveKind.DestroyVehicles))));
         details.Children.Add(Buttons(
             MakeButton("Up", (_, _) => MoveObjective(objectives, -1)),
             MakeButton("Down", (_, _) => MoveObjective(objectives, 1)),
@@ -473,9 +553,25 @@ sealed class MissionBuilder : Window
         {
             case ObjectiveKind.ReachArea:
             case ObjectiveKind.MonsterCloset:
+            case ObjectiveKind.Escort:
                 o.AreaPosition = aim;
                 break;
+            case ObjectiveKind.UseConsole:
+                o.AreaPosition = level.MissionPickedObject()?.Position ?? aim;
+                o.Radius = 2.5f;
+                break;
+            case ObjectiveKind.Protect:
+            case ObjectiveKind.Defend:
+                o.Seconds = 90;
+                goto case ObjectiveKind.DestroyTarget;
+            case ObjectiveKind.EnterVehicle:
+                o.Vehicles.Add(new VehiclePlacement { Kind = VehicleKind.Exo, Type = VehiclePlacement.DefaultType(VehicleKind.Exo), At = aim + new Vector3(0, 0.5f, 0) });
+                break;
+            case ObjectiveKind.DestroyVehicles:
+                o.Vehicles.Add(new VehiclePlacement { Kind = VehicleKind.Vehicle, Type = VehiclePlacement.DefaultType(VehicleKind.Vehicle), At = aim + new Vector3(0, 0.5f, 0) });
+                break;
             case ObjectiveKind.DestroyTarget:
+                if (kind is ObjectiveKind.Protect) break;
                 if (level.MissionPickedObject() is { } p)
                 {
                     o.Target = p.Handle;
@@ -512,6 +608,12 @@ sealed class MissionBuilder : Window
         ObjectiveKind.DestroyTarget => "Destroy a target",
         ObjectiveKind.MonsterCloset => "Monster closet",
         ObjectiveKind.Survive => "Hold out",
+        ObjectiveKind.Protect => "Protect allies",
+        ObjectiveKind.Escort => "Escort allies",
+        ObjectiveKind.Defend => "Defend a target",
+        ObjectiveKind.UseConsole => "Use something",
+        ObjectiveKind.EnterVehicle => "Get in a vehicle",
+        ObjectiveKind.DestroyVehicles => "Destroy vehicles",
         _ => kind.ToString(),
     };
 
@@ -558,37 +660,67 @@ sealed class MissionBuilder : Window
                                        "The squads (none is fine) spawn when it starts, are marked, and attack the player meanwhile."));
                 break;
             case ObjectiveKind.ReachArea:
-            {
-                var where = new TextBlock { Text = Where(o.AreaPosition), VerticalAlignment = VerticalAlignment.Center };
-                part.Children.Add(Labelled("Middle", where));
-                part.Children.Add(Labelled("Radius (m)", NumberBox(o.Radius, r => { if (r < 1) return false; o.Radius = r; return true; }, refreshList)));
-                part.Children.Add(Buttons(
-                    MakeButton("Where the view points", (_, _) => { o.AreaPosition = level.MissionAimPoint(); where.Text = Where(o.AreaPosition); Changed(); }),
-                    MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { o.AreaPosition = p.Position; where.Text = Where(o.AreaPosition); Changed(); } })));
+                AreaEditor(part, o, refreshList);
                 part.Children.Add(Note("A waypoint marks the middle, with the GPS route to it. Done once the player is inside the sphere."));
                 break;
-            }
             case ObjectiveKind.DestroyTarget:
-            {
-                var target = new TextBlock
-                {
-                    Text = o.Target == 0xFFFFFFFF ? "(none: pick one, then Use the picked object)" : $"{o.TargetLabel} (handle {o.Target:X8}) at {Where(CustomMission.Vec(o.TargetPosition))}",
-                    VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap,
-                };
-                part.Children.Add(Labelled("Target", target));
-                part.Children.Add(Buttons(MakeButton("Use the picked object", (_, _) =>
-                {
-                    if (Picked() is not { } p) return;
-                    o.Target = p.Handle; o.TargetNumber = p.Number; o.TargetLabel = p.Label; o.TargetPosition = CustomMission.Arr(p.Position);
-                    target.Text = $"{o.TargetLabel} (handle {o.Target:X8}) at {Where(CustomMission.Vec(o.TargetPosition))}";
-                    Changed(); refreshList(); RefreshMissionRow();
-                })));
+                TargetEditor(part, o, refreshList);
                 part.Children.Add(Note("A building or structure of this level (a destructible one: an rfg_mover). It is marked; done once it is destroyed (90% or more)."));
+                break;
+            case ObjectiveKind.Protect:
+                part.Children.Add(Labelled("Seconds", NumberBox(o.Seconds, t => { if (t < 5) return false; o.Seconds = t; return true; }, refreshList)));
+                part.Children.Add(Heading("Allies"));
+                SquadsEditor(part, o.Allies, o.Kind, refreshList, "Ally squad");
+                part.Children.Add(Note("Friendly squads (Red Faction, civilians...) spawn when it starts, marked to defend. A countdown runs on the HUD; " +
+                                       "done when it runs out. If an ally squad is killed, the mission is failed (AN ALLY WAS KILLED)."));
+                break;
+            case ObjectiveKind.Escort:
+                AreaEditor(part, o, refreshList);
+                part.Children.Add(Heading("Allies"));
+                SquadsEditor(part, o.Allies, o.Kind, refreshList, "Ally squad");
+                part.Children.Add(Note("Friendly squads spawn when it starts and make for the area, fighting on the way (Move Attack). Done once every " +
+                                       "ally squad is inside the sphere; failed if one is killed."));
+                break;
+            case ObjectiveKind.Defend:
+                TargetEditor(part, o, refreshList);
+                part.Children.Add(Labelled("Seconds", NumberBox(o.Seconds, t => { if (t < 5) return false; o.Seconds = t; return true; }, refreshList)));
+                part.Children.Add(Note("A building or structure of this level to keep standing while the attacking squads come (below). A countdown runs " +
+                                       "on the HUD; done when it runs out, failed if the target is destroyed (THE TARGET WAS DESTROYED)."));
+                break;
+            case ObjectiveKind.UseConsole:
+            {
+                AreaEditor(part, o, refreshList);
+                var prompt = new TextBox { Text = o.Prompt };
+                prompt.LostFocus += (_, _) => { if (prompt.Text != o.Prompt) { o.Prompt = prompt.Text; Changed(); refreshList(); } };
+                part.Children.Add(Labelled("\"Press\" line", prompt));
+                part.Children.Add(Note("A console, a switch, a door: the place is marked with the GPS route to it. In the sphere the game's \"press\" line " +
+                                       "shows; pressing it there does it. (Put the place on the thing with At the picked object; keep the radius small.)"));
+                break;
+            }
+            case ObjectiveKind.EnterVehicle:
+                part.Children.Add(Note("The objective's first vehicle (below) is spawned when it starts and marked; done once the player is in it. " +
+                                       "A vehicle (walkers, flyers, LAVs) or an exo."));
+                break;
+            case ObjectiveKind.DestroyVehicles:
+            {
+                var boss = new TextBox { Text = o.BossName };
+                boss.LostFocus += (_, _) => { if (boss.Text != o.BossName) { o.BossName = boss.Text; Changed(); } };
+                part.Children.Add(Labelled("Boss bar name", boss));
+                part.Children.Add(Note("The vehicles below spawn when it starts (turrets are there from the mission's start) and are marked; done once all " +
+                                       "are destroyed. With a boss bar name, the first vehicle's health shows on the game's boss health bar (a vehicle, not an exo)."));
                 break;
             }
         }
 
-        if (o.Kind != ObjectiveKind.Survive)
+        if (o.TakesAttackers)
+        {
+            part.Children.Add(Heading("Attacking squads"));
+            SquadsEditor(part, o.Squads, o.Kind, refreshList, "Squad");
+            part.Children.Add(Note("Enemies that spawn when it starts and attack the player (none is fine). They aren't counted: the objective is about something else."));
+        }
+        VehiclesEditor(part, o, refreshList);
+
+        if (!o.Timed)
         {
             part.Children.Add(Labelled("Time limit (s)", NumberBox(o.TimeLimit, t => { if (t is > 0 and < 5) return false; o.TimeLimit = Math.Max(0, t); return true; }, refreshList)));
             part.Children.Add(Note("0: none. Otherwise a countdown on the HUD from the objective's start, and the mission is failed when it runs out."));
@@ -696,7 +828,7 @@ sealed class MissionBuilder : Window
     /// <summary>The squads of an objective: their list, the squad type to use, adding where the view points, changing and removing.</summary>
     void SquadsEditor(StackPanel part, MissionObjective o, Action refreshList) => SquadsEditor(part, o.Squads, o.Kind, refreshList);
 
-    void SquadsEditor(StackPanel part, List<SquadPlacement> list, ObjectiveKind kind, Action refreshList)
+    void SquadsEditor(StackPanel part, List<SquadPlacement> list, ObjectiveKind kind, Action refreshList, string label = "Squad")
     {
         var squads = new ListBox { MinHeight = 80, MaxHeight = 160 };
         void FillSquads()
@@ -707,7 +839,7 @@ sealed class MissionBuilder : Window
         }
         FillSquads();
         var type = new ComboBox { IsEditable = true, ItemsSource = squadNames, Text = list.LastOrDefault()?.Squad ?? DefaultSquad(kind) };
-        part.Children.Add(Labelled("Squad", type));
+        part.Children.Add(Labelled(label, type));
         part.Children.Add(Buttons(
             MakeButton("Add one where the view points", (_, _) =>
             {
@@ -734,6 +866,162 @@ sealed class MissionBuilder : Window
                 if (squads.SelectedItem is SquadRow r) { list.Remove(r.Squad); Changed(); FillSquads(); refreshList(); RefreshMissionRow(); }
             })));
         part.Children.Add(squads);
+
+        // What the picked squad comes in (the squad node's own vehicle or exo, as the campaign's)
+        var ride = new ComboBox { Items = { "On foot", "In a vehicle", "In an exo" }, SelectedIndex = 0, IsEnabled = false };
+        var rideType = new ComboBox { IsEditable = true, IsEnabled = false };
+        bool filling = false;
+        void ShowRide()
+        {
+            filling = true;
+            SquadPlacement? q = (squads.SelectedItem as SquadRow)?.Squad;
+            ride.IsEnabled = q != null;
+            ride.SelectedIndex = q?.Riding switch { VehicleKind.Vehicle => 1, VehicleKind.Exo => 2, _ => 0 };
+            rideType.IsEnabled = q?.Riding != null;
+            rideType.ItemsSource = q?.Riding == VehicleKind.Exo ? VehicleChoices(VehicleKind.Exo) : VehicleChoices(VehicleKind.Vehicle);
+            rideType.Text = q?.RideType ?? "";
+            filling = false;
+        }
+        squads.SelectionChanged += (_, _) => ShowRide();
+        ride.SelectionChanged += (_, _) =>
+        {
+            if (filling || (squads.SelectedItem as SquadRow)?.Squad is not { } q) return;
+            q.Riding = ride.SelectedIndex switch { 1 => VehicleKind.Vehicle, 2 => VehicleKind.Exo, _ => null };
+            if (q.Riding != null && q.RideType.Length == 0) q.RideType = VehiclePlacement.DefaultType(q.Riding.Value);
+            if (q.Riding == null) q.RideType = "";
+            Changed(); ShowRide();
+        };
+        rideType.LostFocus += (_, _) =>
+        {
+            if (filling || (squads.SelectedItem as SquadRow)?.Squad is not { } q || q.Riding == null) return;
+            if (rideType.Text.Trim() != q.RideType) { q.RideType = rideType.Text.Trim(); Changed(); }
+        };
+        part.Children.Add(Labelled("Picked squad comes", ride));
+        part.Children.Add(Labelled("Its vehicle / exo", rideType));
+    }
+
+    /// <summary>Names for a vehicle's spawn group, an exo's type or a turret's type, from the zone schema (and its tables).</summary>
+    IReadOnlyList<string> VehicleChoices(VehicleKind kind)
+    {
+        try
+        {
+            return kind switch
+            {
+                VehicleKind.Exo => level.MissionPropertyChoices("object_exo_spawn_node", "exo_type"),
+                VehicleKind.Turret => level.MissionPropertyChoices("object_turret_spawn_node", "turret_type"),
+                _ => level.MissionPropertyChoices("object_vehicle_spawn_node", "spawn_set"),
+            };
+        }
+        catch (Exception) { return []; }
+    }
+
+    sealed record VehicleRow(VehiclePlacement Vehicle)
+    {
+        public override string ToString() => $"{Vehicle.Summary} at {Where(Vehicle.At)}";
+    }
+
+    /// <summary>A vehicle's, exo's or turret's type, place, facing and whether it can be destroyed.</summary>
+    void VehicleEditor(Panel into, VehiclePlacement v, Action changed)
+    {
+        var kind = new ComboBox { Items = { "Vehicle", "Exo", "Turret" }, SelectedIndex = (int)v.Kind };
+        var type = new ComboBox { IsEditable = true, ItemsSource = VehicleChoices(v.Kind), Text = v.Type };
+        kind.SelectionChanged += (_, _) =>
+        {
+            var k = (VehicleKind)Math.Max(0, kind.SelectedIndex);
+            if (k == v.Kind) return;
+            v.Kind = k; v.Type = VehiclePlacement.DefaultType(k);
+            type.ItemsSource = VehicleChoices(k); type.Text = v.Type;
+            Changed(); changed();
+        };
+        type.LostFocus += (_, _) => { if (type.Text.Trim() != v.Type) { v.Type = type.Text.Trim(); Changed(); changed(); } };
+        type.SelectionChanged += (_, _) => { if (type.SelectedItem is string chosen && chosen != v.Type) { v.Type = chosen; Changed(); changed(); } };
+        into.Children.Add(Labelled("Kind", kind));
+        into.Children.Add(Labelled("Type", type));
+        var where = new TextBlock { Text = Where(v.At), VerticalAlignment = VerticalAlignment.Center };
+        into.Children.Add(Labelled("Where", where));
+        into.Children.Add(Labelled("Facing (degrees)", NumberBox(v.Facing, f => { v.Facing = f; return true; })));
+        into.Children.Add(Buttons(
+            MakeButton("Where the view points", (_, _) => { v.At = level.MissionAimPoint() + new Vector3(0, 0.5f, 0); where.Text = Where(v.At); Changed(); changed(); }),
+            MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { v.At = p.Position; where.Text = Where(v.At); Changed(); changed(); } })));
+        var invulnerable = new CheckBox { Content = "Can't be destroyed (vehicles and exos)", IsChecked = v.Invulnerable, Margin = new Thickness(0, 3, 0, 3) };
+        invulnerable.Click += (_, _) => { v.Invulnerable = invulnerable.IsChecked == true; Changed(); changed(); };
+        into.Children.Add(invulnerable);
+        var automatic = new CheckBox { Content = "Automatic turret (fires by itself)", IsChecked = v.Automatic, Margin = new Thickness(0, 3, 0, 3) };
+        automatic.Click += (_, _) => { v.Automatic = automatic.IsChecked == true; Changed(); changed(); };
+        into.Children.Add(automatic);
+    }
+
+    /// <summary>The objective's vehicles, exos and turrets.</summary>
+    void VehiclesEditor(StackPanel part, MissionObjective o, Action refreshList)
+    {
+        part.Children.Add(Heading("Vehicles, exos and turrets"));
+        var vehicles = new ListBox { MinHeight = 50, MaxHeight = 120 };
+        var picked = new StackPanel();
+        void Fill()
+        {
+            object? keep = (vehicles.SelectedItem as VehicleRow)?.Vehicle;
+            vehicles.Items.Clear();
+            foreach (VehiclePlacement v in o.Vehicles) vehicles.Items.Add(new VehicleRow(v));
+            foreach (VehicleRow r in vehicles.Items) if (r.Vehicle == keep) vehicles.SelectedItem = r;
+            UpdateMarkers();
+        }
+        vehicles.SelectionChanged += (_, _) =>
+        {
+            picked.Children.Clear();
+            if (vehicles.SelectedItem is VehicleRow r) VehicleEditor(picked, r.Vehicle, () => { vehicles.Items.Refresh(); refreshList(); UpdateMarkers(); });
+        };
+        Fill();
+        part.Children.Add(vehicles);
+        part.Children.Add(Buttons(
+            MakeButton("+ Vehicle where the view points", (_, _) =>
+            {
+                if (o.Vehicles.Count >= MissionObjective.MaxVehicles) { MessageBox.Show(this, $"At most {MissionObjective.MaxVehicles} vehicles in one objective.", "Missions"); return; }
+                var v = new VehiclePlacement { Kind = VehicleKind.Vehicle, Type = VehiclePlacement.DefaultType(VehicleKind.Vehicle), At = level.MissionAimPoint() + new Vector3(0, 0.5f, 0) };
+                o.Vehicles.Add(v); Changed(); Fill(); refreshList();
+                foreach (VehicleRow r in vehicles.Items) if (r.Vehicle == v) vehicles.SelectedItem = r;
+            }),
+            MakeButton("Up", (_, _) =>
+            {
+                if (vehicles.SelectedItem is not VehicleRow r) return;
+                int at = o.Vehicles.IndexOf(r.Vehicle);
+                if (at <= 0) return;
+                (o.Vehicles[at - 1], o.Vehicles[at]) = (o.Vehicles[at], o.Vehicles[at - 1]);
+                Changed(); Fill(); refreshList();
+            }),
+            MakeButton("Remove", (_, _) =>
+            {
+                if (vehicles.SelectedItem is VehicleRow r) { o.Vehicles.Remove(r.Vehicle); picked.Children.Clear(); Changed(); Fill(); refreshList(); }
+            })));
+        part.Children.Add(picked);
+        part.Children.Add(Note("Spawned when the objective starts (turrets: there from the mission's start). Enemy vehicles get their crews from a squad " +
+                               "that comes in one (pick a squad above and choose what it comes in). The mission's spawn resource gets the vehicles and exos."));
+    }
+
+    void AreaEditor(StackPanel part, MissionObjective o, Action refreshList)
+    {
+        var where = new TextBlock { Text = Where(o.AreaPosition), VerticalAlignment = VerticalAlignment.Center };
+        part.Children.Add(Labelled("Middle", where));
+        part.Children.Add(Labelled("Radius (m)", NumberBox(o.Radius, r => { if (r < 1) return false; o.Radius = r; return true; }, refreshList)));
+        part.Children.Add(Buttons(
+            MakeButton("Where the view points", (_, _) => { o.AreaPosition = level.MissionAimPoint(); where.Text = Where(o.AreaPosition); Changed(); UpdateMarkers(); }),
+            MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { o.AreaPosition = p.Position; where.Text = Where(o.AreaPosition); Changed(); UpdateMarkers(); } })));
+    }
+
+    void TargetEditor(StackPanel part, MissionObjective o, Action refreshList)
+    {
+        var target = new TextBlock
+        {
+            Text = o.Target == 0xFFFFFFFF ? "(none: pick one, then Use the picked object)" : $"{o.TargetLabel} (handle {o.Target:X8}) at {Where(CustomMission.Vec(o.TargetPosition))}",
+            VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap,
+        };
+        part.Children.Add(Labelled("Target", target));
+        part.Children.Add(Buttons(MakeButton("Use the picked object", (_, _) =>
+        {
+            if (Picked() is not { } p) return;
+            o.Target = p.Handle; o.TargetNumber = p.Number; o.TargetLabel = p.Label; o.TargetPosition = CustomMission.Arr(p.Position);
+            target.Text = $"{o.TargetLabel} (handle {o.Target:X8}) at {Where(CustomMission.Vec(o.TargetPosition))}";
+            Changed(); refreshList(); RefreshMissionRow(); UpdateMarkers();
+        })));
     }
 
     string DefaultSquad(ObjectiveKind kind)
@@ -1127,7 +1415,7 @@ sealed class MissionBuilder : Window
         person.LostFocus += (_, _) => { if (person.Text.Trim() != g.Squad) { g.Squad = person.Text.Trim(); Changed(); refresh(); } };
         person.SelectionChanged += (_, _) => { if (person.SelectedItem is string chosen && chosen != g.Squad) { g.Squad = chosen; Changed(); refresh(); } };
         part.Children.Add(Labelled("Person (squad)", person));
-        part.Children.Add(Note("A friendly squad (Red Faction, civilians...): its leader stands here, can't be killed while the hub is on, and waits."));
+        part.Children.Add(Note("A friendly squad (Red Faction, civilians...): its leader stands here and waits."));
         var where = new TextBlock { Text = Where(g.AtPosition), VerticalAlignment = VerticalAlignment.Center };
         part.Children.Add(Labelled("Stands at", where));
         part.Children.Add(Labelled("Facing (degrees)", NumberBox(g.Facing, f => { g.Facing = f; UpdateMarkers(); return true; })));
@@ -1139,6 +1427,48 @@ sealed class MissionBuilder : Window
         prompt.LostFocus += (_, _) => { if (prompt.Text != g.Prompt) { g.Prompt = prompt.Text; Changed(); } };
         part.Children.Add(Labelled("\"Press\" line", prompt));
         part.Children.Add(Note("The mission start node stands 1.5 m behind them (on the map as the mission's start)."));
+
+        // What they say
+        part.Children.Add(Heading("Dialog"));
+        part.Children.Add(Note("Talked to, they say these lines in turn (each on screen for its seconds, or until the player presses again), " +
+                               "then offer the mission. A line can have a voice line of the game's, said by the person. Walking away turns it down."));
+        IReadOnlyList<string> voices = [];
+        try { voices = level.MissionChoices("sf_char_play_voice_line", 1, "voice_line"); } catch (Exception) { }
+        var lines = new StackPanel();
+        void FillLines()
+        {
+            lines.Children.Clear();
+            for (int k = 0; k < g.Dialog.Count; k++)
+            {
+                int at = k;
+                lines.Children.Add(new TextBlock { Text = $"Line {k + 1}", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 2) });
+                LineEditor(lines, g.Dialog[k], voices);
+                lines.Children.Add(Buttons(
+                    MakeButton("Up", (_, _) => { if (at == 0) return; (g.Dialog[at - 1], g.Dialog[at]) = (g.Dialog[at], g.Dialog[at - 1]); Changed(); FillLines(); }),
+                    MakeButton("Remove", (_, _) => { g.Dialog.RemoveAt(at); Changed(); FillLines(); })));
+            }
+        }
+        part.Children.Add(lines);
+        part.Children.Add(Buttons(MakeButton("+ Line", (_, _) => { g.Dialog.Add(new DialogLine()); Changed(); FillLines(); })));
+        FillLines();
+        part.Children.Add(new TextBlock { Text = "When it's taken", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 2) });
+        LineEditor(part, g.Accepted, voices);
+        part.Children.Add(new TextBlock { Text = "When it's turned down", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 2) });
+        LineEditor(part, g.Declined, voices);
+        part.Children.Add(Note("Leave a line's text and voice empty for none."));
+    }
+
+    /// <summary>A dialog line's text, seconds on screen and voice line.</summary>
+    void LineEditor(Panel into, DialogLine line, IReadOnlyList<string> voices)
+    {
+        var text = new TextBox { Text = line.Text, TextWrapping = TextWrapping.Wrap, AcceptsReturn = false, MinHeight = 40 };
+        text.LostFocus += (_, _) => { if (text.Text != line.Text) { line.Text = text.Text; Changed(); } };
+        into.Children.Add(Labelled("Text", text));
+        into.Children.Add(Labelled("Seconds", NumberBox(line.Seconds, v => { if (v < 0.5f) return false; line.Seconds = v; return true; })));
+        var voice = new ComboBox { IsEditable = true, ItemsSource = voices, Text = line.Voice };
+        voice.LostFocus += (_, _) => { if (voice.Text.Trim() != line.Voice) { line.Voice = voice.Text.Trim(); Changed(); } };
+        voice.SelectionChanged += (_, _) => { if (voice.SelectedItem is string chosen && chosen != line.Voice) { line.Voice = chosen; Changed(); } };
+        into.Children.Add(Labelled("Voice line", voice));
     }
 
     // ---- In the level's view ------------------------------------------------------------------------
@@ -1160,6 +1490,7 @@ sealed class MissionBuilder : Window
         if (mission is { } m)
         {
             markers.Add(new MissionMarker(m.StartPosition, 0, MissionMarkerKind.Start, true));
+            if (m.StartVehicle is { } ride) markers.Add(new MissionMarker(ride.At, 0, MissionMarkerKind.Vehicle, true));
             if (m.AreaOn) markers.Add(new MissionMarker(m.AreaPosition, m.AreaRadius, MissionMarkerKind.MissionArea, false));
             foreach (MissionObjective o in m.Objectives)
             {
@@ -1179,11 +1510,16 @@ sealed class MissionBuilder : Window
                         foreach (LevelObject g in a.Objects) markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, chosen));
                     }
                 }
+                foreach (SquadPlacement s in o.Allies) markers.Add(new MissionMarker(s.At, 0, MissionMarkerKind.Ally, picked));
+                foreach (VehiclePlacement v in o.Vehicles) markers.Add(new MissionMarker(v.At, 0, MissionMarkerKind.Vehicle, picked));
                 switch (o.Kind)
                 {
-                    case ObjectiveKind.ReachArea: markers.Add(new MissionMarker(o.AreaPosition, o.Radius, MissionMarkerKind.Area, picked)); break;
+                    case ObjectiveKind.ReachArea:
+                    case ObjectiveKind.Escort:
+                    case ObjectiveKind.UseConsole:
+                        markers.Add(new MissionMarker(o.AreaPosition, o.Radius, MissionMarkerKind.Area, picked)); break;
                     case ObjectiveKind.MonsterCloset: markers.Add(new MissionMarker(o.AreaPosition, 0, MissionMarkerKind.Closet, picked)); break;
-                    case ObjectiveKind.DestroyTarget when o.Target != 0xFFFFFFFF:
+                    case ObjectiveKind.DestroyTarget or ObjectiveKind.Defend when o.Target != 0xFFFFFFFF:
                         markers.Add(new MissionMarker(CustomMission.Vec(o.TargetPosition), 0, MissionMarkerKind.Target, picked));
                         break;
                 }

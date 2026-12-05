@@ -42,6 +42,8 @@ public static class MissionLayer
     public const string CompleteReason = "RFA_MISSION_COMPLETE";
     public const string FailedTimeReason = "RFA_FAILED_TIME";
     public const string FailedAreaReason = "RFA_FAILED_AREA";
+    public const string FailedAllyReason = "RFA_FAILED_ALLY";
+    public const string FailedTargetReason = "RFA_FAILED_TARGET";
     const string MachineName = "RFA_Mission";
     const string AreaMachineName = "RFA_Mission_Area";
 
@@ -54,6 +56,8 @@ public static class MissionLayer
     public static string TimeLimitId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_TIME";
     public static string LeaveAreaId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_LEAVE";
     /// <summary>An objective's briefing (a help message before it starts).</summary>
+    public static string BossId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_BOSS";
+    public static string UseId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_USE";
     public static string BriefingId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_BRIEF";
     /// <summary>A scripted event's message (objective, event, action: each from 0).</summary>
     public static string EventMessageId(CustomMission mission, int objective, int ev, int action) =>
@@ -71,10 +75,16 @@ public static class MissionLayer
             string text = m.Objectives[i].Text.Trim();
             yield return (ObjectiveId(m, i), text.Length > 0 ? text : m.Objectives[i].DefaultText);
         }
-        if (m.Objectives.Any(o => o.TimeLimit > 0 && o.Kind != ObjectiveKind.Survive)) yield return (TimeLimitId(m), "Time left");
+        if (m.Objectives.Any(o => o.TimeLimit > 0 && !o.Timed)) yield return (TimeLimitId(m), "Time left");
         if (m.AreaOn) yield return (LeaveAreaId(m), "Return to the mission area");
         for (int i = 0; i < m.Objectives.Count; i++)
             if (m.Objectives[i].Briefing.Trim().Length > 0) yield return (BriefingId(m, i), m.Objectives[i].Briefing.Trim());
+        for (int i = 0; i < m.Objectives.Count; i++)
+        {
+            MissionObjective o = m.Objectives[i];
+            if (o.Kind == ObjectiveKind.UseConsole) yield return (UseId(m, i), o.Prompt.Trim().Length > 0 ? o.Prompt.Trim() : "Use");
+            if (o.Kind == ObjectiveKind.DestroyVehicles && o.BossName.Trim().Length > 0) yield return (BossId(m, i), o.BossName.Trim());
+        }
         for (int i = 0; i < m.Objectives.Count; i++)
             for (int e = 0; e < m.Objectives[i].Events.Count; e++)
                 for (int a = 0; a < m.Objectives[i].Events[e].Actions.Count; a++)
@@ -115,7 +125,53 @@ public static class MissionLayer
         public readonly Dictionary<MissionEvent, ZoneObject> EventTriggers = [];             // events on reaching an area
         public readonly Dictionary<EventAction, ZoneObject> ActionPlaces = [];               // a dummy where an action happens
         public readonly Dictionary<EventAction, List<ZoneObject>> ActionNodes = [];          // reinforcements' spawn nodes
+        public readonly List<ZoneObject> Allies = [];                                        // friendly squads' nodes
+        public readonly List<(VehiclePlacement Vehicle, ZoneObject Node)> Vehicles = [];     // its vehicles', exos' and turrets' nodes
     }
+
+    /// <summary>A vehicle's, exo's or turret's spawn node, as the campaign's (spawned by the script: spawn_prob 0; a turret is there with the layer).</summary>
+    internal static ZoneObject VehicleNode(ZoneFile zone, uint handle, VehiclePlacement v) => v.Kind switch
+    {
+        VehicleKind.Exo => Add(zone, "object_exo_spawn_node", handle, v.At, 1.5f,
+        [
+            new NewProperty(ZoneProperty.ValueType, 0xBFC40454, [0]),
+            Place(v.At, v.Facing),
+            Value("spawn_prob", BitConverter.GetBytes(0f)),
+            Text("exo_type", v.Type.Trim()),
+        ]),
+        VehicleKind.Turret => Add(zone, "object_turret_spawn_node", handle, v.At, 1f,
+        [
+            Text("turret_type", v.Type.Trim()),
+            Place(v.At, v.Facing),
+            Value("spawn_prob", BitConverter.GetBytes(1f)),
+            Value("autoturret", [(byte)(v.Automatic ? 1 : 0)]),
+            Value("rotation_limit", BitConverter.GetBytes(180f)),
+        ]),
+        _ => Add(zone, "object_vehicle_spawn_node", handle, v.At, 2f,
+        [
+            Text("spawn_set", v.Type.Trim()),
+            Place(v.At, v.Facing),
+            Value("spawn_prob", BitConverter.GetBytes(0f)),
+            Value("player_vehicle_respawn", [0]),
+        ]),
+    };
+
+    /// <summary>Spawns a vehicle or exo (a turret is there already), and makes it unbreakable if it is to be.</summary>
+    static IEnumerable<LogicCall> SpawnVehicle(VehiclePlacement v, ZoneObject node)
+    {
+        if (v.Kind == VehicleKind.Vehicle) yield return Act("sf_of_spawn_vehicle", Obj(node));
+        if (v.Kind == VehicleKind.Exo) yield return Act("sf_spawn_exo", Obj(node));
+        if (v.Invulnerable && v.Kind == VehicleKind.Vehicle) yield return Act("sf_pf_vehicle_set_mission_invulnerable", Obj(node), LogicValue.OfBoolean(true));
+        if (v.Invulnerable && v.Kind == VehicleKind.Exo) yield return Act("sf_pf_exo_set_mission_invulnerable", Obj(node), LogicValue.OfBoolean(true));
+    }
+
+    /// <summary>The game's event for a vehicle's, exo's or turret's being destroyed (by its spawn node).</summary>
+    static LogicCondition VehicleDestroyed(VehiclePlacement v, ZoneObject node) => v.Kind switch
+    {
+        VehicleKind.Exo => Test("ec_gem_exo_destroyed", Obj(node)),
+        VehicleKind.Turret => Test("ec_gem_turret_destroyed", Obj(node)),
+        _ => Test("ec_gem_vehicle_destroyed", Obj(node)),
+    };
 
     /// <summary>The layer's zone file.</summary>
     public static byte[] Build(CustomMission mission, int layer)
@@ -168,11 +224,21 @@ public static class MissionLayer
                     p.Array = $"RFA_MC{i + 1}";
                     break;
                 case ObjectiveKind.ReachArea:
+                case ObjectiveKind.Escort:
+                case ObjectiveKind.UseConsole:
                     p.Trigger = Trigger(zone, NewHandle(), objective.AreaPosition, objective.Radius);
                     p.Marker = Add(zone, "object_dummy", NewHandle(), objective.AreaPosition, 0.5f,
                                    [Text("dummy_type", "None"), Place(objective.AreaPosition, 0)]);
                     break;
             }
+            // Attackers (squads that aren't what it is about), allies, and its vehicles
+            if (objective.TakesAttackers)
+                foreach (SquadPlacement squad in objective.Squads)
+                    p.Nodes.Add(Add(zone, "object_squad_spawn_node", NewHandle(), squad.At, 0.5f, SquadNode(squad, closet: false)));
+            if (objective.HasAllies)
+                foreach (SquadPlacement squad in objective.Allies)
+                    p.Allies.Add(Add(zone, "object_squad_spawn_node", NewHandle(), squad.At, 0.5f, SquadNode(squad, closet: false)));
+            foreach (VehiclePlacement v in objective.Vehicles) p.Vehicles.Add((v, VehicleNode(zone, NewHandle(), v)));
             if (objective.StartsWhen == ObjectiveStart.WhenPlayerReaches)
             {
                 p.StartTrigger = Trigger(zone, NewHandle(), objective.StartAreaPosition, objective.StartRadius);
@@ -204,6 +270,7 @@ public static class MissionLayer
             respawn.Flags = 1;
         }
         ZoneObject? areaTrigger = mission.AreaOn ? Trigger(zone, NewHandle(), mission.AreaPosition, mission.AreaRadius) : null;
+        ZoneObject? startVehicle = mission.StartVehicle is { } sv ? VehicleNode(zone, NewHandle(), sv) : null;
 
         // The scripted events' objects: the areas that set them off, a dummy where each of their actions happens (an
         // explosion, an effect, a sound, a teleport: the script names a place by an object's position), reinforcements'
@@ -225,7 +292,7 @@ public static class MissionLayer
 
         // The script, on a dummy at the start
         ZoneObject owner = Add(zone, "object_dummy", NewHandle(), start, 0.5f, [Text("dummy_type", "None"), Place(start, 0)]);
-        LogicScript script = Script(mission, parts, areaTrigger, owner.Handle);
+        LogicScript script = Script(mission, parts, areaTrigger, startVehicle, owner.Handle);
         byte[] buffer = script.Write();
         if (buffer.Length > 0xFFFF) throw new InvalidOperationException($"the mission's script came to {buffer.Length:N0} bytes; a handler holds at most 65,535");
         ZoneObject handler = Add(zone, "object_logic_handler", NewHandle(), Vector3.Zero, 0.5f,
@@ -277,11 +344,11 @@ public static class MissionLayer
         Place(squad.At, 0),
         Value("spawn_prob", BitConverter.GetBytes(0)),
         Value("no_reassignment", [0]),
-        Text("exo_type", "rf_exo"),
-        Value("squad_vehicle", [0]),
-        Text("vehicle_type", "Default Guerilla"),
+        Text("exo_type", squad.Riding == VehicleKind.Exo && squad.RideType.Trim().Length > 0 ? squad.RideType.Trim() : "rf_exo"),
+        Value("squad_vehicle", [(byte)(squad.Riding == VehicleKind.Vehicle ? 1 : 0)]),
+        Text("vehicle_type", squad.Riding == VehicleKind.Vehicle && squad.RideType.Trim().Length > 0 ? squad.RideType.Trim() : "Default Guerilla"),
         Value("force_player_knowledge", [(byte)(closet ? 1 : 0)]),
-        Value("squad_exo", [0]),
+        Value("squad_exo", [(byte)(squad.Riding == VehicleKind.Exo ? 1 : 0)]),
         Text("ambient_action_type", "civ_stand_greet_b"),
         Text("default_orders", closet ? "Immediate Attack" : "Standard"),
         Text("leash_distance", closet ? "High" : "None"),
@@ -324,7 +391,7 @@ public static class MissionLayer
 
     internal static LogicCondition Not(LogicCondition c) { c.Kind = LogicConditionKind.NotTest; return c; }
 
-    static LogicCondition Join(LogicConditionKind kind, IReadOnlyList<LogicCondition> parts) =>
+    internal static LogicCondition Join(LogicConditionKind kind, IReadOnlyList<LogicCondition> parts) =>
         parts.Count == 1 ? parts[0] : new LogicCondition { Kind = kind, Left = parts[0], Right = Join(kind, parts.Skip(1).ToList()) };
 
     internal static void Edge(LogicState from, LogicState to, LogicCondition condition, float wait = 0)
@@ -335,7 +402,7 @@ public static class MissionLayer
         from.Edges.Add(edge);
     }
 
-    static LogicScript Script(CustomMission mission, List<Parts> parts, ZoneObject? areaTrigger, uint owner)
+    static LogicScript Script(CustomMission mission, List<Parts> parts, ZoneObject? areaTrigger, ZoneObject? startVehicle, uint owner)
     {
         var script = new LogicScript { Owner = owner };
         var eventMachines = new List<LogicObject>();
@@ -387,17 +454,30 @@ public static class MissionLayer
         // giver's "press X" line up: both put right.
         start.OnEnter.Add(Act("sf_hud_fade_in", LogicValue.OfNumber(1)));
         start.OnEnter.Add(Act("sf_pf_show_use_message", LogicValue.OfBoolean(false)));
+        // Failed: a state for each reason (out of time, an ally killed, the target destroyed).
+        var failures = new Dictionary<string, LogicState>();
         LogicState? failed = null;
-        LogicState Failed()
+        LogicState Failed(string reason = FailedTimeReason)
         {
-            if (failed != null) return failed;
-            failed = machine.AddState("Failed");
-            failed.OnEnter.Add(Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), LogicValue.OfText(TimeLimitId(mission))));
-            failed.OnEnter.Add(Act("sf_of_remove_all_highlights"));
-            failed.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(HubFailedId)));
-            failed.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(FailedTimeReason)));
-            return failed;
+            if (failures.TryGetValue(reason, out LogicState? known)) return known;
+            LogicState f = machine.AddState(reason == FailedTimeReason ? "Failed" : reason == FailedAllyReason ? "Failed_Ally" : "Failed_Target");
+            f.OnEnter.Add(Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), LogicValue.OfText(TimeLimitId(mission))));
+            f.OnEnter.Add(Act("sf_of_remove_all_highlights"));
+            if (mission.LockInVehicle && startVehicle != null) f.OnEnter.Add(Act("sf_pf_lock_player_in_vehicle", LogicValue.OfBoolean(false)));
+            f.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(HubFailedId)));
+            f.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(reason)));
+            failures[reason] = f;
+            failed ??= f;
+            return f;
         }
+
+        // The player as the mission has them: weapons, upgrade tier; salvage when it's complete.
+        if (mission.ResetWeapons) start.OnEnter.Add(Act("sf_pf_player_reset_all_weapons"));
+        for (int w = 0; w < mission.Weapons.Count; w++)
+            start.OnEnter.Add(Act("sf_pf_give_player_weapon", LogicValue.OfText(mission.Weapons[w].Trim()), LogicValue.OfBoolean(w == 0)));
+        if (mission.UpgradeTier > 0) start.OnEnter.Add(Act("sf_player_set_upgrade_tier", LogicValue.OfWhole(mission.UpgradeTier)));
+        if (mission.RewardSalvage > 0) done.OnEnter.Insert(0, Act("sf_pf_give_salvage", LogicValue.OfWhole(mission.RewardSalvage)));
+        if (mission.LockInVehicle && startVehicle != null) done.OnEnter.Insert(0, Act("sf_pf_lock_player_in_vehicle", LogicValue.OfBoolean(false)));
 
         // Start: from a checkpoint the game started again at (the player died after it), on to the objective after it,
         // as Path to War's missions go on on ec_gem_mission_checkpoint_restore; else, after a few seconds for the
@@ -476,8 +556,135 @@ public static class MissionLayer
                 foreach (ZoneObject node in p.Nodes) end.OnEnter.Add(Act("sf_of_remove_squad_highlight", Obj(node)));
             }
 
+            // Its vehicles and exos spawned (a turret is there with the layer)
+            foreach (var (v, node) in p.Vehicles) begin.OnEnter.AddRange(SpawnVehicle(v, node));
+            // Attackers: spawned and set on the player (they aren't what it's about: not counted)
+            if (objective.TakesAttackers)
+                foreach (ZoneObject node in p.Nodes)
+                {
+                    begin.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
+                    begin.OnEnter.Add(Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer()));
+                }
+            // Allies: spawned, marked to defend; killed, the mission is failed
+            foreach (ZoneObject node in p.Allies)
+            {
+                begin.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
+                begin.OnEnter.Add(Act("sf_of_highlight_squad", Obj(node), LogicValue.OfText("defend_medium")));
+                end.OnEnter.Add(Act("sf_of_remove_squad_highlight", Obj(node)));
+            }
+            void AlliesMustLive()
+            {
+                if (p.Allies.Count == 0) return;
+                foreach (LogicState st in states)
+                    Edge(st, Failed(FailedAllyReason), Join(LogicConditionKind.Or, p.Allies.Select(n => Test("ec_gem_squad_killed", Obj(n))).ToList()));
+            }
+            void Countdown(string timer)
+            {
+                begin.OnEnter.Add(Act("sf_lf_start_local_timer", LogicValue.OfText(timer), Ms(objective.Seconds)));
+                begin.OnEnter.Add(Act("sf_gf_hud_set_countdown", Ms(objective.Seconds), text.Clone()));
+                end.OnEnter.Insert(0, Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), text.Clone()));
+                Edge(begin, end, Test("ec_timer_has_expired", LogicValue.OfText(timer)));
+            }
+
             switch (objective.Kind)
             {
+                case ObjectiveKind.Protect:
+                    Countdown($"Hold{i + 1}");
+                    AlliesMustLive();
+                    break;
+
+                case ObjectiveKind.Escort:
+                    foreach (ZoneObject node in p.Allies)
+                        begin.OnEnter.Add(Act("sf_af_orders", Obj(node), LogicValue.OfText("Move Attack"), Obj(p.Marker!)));
+                    begin.OnEnter.Add(Act("sf_of_highlight_objective", Obj(p.Marker!), LogicValue.OfText("waypoint")));
+                    begin.OnEnter.Add(Act("sf_set_gps_destination_object", Obj(p.Marker!)));
+                    end.OnEnter.Insert(0, Act("sf_of_remove_highlight", Obj(p.Marker!)));
+                    end.OnEnter.Insert(1, Act("sf_unset_gps_destination", Obj(p.Marker!)));
+                    // (After a moment: the squads are made a little after they're asked for.)
+                    Edge(begin, end, Join(LogicConditionKind.And, p.Allies.Select(n => Test("ec_squad_is_in_trigger", Obj(n), Obj(p.Trigger!))).ToList()), 3);
+                    AlliesMustLive();
+                    break;
+
+                case ObjectiveKind.Defend:
+                {
+                    LogicValue target() => Obj(objective.Target, objective.TargetNumber);
+                    begin.OnEnter.Add(Act("sf_of_highlight_objective", target(), LogicValue.OfText("repair")));
+                    end.OnEnter.Insert(0, Act("sf_of_remove_highlight", target()));
+                    Countdown($"Hold{i + 1}");
+                    foreach (LogicState st in states)
+                        Edge(st, Failed(FailedTargetReason), Join(LogicConditionKind.Or,
+                        [
+                            Test("ec_gem_building_destroyed", target()),
+                            Test("ec_object_link_percent_destroyed", target(), LogicValue.OfNumber(0.9f)),
+                        ]));
+                    break;
+                }
+
+                case ObjectiveKind.UseConsole:
+                {
+                    // In its sphere the game's "press X" line shows; pressed there, it's done.
+                    LogicState there = machine.AddState($"O{i + 1}_At");
+                    states.Add(there);
+                    begin.OnEnter.Add(Act("sf_of_highlight_objective", Obj(p.Marker!), LogicValue.OfText("waypoint")));
+                    begin.OnEnter.Add(Act("sf_set_gps_destination_object", Obj(p.Marker!)));
+                    end.OnEnter.Insert(0, Act("sf_of_remove_highlight", Obj(p.Marker!)));
+                    end.OnEnter.Insert(1, Act("sf_unset_gps_destination", Obj(p.Marker!)));
+                    LogicCondition In() => Test("ec_object_in_trigger", LogicValue.OfPlayer(), Obj(p.Trigger!));
+                    there.OnEnter.Add(Act("sf_pf_show_custom_use_message", LogicValue.OfText(UseId(mission, i)), LogicValue.OfBoolean(true)));
+                    there.OnExit.Add(Act("sf_pf_show_custom_use_message", LogicValue.OfText(UseId(mission, i)), LogicValue.OfBoolean(false)));
+                    Edge(begin, there, In());
+                    Edge(there, begin, Not(In()));
+                    Edge(there, end, Test("ec_custom_control_action_triggered"));
+                    break;
+                }
+
+                case ObjectiveKind.EnterVehicle:
+                {
+                    var (v, node) = p.Vehicles[0];
+                    begin.OnEnter.Add(Act("sf_of_highlight_objective", Obj(node), LogicValue.OfText("waypoint")));
+                    end.OnEnter.Insert(0, Act("sf_of_remove_highlight", Obj(node)));
+                    Edge(begin, end, v.Kind == VehicleKind.Exo
+                        ? Join(LogicConditionKind.Or, [Test("ec_player_is_in_specific_vehicle", Obj(node)), Test("ec_player_is_in_any_exo")])
+                        : Join(LogicConditionKind.Or, [Test("ec_player_is_in_specific_vehicle", Obj(node)), Test("ec_gem_player_enters_vehicle", Obj(node))]), 1);
+                    break;
+                }
+
+                case ObjectiveKind.DestroyVehicles:
+                {
+                    foreach (var (v, node) in p.Vehicles)
+                    {
+                        begin.OnEnter.Add(Act("sf_of_highlight_objective", Obj(node), LogicValue.OfText("attack_large")));
+                        end.OnEnter.Insert(0, Act("sf_of_remove_highlight", Obj(node)));
+                    }
+                    // A boss health bar for the first: its health read each frame into a variable, shown on the bar.
+                    var eachFrame = new List<LogicCall>();
+                    if (objective.BossName.Trim().Length > 0 && p.Vehicles[0].Vehicle.Kind == VehicleKind.Vehicle)
+                    {
+                        int health = script.Variables.Count;
+                        script.Variables.Add(new LogicValue { Name = $"Boss{i + 1}", Type = LogicValueType.Number, Form = 1 });
+                        begin.OnEnter.Add(Act("sf_of_set_boss_health_name", LogicValue.OfText(BossId(mission, i))));
+                        end.OnEnter.Insert(0, Act("sf_of_clear_boss_health"));
+                        LogicCall read = Act("sf_of_get_vehicle_health_pct", Obj(p.Vehicles[0].Node));
+                        read.Result = health;
+                        eachFrame.Add(read);
+                        eachFrame.Add(Act("sf_of_set_boss_health", LogicValue.OfVariable(health)));
+                    }
+                    begin.EachFrame.AddRange(eachFrame);
+                    // One state per vehicle destroyed (each one's event moves one on)
+                    LogicCondition AnyDestroyed() => Join(LogicConditionKind.Or, p.Vehicles.Select(x => VehicleDestroyed(x.Vehicle, x.Node)).ToList());
+                    LogicState counting = begin;
+                    for (int k = 1; k < p.Vehicles.Count; k++)
+                    {
+                        LogicState gone = machine.AddState($"O{i + 1}_V{k}");
+                        states.Add(gone);
+                        gone.EachFrame.AddRange(eachFrame);
+                        Edge(counting, gone, AnyDestroyed());
+                        counting = gone;
+                    }
+                    Edge(counting, end, AnyDestroyed());
+                    break;
+                }
+
                 case ObjectiveKind.KillSquads:
                     SpawnAndAttack();
                     CountKills(begin, () => Join(LogicConditionKind.And, p.Nodes.Select(n => Not(Test("ec_squad_is_alive", Obj(n)))).ToList()), $"O{i + 1}_K");
@@ -533,7 +740,7 @@ public static class MissionLayer
 
             // A time limit: a countdown from the objective's start; when it runs out, from any of its states, the
             // mission is failed. (Holding out is a countdown already.)
-            if (objective.TimeLimit > 0 && objective.Kind != ObjectiveKind.Survive)
+            if (objective.TimeLimit > 0 && !objective.Timed)
             {
                 string timer = $"Limit{i + 1}";
                 begin.OnEnter.Add(Act("sf_lf_start_local_timer", LogicValue.OfText(timer), Ms(objective.TimeLimit)));
@@ -562,10 +769,12 @@ public static class MissionLayer
             ends[i].X = x; ends[i].Y = y;
         }
         done.X = 70 + 180 * (begins.Count + 1); done.Y = 80;
-        if (failed != null) { failed.X = done.X; failed.Y = 240; }
+        int fy = 240;
+        foreach (LogicState f in failures.Values) { f.X = done.X; f.Y = fy; fy += 80; }
         machine.SetFirstState(0);
 
         if (areaTrigger != null) script.Objects.Add(AreaMachine(mission, areaTrigger));
+        if (startVehicle != null && mission.StartVehicle is { } ride) script.Objects.Add(BoardMachine(mission, ride, startVehicle));
         script.Objects.AddRange(eventMachines);
         return script;
     }
@@ -678,6 +887,28 @@ public static class MissionLayer
     /// The mission's area, beside the mission's own state machine: out of its sphere, the HUD counts down; back in
     /// time, the countdown goes; not, the mission is failed.
     /// </summary>
+    /// <summary>
+    /// The vehicle or exo the player starts in: spawned at the start, then (once it's there: ec_vehicle_has_spawned, an
+    /// exo after a moment) the player put into it (sf_pf_put_into_vehicle, as the campaign's Mission_02 and 14A), and
+    /// kept in it if the mission says so.
+    /// </summary>
+    static LogicObject BoardMachine(CustomMission mission, VehiclePlacement ride, ZoneObject node)
+    {
+        var machine = LogicObject.NewStateMachine("RFA_Player_Vehicle");
+        LogicState spawn = machine.States[0];
+        spawn.Name = new FixedText("Spawn");
+        spawn.OnEnter.AddRange(SpawnVehicle(ride, node));
+        LogicState board = machine.AddState("Board");
+        board.OnEnter.Add(Act("sf_pf_put_into_vehicle", Obj(node), LogicValue.OfBoolean(true), LogicValue.OfWhole(0)));
+        if (mission.LockInVehicle) board.OnEnter.Add(Act("sf_pf_lock_player_in_vehicle", LogicValue.OfBoolean(true)));
+        LogicState aboard = machine.AddState("Aboard");
+        Edge(spawn, board, ride.Kind == VehicleKind.Exo ? Test("ec_always_true") : Test("ec_vehicle_has_spawned", Obj(node)), 1);
+        Edge(board, aboard, Test("ec_always_true"), 0.5f);
+        spawn.X = 70; spawn.Y = 80; board.X = 240; board.Y = 80; aboard.X = 410; aboard.Y = 80;
+        machine.SetFirstState(0);
+        return machine;
+    }
+
     static LogicObject AreaMachine(CustomMission mission, ZoneObject trigger)
     {
         var machine = LogicObject.NewStateMachine(AreaMachineName);

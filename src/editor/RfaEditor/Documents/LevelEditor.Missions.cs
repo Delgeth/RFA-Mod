@@ -40,6 +40,58 @@ public partial class LevelEditor : IMissionLevel
     IReadOnlyList<string> IMissionLevel.MissionChoices(string function, int parameter, string parameterName) =>
         context.Assets.ScriptTextChoices(function, parameter, parameterName);
 
+    IReadOnlyList<string> IMissionLevel.MissionPropertyChoices(string className, string propertyName)
+    {
+        if (context.Assets.ZoneSchema?.Property(NameHashes.ClassHash(className), NameHashes.PropertyHash(propertyName)) is not { } property) return [];
+        if (property.Choices.Count > 0) return property.Choices;
+        return property.Populate != null ? context.Assets.Choices(property.Populate) : [];
+    }
+
+    string? IMissionLevel.MissionGameTable(string fileName) =>
+        context.Workspace.ReadAsGameSeesIt(fileName) is { } data ? Encoding.Latin1.GetString(data) : null;
+
+    // ---- Hubs: their objects in this level's zone (HubLayer.AddToLevel), one undoable change.
+    string? IMissionLevel.MissionPutHubs(IReadOnlyList<MissionHub> hubs)
+    {
+        List<ZoneObject> old = zone.Objects.Where(o => HubLayer.IsHubObject(o.Handle)).ToList();
+        if (old.Count == 0 && hubs.Count == 0) return null;
+        RemovedObjects? removedOld = old.Count > 0 ? zone.Remove(old) : null;
+        foreach (ZoneObject o in old) scene?.Remove(o);
+        List<ZoneObject> made;
+        try
+        {
+            made = HubLayer.AddToLevel(hubs, zone, ((IMissionLevel)this).MissionHandleZone);
+        }
+        catch
+        {
+            if (removedOld != null) { zone.PutBack(removedOld); foreach (ZoneObject o in old) scene?.Add(o); }
+            throw;
+        }
+        foreach (ZoneObject o in made) scene?.Add(o);
+        RemovedObjects? removedNew = null;
+        Record(new Change(made.Count > 0 ? made[0] : null, "Put the hub into the level",
+            Undo: () =>
+            {
+                removedNew = made.Count > 0 ? zone.Remove(made) : null;
+                foreach (ZoneObject o in made) scene?.Remove(o);
+                if (removedOld != null) { zone.PutBack(removedOld); foreach (ZoneObject o in old) scene?.Add(o); }
+            },
+            Redo: () =>
+            {
+                removedOld = old.Count > 0 ? zone.Remove(old) : null;
+                foreach (ZoneObject o in old) scene?.Remove(o);
+                if (removedNew != null) { zone.PutBack(removedNew); foreach (ZoneObject o in made) scene?.Add(o); }
+            },
+            AddsOrRemoves: true));
+        ObjectsChanged();
+        // Saved with them at once: the game only has them from the level's file (a hub runs in its level).
+        bool saved = Save();
+        string what = hubs.Count == 0
+            ? $"the hub's {old.Count} objects taken out of the level"
+            : $"{string.Join(", ", hubs.Select(h => h.Name))} put into the level ({made.Count} objects, handles {made[0].Handle:X8}..{made[^1].Handle:X8})";
+        return what + (saved ? ", and the level saved." : ". The level isn't saved yet: save it before playing.");
+    }
+
     // ---- The mission builder's places in the view: posts for points (the start, squads, a closet, a target), see-through
     // rings for spheres (an area to reach, the mission's area); the picked objective's brighter.
     ModelVisual3D? missionContent;
@@ -69,6 +121,8 @@ public partial class LevelEditor : IMissionLevel
                 MissionMarkerKind.EventPlace => Color.FromRgb(255, 240, 120),
                 MissionMarkerKind.Giver => Color.FromRgb(90, 200, 255),
                 MissionMarkerKind.StartNode => Color.FromRgb(255, 255, 255),
+                MissionMarkerKind.Ally => Color.FromRgb(80, 220, 120),
+                MissionMarkerKind.Vehicle => Color.FromRgb(200, 160, 90),
                 _ => Color.FromRgb(80, 150, 240),
             };
             byte alpha = marker.Picked ? (byte)230 : (byte)110;
@@ -83,8 +137,8 @@ public partial class LevelEditor : IMissionLevel
             }
             else
             {
-                float tall = marker.Kind is MissionMarkerKind.Start or MissionMarkerKind.Closet or MissionMarkerKind.Respawn or MissionMarkerKind.Giver ? 3 : marker.Kind == MissionMarkerKind.Target ? 6 : 2.2f;
-                drawn.Children.Add(Post(at, marker.Kind == MissionMarkerKind.Closet ? 0.8f : 0.4f, tall, Look(colour, alpha)));
+                float tall = marker.Kind is MissionMarkerKind.Start or MissionMarkerKind.Closet or MissionMarkerKind.Respawn or MissionMarkerKind.Giver ? 3 : marker.Kind == MissionMarkerKind.Vehicle ? 4 : marker.Kind == MissionMarkerKind.Target ? 6 : 2.2f;
+                drawn.Children.Add(Post(at, marker.Kind == MissionMarkerKind.Closet ? 0.8f : marker.Kind == MissionMarkerKind.Vehicle ? 2.5f : 0.4f, tall, Look(colour, alpha)));
             }
         }
         drawn.Freeze();
