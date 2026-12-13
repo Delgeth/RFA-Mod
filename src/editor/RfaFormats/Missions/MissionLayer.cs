@@ -42,8 +42,6 @@ public static class MissionLayer
     public const string CompleteReason = "RFA_MISSION_COMPLETE";
     /// <summary>Complete and playing on in the level (MissionEnd.Stay); complete and on to a mission (MissionEnd.Next: this, then its name).</summary>
     public const string CompleteStayReason = "RFA_MISSION_COMPLETE_STAY", CompleteNextReason = "RFA_MISSION_COMPLETE>";
-    /// <summary>The HUD's "Mission complete" line (with its salvage) for a mission that doesn't end on the mission-over screen.</summary>
-    public static string CompleteId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_COMPLETE";
     /// <summary>Why the mission's script ends it when complete (the loader reads it): CompleteReason, or a Stay / Next one.</summary>
     public static string CompleteReasonFor(CustomMission m) => m.Game.WhenComplete switch
     {
@@ -88,8 +86,6 @@ public static class MissionLayer
         }
         if (m.Objectives.Any(o => o.TimeLimit > 0 && !o.Timed)) yield return (TimeLimitId(m), "Time left");
         if (m.AreaOn) yield return (LeaveAreaId(m), "Return to the mission area");
-        if (CompleteReasonFor(m) != CompleteReason)
-            yield return (CompleteId(m), m.RewardSalvage > 0 ? $"Mission complete: {m.RewardSalvage} salvage" : "Mission complete");
         for (int i = 0; i < m.Objectives.Count; i++)
             if (m.Objectives[i].Briefing.Trim().Length > 0) yield return (BriefingId(m, i), m.Objectives[i].Briefing.Trim());
         for (int i = 0; i < m.Objectives.Count; i++)
@@ -738,12 +734,11 @@ public static class MissionLayer
         }
         else
         {
-            // As Guerrilla's: "Mission complete" (and its salvage) on the HUD a while, then the loader ends the mission
-            // in place: the level plays on with none on, or the next mission starts in it.
-            done.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(CompleteId(mission))));
+            // A moment for the last objective's line, then the loader shows MISSION COMPLETE (the mission-over screen,
+            // whose CONTINUE closes it) and ends the mission in place: the level plays on with none on, or the next
+            // mission starts in it.
             LogicState ended = machine.AddState("Ended");
-            Edge(done, ended, Test("ec_always_true"), 5);
-            ended.OnEnter.Add(Act("sf_hf_remove_help_message"));
+            Edge(done, ended, Test("ec_always_true"), 2);
             ended.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(completeReason)));
         }
         // From a hub the mission starts with the screen faded out (the hub ended with the mission's terminate) and the

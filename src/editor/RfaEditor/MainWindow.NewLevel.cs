@@ -107,7 +107,7 @@ public partial class MainWindow
         string? mode = newLevel >= 0 ? (newLevel + 1 < args.Length ? args[newLevel + 1] : "ruin") : null;
         if (mode == null || Arg("--name") is not { } levelName) return (mode, null);
         var request = new NewLevelRequest(
-            mode.Equals("infestation", StringComparison.OrdinalIgnoreCase) ? NewLevel.Mode.Infestation : NewLevel.Mode.Ruin,
+            ModeNamed(mode),
             levelName.Trim().ToLowerInvariant(), (Arg("--display") ?? "").Trim(),
             (Arg("--ground") ?? "new").Equals("none", StringComparison.OrdinalIgnoreCase),
             int.TryParse(Arg("--size"), out int size) ? Math.Clamp(size, 16, 255) : 255,
@@ -115,6 +115,12 @@ public partial class MainWindow
             args.Any(a => a.Equals("--replace", StringComparison.OrdinalIgnoreCase)));
         return (null, request);
     }
+
+    /// <summary>The mode a name gives (the menu's --new-level ruin|infestation|mission).</summary>
+    internal static NewLevel.Mode ModeNamed(string? mode) =>
+        mode != null && mode.Equals("infestation", StringComparison.OrdinalIgnoreCase) ? NewLevel.Mode.Infestation
+        : mode != null && (mode.Equals("mission", StringComparison.OrdinalIgnoreCase) || mode.Equals("custom_mission", StringComparison.OrdinalIgnoreCase)) ? NewLevel.Mode.Mission
+        : NewLevel.Mode.Ruin;
 
     /// <summary>
     /// The game's main menu asked this editor, already open, for what it would have started a new one for (its
@@ -195,14 +201,16 @@ public partial class MainWindow
     {
         if (NewLevelAtStart is not { } asked) return;
         NewLevelAtStart = null;
-        int modeIndex = asked.Equals("infestation", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-        Log($"New level for {(modeIndex == 1 ? "Infestation" : "Ruin")}, as the game's menu asked.");
+        int modeIndex = (int)ModeNamed(asked);
+        Log($"New level for {ModeNames[modeIndex]}, as the game's menu asked.");
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
         Topmost = true;  // over the game (it may be fullscreen), then back to normal
         Topmost = false;
         ShowNewLevel(modeIndex);
     }
+
+    static readonly string[] ModeNames = ["Ruin", "Infestation", "Custom mission"];
 
     async void ShowNewLevel(int modeIndex)
     {
@@ -213,7 +221,7 @@ public partial class MainWindow
         }
         Window window = Dialog("New level");
         var form = new DialogForm(300);
-        var mode = new ComboBox { ItemsSource = new[] { "Ruin", "Infestation" }, SelectedIndex = modeIndex };
+        var mode = new ComboBox { ItemsSource = ModeNames, SelectedIndex = Math.Clamp(modeIndex, 0, ModeNames.Length - 1) };
         var groundLevels = NewLevel.LevelsWithGround(workspace, context.Assets);
         var template = new ComboBox { ItemsSource = groundLevels, SelectedIndex = groundLevels.Count > 0 ? 0 : -1 };
         var fileName = new TextBox { Text = "" };
@@ -241,7 +249,8 @@ public partial class MainWindow
         pictureRow.Children.Add(clear);
         pictureRow.Children.Add(browse);
         pictureRow.Children.Add(picture);
-        form.Row("Mode", mode, "Which mode's map list it is in");
+        form.Row("Mode", mode, "Which mode's map list it is in; Custom mission: a level for the mission builder, in no map list, with a starter mission " +
+                               "played from the main menu's CUSTOM MISSIONS");
         form.Row("File name", fileName, "The level's file name (its archive, <name>.vpp_pc): lower case letters, digits and _");
         form.Row("Name in the menu", displayName, "What the map list shows (every language)");
         form.Row("Ground", ground, "New: ground made from nothing (flat, in the middle of the zone). None: no ground at all: " +
@@ -268,7 +277,7 @@ public partial class MainWindow
         if (!noGround && start.Length == 0) { Log("New level: the game has no level with ground textures to paint the ground with."); return; }
         if (!Regex.IsMatch(name, "^[a-z][a-z0-9_]{1,30}$")) { Log("New level: the file name has to be lower case letters, digits and _ (2 to 31, a letter first)."); return; }
         if (shown.Length == 0) shown = name;
-        var chosenMode = mode.SelectedIndex == 0 ? NewLevel.Mode.Ruin : NewLevel.Mode.Infestation;
+        var chosenMode = (NewLevel.Mode)Math.Max(0, mode.SelectedIndex);
         bool replace = false;
         if (File.Exists(Path.Combine(workspace.OverridesFolder, $@"build\pc\cache\{name}.vpp_pc")))
         {
@@ -289,10 +298,16 @@ public partial class MainWindow
         Mouse.OverrideCursor = Cursors.Wait;
         try
         {
-            List<string> report = new NewLevel(workspace, context.Assets).Make(chosenMode, start, name, shown, picture, replace, noGround, size, chosenSky);
+            var maker = new NewLevel(workspace, context.Assets);
+            List<string> report = maker.Make(chosenMode, start, name, shown, picture, replace, noGround, size, chosenSky);
             Log($"New level {name} ({chosenMode}):");
             foreach (string line in report) Log("  " + line);
-            Log("  The game reads its map lists at start-up: restart it to see the level in the menu.");
+            if (chosenMode == NewLevel.Mode.Mission)
+                foreach (string line in MissionBuilder.StartLevelMissions(workspace.GameFolder, name, shown, maker.PlayerStart, maker.Middle,
+                             () => workspace.ReadAsGameSeesIt("squads.xtbl") is { } squads ? System.Text.Encoding.Latin1.GetString(squads) : null))
+                    Log("  " + line);
+            if (chosenMode == NewLevel.Mode.Mission) workspace.ArchivesRewritten(Path.Combine("build", "dlc07"));  // (the pack, written anew)
+            else Log("  The game reads its map lists at start-up: restart it to see the level in the menu.");
             RefreshOverrideMarks();
             BuildTree();
             Task index = BuildSearchIndexAsync();

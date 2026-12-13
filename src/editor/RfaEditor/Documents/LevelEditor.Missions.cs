@@ -284,45 +284,55 @@ public partial class LevelEditor : IMissionLevel
         return a + ab * (vb * denom) + ac * (vc * denom);
     }
 
-    // ---- Hubs: their objects in this level's zone (HubLayer.AddToLevel), one undoable change.
-    string? IMissionLevel.MissionPutHubs(IReadOnlyList<MissionHub> hubs)
+    // ---- Hubs and sectors: their objects in this level's zone (HubLayer.AddToLevel, SectorLayer.AddToLevel), each one
+    // undoable change, and the level saved (the game only has them from the level's file: they run in the level).
+    string? IMissionLevel.MissionPutHubs(IReadOnlyList<MissionHub> hubs) =>
+        PutLevelPart(HubLayer.IsHubObject, () => HubLayer.AddToLevel(hubs, zone, ((IMissionLevel)this).MissionHandleZone),
+                     "Put the hub into the level", "the hub's", hubs.Select(h => h.Name).ToList());
+
+    string? IMissionLevel.MissionPutSectors(IReadOnlyList<MissionSector> sectors) =>
+        PutLevelPart(SectorLayer.IsSectorObject, () => SectorLayer.AddToLevel(sectors, zone, ((IMissionLevel)this).MissionHandleZone),
+                     "Put the sectors into the level", "the sectors'", sectors.Where(s => s.Targets.Count > 0).Select(s => s.Name).ToList());
+
+    string? PutLevelPart(Func<uint, bool> isPart, Func<List<ZoneObject>> make, string changeName, string whose, List<string> names)
     {
-        List<ZoneObject> old = zone.Objects.Where(o => HubLayer.IsHubObject(o.Handle)).ToList();
-        if (old.Count == 0 && hubs.Count == 0) return null;
+        List<ZoneObject> old = zone.Objects.Where(o => isPart(o.Handle)).ToList();
+        List<ZoneObject>? made = null;
+        if (old.Count == 0 && names.Count == 0) return null;
         RemovedObjects? removedOld = old.Count > 0 ? zone.Remove(old) : null;
         foreach (ZoneObject o in old) scene?.Remove(o);
-        List<ZoneObject> made;
         try
         {
-            made = HubLayer.AddToLevel(hubs, zone, ((IMissionLevel)this).MissionHandleZone);
+            made = make();
         }
         catch
         {
             if (removedOld != null) { zone.PutBack(removedOld); foreach (ZoneObject o in old) scene?.Add(o); }
             throw;
         }
+        if (old.Count == 0 && made.Count == 0) return null;  // (sectors with no targets: nothing in the level)
         foreach (ZoneObject o in made) scene?.Add(o);
         RemovedObjects? removedNew = null;
-        Record(new Change(made.Count > 0 ? made[0] : null, "Put the hub into the level",
+        List<ZoneObject> madeNow = made;
+        Record(new Change(made.Count > 0 ? made[0] : null, changeName,
             Undo: () =>
             {
-                removedNew = made.Count > 0 ? zone.Remove(made) : null;
-                foreach (ZoneObject o in made) scene?.Remove(o);
+                removedNew = madeNow.Count > 0 ? zone.Remove(madeNow) : null;
+                foreach (ZoneObject o in madeNow) scene?.Remove(o);
                 if (removedOld != null) { zone.PutBack(removedOld); foreach (ZoneObject o in old) scene?.Add(o); }
             },
             Redo: () =>
             {
                 removedOld = old.Count > 0 ? zone.Remove(old) : null;
                 foreach (ZoneObject o in old) scene?.Remove(o);
-                if (removedNew != null) { zone.PutBack(removedNew); foreach (ZoneObject o in made) scene?.Add(o); }
+                if (removedNew != null) { zone.PutBack(removedNew); foreach (ZoneObject o in madeNow) scene?.Add(o); }
             },
             AddsOrRemoves: true));
         ObjectsChanged();
-        // Saved with them at once: the game only has them from the level's file (a hub runs in its level).
         bool saved = Save();
-        string what = hubs.Count == 0
-            ? $"the hub's {old.Count} objects taken out of the level"
-            : $"{string.Join(", ", hubs.Select(h => h.Name))} put into the level ({made.Count} objects, handles {made[0].Handle:X8}..{made[^1].Handle:X8})";
+        string what = made.Count == 0
+            ? $"{whose} {old.Count} objects taken out of the level"
+            : $"{string.Join(", ", names)} put into the level ({made.Count} objects, handles {made[0].Handle:X8}..{made[^1].Handle:X8})";
         return what + (saved ? ", and the level saved." : ". The level isn't saved yet: save it before playing.");
     }
 

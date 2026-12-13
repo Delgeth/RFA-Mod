@@ -54,6 +54,21 @@ local Rfa_failed = false -- [RFA] one of ours failed (a time limit, the mission'
 local Rfa_line = nil -- [RFA] the screen's line: the mission's name, or why it failed
 local RFA_COMPLETE_SECONDS = 6 -- [RFA] how long MISSION COMPLETE shows before the main menu
 local Rfa_leaving = false -- [RFA]
+local Rfa_play_on = false -- [RFA] complete, and the level plays on (the mission's "When complete"): CONTINUE closes the screen
+local Rfa_sector = false -- [RFA] SECTOR LIBERATED (a custom level's sector), in green
+local Rfa_auto_thread = -1 -- [RFA] the wait that continues by itself
+-- [RFA] Our screens come up mid-fight (a target blown up, a mission's last kill): presses and clicks for the game (firing,
+-- [RFA] jumping) went straight on to CONTINUE, and the screen was gone at once. Our screens take no press for a moment.
+local RFA_INPUT_SECONDS = 2 -- [RFA]
+local Rfa_input_ready = true -- [RFA]
+function ui_failure_rfa_input_wait() -- [RFA]
+	delay(RFA_INPUT_SECONDS) -- [RFA]
+	Rfa_input_ready = true -- [RFA]
+end -- [RFA]
+function ui_failure_rfa_hold_input() -- [RFA]
+	Rfa_input_ready = false -- [RFA]
+	thread_new("ui_failure_rfa_input_wait") -- [RFA]
+end -- [RFA]
 
 local Input_tracker
 local Mouse_input_tracker
@@ -94,8 +109,10 @@ function ui_failure_init()
 
 	-- [RFA] A custom mission completed?
 	if _GetAnyGlobalSilent("rfa_custom_mission_won") ~= nil then -- [RFA]
-		Rfa_won, Rfa_failed, Rfa_line = rfa_custom_mission_won() -- [RFA]
+		Rfa_won, Rfa_failed, Rfa_line, Rfa_play_on, Rfa_sector = rfa_custom_mission_won() -- [RFA]
+		if Rfa_sector == nil then Rfa_sector = false end -- [RFA]
 		if Rfa_failed == nil then Rfa_failed = false end -- [RFA] (an older loader gives the name alone)
+		if Rfa_play_on == nil then Rfa_play_on = false end -- [RFA]
 	end -- [RFA]
 
 	-- Retrieve the text we need
@@ -152,9 +169,10 @@ function ui_failure_init()
 	local screen_in_animate = Vdo_anim_object:new("animate_in")
 	screen_in_animate:play()
 
-	if Rfa_won ~= nil then -- [RFA] in blue (failed: the game's red), and back to the main menu by itself after a few seconds
-		if not Rfa_failed then ui_failure_rfa_blue() end -- [RFA]
-		thread_new("ui_failure_rfa_complete_wait") -- [RFA]
+	if Rfa_won ~= nil then -- [RFA] in blue (a sector: green; failed: the game's red), and on by itself after a few seconds
+		if Rfa_sector then ui_failure_rfa_tint("green") elseif not Rfa_failed then ui_failure_rfa_tint("blue") end -- [RFA]
+		Rfa_auto_thread = thread_new("ui_failure_rfa_complete_wait") -- [RFA]
+		ui_failure_rfa_hold_input() -- [RFA]
 	end -- [RFA]
 end
 
@@ -166,21 +184,58 @@ local RFA_RED_PARTS = { -- [RFA] ui_failure.vint_doc's
 	"top_bracket", "bottom_bracket", "left_arrow", "up_arrow", "spinner_border", "spinner", "text_junk", "texticle1", -- [RFA]
 	"fail_heading", -- [RFA]
 } -- [RFA]
-function ui_failure_rfa_blue() -- [RFA]
+-- [RFA] SECTOR LIBERATED in green: red and green swapped, blue halfway to the red: (182, 36, 18) becomes (36, 182, 100).
+local Rfa_red_colors = {} -- [RFA] each red part's own colour, kept from the first tint (the screen can be tinted again)
+function ui_failure_rfa_tint(kind) -- [RFA]
 	for i, name in ipairs(RFA_RED_PARTS) do -- [RFA]
 		local part = Vdo_base_object:new(name) -- [RFA]
 		if part.handle ~= INVALID_VDO_HANDLE then -- [RFA]
-			local r, g, b = part:get_color() -- [RFA]
-			if r ~= nil and g ~= nil and b ~= nil and r > g and r > b then -- [RFA]
-				part:set_color(b, g + (r - g) / 2, r) -- [RFA]
+			local was = Rfa_red_colors[name] -- [RFA]
+			if was == nil then -- [RFA]
+				local r, g, b = part:get_color() -- [RFA]
+				if r ~= nil and g ~= nil and b ~= nil and r > g and r > b then was = {r, g, b} else was = false end -- [RFA]
+				Rfa_red_colors[name] = was -- [RFA]
+			end -- [RFA]
+			if was then -- [RFA]
+				local r, g, b = was[1], was[2], was[3] -- [RFA]
+				if kind == "green" then part:set_color(g, r, b + (r - b) / 2) else part:set_color(b, g + (r - g) / 2, r) end -- [RFA]
 			end -- [RFA]
 		end -- [RFA]
 	end -- [RFA]
 end -- [RFA]
+function ui_failure_rfa_blue() ui_failure_rfa_tint("blue") end -- [RFA] (the name it had)
+
+-- [RFA] After MISSION COMPLETE, a sector its mission liberated: the same screen again, SECTOR LIBERATED in green, its
+-- [RFA] CONTINUE then doing what the mission's would have (closing the screen, or the main menu). True if it shows.
+function ui_failure_rfa_next_sector() -- [RFA]
+	if _GetAnyGlobalSilent("rfa_custom_sector_next") == nil then return false end -- [RFA]
+	local label, line = rfa_custom_sector_next() -- [RFA]
+	if label == nil then return false end -- [RFA]
+	Rfa_sector = true -- [RFA]
+	Rfa_won = label -- [RFA]
+	Rfa_line = line -- [RFA]
+	ui_failure_populate_header("", "") -- [RFA]
+	ui_failure_rfa_tint("green") -- [RFA]
+	Tween_done = false -- [RFA]
+	Rfa_leaving = false -- [RFA]
+	End_animation:stop() -- [RFA]
+	local screen_in_animate = Vdo_anim_object:new("animate_in") -- [RFA]
+	screen_in_animate:play() -- [RFA]
+	Input_tracker:subscribe(true) -- [RFA]
+	if Mouse_input_tracker ~= nil then Mouse_input_tracker:subscribe(true) end -- [RFA]
+	Rfa_auto_thread = thread_new("ui_failure_rfa_complete_wait") -- [RFA]
+	ui_failure_rfa_hold_input() -- [RFA]
+	return true -- [RFA]
+end -- [RFA]
+
+function ui_failure_rfa_closed() -- [RFA] tells the loader our screen is going
+	if Rfa_won ~= nil and _GetAnyGlobalSilent("rfa_custom_screen_closed") ~= nil then rfa_custom_screen_closed() end -- [RFA]
+end -- [RFA]
 
 function ui_failure_rfa_complete_wait() -- [RFA]
+	local mine = Rfa_auto_thread -- [RFA] (a sector's screen after a mission's starts a wait of its own)
 	delay(RFA_COMPLETE_SECONDS) -- [RFA]
-	if not Rfa_leaving then -- [RFA]
+	if not Rfa_leaving and (mine == -1 or mine == Rfa_auto_thread) then -- [RFA]
 		ui_failure_leave_screen() -- [RFA]
 	end -- [RFA]
 end -- [RFA]
@@ -195,8 +250,8 @@ function ui_failure_cleanup()
 end
 
 function ui_failure_populate_header(title, reason)
-	if Rfa_won ~= nil then -- [RFA] a custom mission over
-		if Rfa_failed then title = "MISSION FAILED" else title = "MISSION COMPLETE" end -- [RFA]
+	if Rfa_won ~= nil then -- [RFA] a custom mission over (or a sector liberated)
+		if Rfa_sector then title = "SECTOR LIBERATED" elseif Rfa_failed then title = "MISSION FAILED" else title = "MISSION COMPLETE" end -- [RFA]
 		reason = Rfa_line or Rfa_won -- [RFA]
 	end -- [RFA]
 	-- Set up the title text
@@ -253,6 +308,7 @@ function ui_failure_quit_game_return(return_value)
 end
 
 function ui_failure_button_a(event, acceleration)
+	if not Rfa_input_ready then return end -- [RFA] (a press for the game, not this screen)
 	if Tween_done then
 		local id = Option_ids[ List:get_selection() ]
 		play_ui_sound( "INT_SELECT" )
@@ -267,6 +323,7 @@ function ui_failure_button_a(event, acceleration)
 end
 
 function ui_failure_mouse_click(event, target_handle, mouse_x, mouse_y)
+	if not Rfa_input_ready then return end -- [RFA] (a click for the game, not this screen)
 	-- Do nothing if the target_handle is invalid
 	if target_handle == INVALID_VDO_HANDLE then
 		return
@@ -309,6 +366,8 @@ end
 
 function ui_failure_finish(tween_h, event_name)
 	local id = Option_ids[ List:get_selection() ]
+	if id == RFA_COMPLETE_ID and ui_failure_rfa_next_sector() then return end -- [RFA] a sector liberated: its screen first
+	ui_failure_rfa_closed() -- [RFA]
 
 	if id == CHECKPOINT_ID then
 		rf4_failure_load_checkpoint()
@@ -321,6 +380,9 @@ function ui_failure_finish(tween_h, event_name)
 	elseif id == LOAD_GAME_ID then
 		rf4_saveload_start(true)
 		
+	elseif id == RFA_COMPLETE_ID and Rfa_play_on then -- [RFA] the level plays on: the screen closes, as the pause menu's Back
+		rf4_pop_ui() -- [RFA]
+
 	elseif id == QUIT_GAME_ID or id == RFA_COMPLETE_ID then -- [RFA] (or a custom mission complete: no question)
 		if id == RFA_COMPLETE_ID and _GetAnyGlobalSilent("rfa_custom_missions_leave") ~= nil then -- [RFA] past the
 			rfa_custom_missions_leave(true) -- [RFA] CUSTOM MISSIONS menu it lands in, to the main menu

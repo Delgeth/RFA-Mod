@@ -39,6 +39,8 @@ interface IMissionLevel
     /// those put there before (none: takes them out). Returns a line for the log, or null when nothing changed.
     /// </summary>
     string? MissionPutHubs(IReadOnlyList<MissionHub> hubs);
+    /// <summary>Puts the sectors' target watchers into the level's zone (SectorLayer.AddToLevel), as the hubs' objects, and saves the level.</summary>
+    string? MissionPutSectors(IReadOnlyList<MissionSector> sectors);
 
     /// <summary>The names a zone class's property takes (its schema's list, or the table it names): vehicle spawn groups, exo and turret types.</summary>
     IReadOnlyList<string> MissionPropertyChoices(string className, string propertyName);
@@ -137,6 +139,7 @@ sealed partial class MissionBuilder : UserControl
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
     CustomMission? mission;
     MissionHub? hub;
+    MissionSector? sector;
     MissionGiver? giver;
     MissionObjective? objective;
     // Unsaved changes: the missions' (shared by every level's builder), not this panel's.
@@ -191,10 +194,13 @@ sealed partial class MissionBuilder : UserControl
 
         // Left: this level's missions
         var left = new DockPanel { Width = 210 };
-        var leftButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+        // (Wrapped: four buttons don't fit the list's width in one row.)
+        var leftButtons = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
         leftButtons.Children.Add(MakeButton("New mission", OnNewMission));
         leftButtons.Children.Add(MakeButton("New hub", OnNewHub));
+        leftButtons.Children.Add(MakeButton("New sector", OnNewSector));
         leftButtons.Children.Add(MakeButton("Delete", OnDeleteMission));
+        foreach (Button b in leftButtons.Children.OfType<Button>()) b.Margin = new Thickness(0, 0, 6, 4);  // (a gap between the rows too)
         DockPanel.SetDock(leftButtons, Dock.Bottom);
         leftTitle.Text = $"Missions on {level.MissionLevelName}" + (changed ? " *" : "");
         DockPanel.SetDock(leftTitle, Dock.Top);
@@ -207,6 +213,7 @@ sealed partial class MissionBuilder : UserControl
             gameMission = null;
             mission = missionList.SelectedItem is MissionRow r ? r.Mission : null;
             hub = missionList.SelectedItem is HubRow h ? h.Hub : null;
+            sector = missionList.SelectedItem is SectorRow sr ? sr.Sector : null;
             objective = null;
             giver = null;
             ShowDetails();
@@ -250,6 +257,12 @@ sealed partial class MissionBuilder : UserControl
         public override string ToString() => $"{Hub.MenuName}   (hub, {Hub.Givers.Count} giver{(Hub.Givers.Count == 1 ? "" : "s")})";
     }
 
+    sealed record SectorRow(MissionSector Sector)
+    {
+        public override string ToString() =>
+            $"{Sector.MenuName}   (sector: {Sector.Missions.Count} mission{(Sector.Missions.Count == 1 ? "" : "s")}, {Sector.Targets.Count} target{(Sector.Targets.Count == 1 ? "" : "s")})";
+    }
+
     sealed record MissionRow(CustomMission Mission)
     {
         public override string ToString() => $"{Mission.MenuName}   ({Mission.Objectives.Count} objective{(Mission.Objectives.Count == 1 ? "" : "s")})";
@@ -286,10 +299,11 @@ sealed partial class MissionBuilder : UserControl
         missionList.Items.Clear();
         foreach (MissionHub h in list.Hubs.Where(h => h.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase))) missionList.Items.Add(new HubRow(h));
         foreach (CustomMission m in list.Missions.Where(OnThisLevel)) missionList.Items.Add(new MissionRow(m));
+        foreach (MissionSector x in SectorsHere()) missionList.Items.Add(new SectorRow(x));
         foreach (object row in missionList.Items)
-            if (row is MissionRow mr && mr.Mission == pick || row is HubRow hr && hr.Hub == pick) missionList.SelectedItem = row;
+            if (row is MissionRow mr && mr.Mission == pick || row is HubRow hr && hr.Hub == pick || row is SectorRow sr && sr.Sector == pick) missionList.SelectedItem = row;
         if (missionList.SelectedItem == null && missionList.Items.Count > 0) missionList.SelectedIndex = 0;
-        if (missionList.Items.Count == 0) { mission = null; hub = null; ShowDetails(); }
+        if (missionList.Items.Count == 0) { mission = null; hub = null; sector = null; ShowDetails(); }
     }
 
     /// <summary>The missions' and objectives' lines again (their names and counts), keeping what is picked.</summary>
@@ -312,6 +326,15 @@ sealed partial class MissionBuilder : UserControl
 
     void OnDeleteMission(object sender, RoutedEventArgs e)
     {
+        if (sector != null)
+        {
+            if (MessageBox.Show(Host, $"Delete the sector {sector.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+            list.Sectors.Remove(sector);
+            sector = null;
+            Changed();
+            FillMissionList(null);
+            return;
+        }
         if (hub != null)
         {
             if (MessageBox.Show(Host, $"Delete the hub {hub.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
@@ -344,6 +367,12 @@ sealed partial class MissionBuilder : UserControl
             foreach (MissionHub h in hubsHere)
                 if (h.Problem(list.Missions) is { } problem) throw new InvalidOperationException($"hub {h.Name}: {problem}");
             if (level.MissionPutHubs(hubsHere) is { } put) level.MissionLog("Missions: " + put);
+            // Sectors' targets are watched in the level too (destroyed whether a mission is on or not).
+            var sectorsHere = SectorsHere().ToList();
+            foreach (MissionSector x in sectorsHere) x.HandleZone = level.MissionHandleZone;
+            list.Save(missionsPath);
+            if (level.MissionPutSectors(sectorsHere.Where(x => x.Problem(list.Missions) == null).ToList()) is { } putSectors)
+                level.MissionLog("Missions: " + putSectors);
             changed = false;
             leftTitle.Text = leftTitle.Text.TrimEnd(' ', '*');
             status.Text = $"Saved: {missionsPath}";
@@ -356,7 +385,7 @@ sealed partial class MissionBuilder : UserControl
         }
         catch (InvalidOperationException ex)
         {
-            MessageBox.Show(Host, $"The missions were saved, but the hub couldn't be put into the level: {ex.Message}", "Missions");
+            MessageBox.Show(Host, $"The missions were saved, but the hub or sectors couldn't be put into the level: {ex.Message}", "Missions");
             return false;
         }
     }
@@ -525,6 +554,11 @@ sealed partial class MissionBuilder : UserControl
         if (hub != null)
         {
             ShowHub(hub);
+            return;
+        }
+        if (sector != null)
+        {
+            ShowSector(sector);
             return;
         }
         if (mission == null)

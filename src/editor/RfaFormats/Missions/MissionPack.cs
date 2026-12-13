@@ -219,6 +219,12 @@ public static class MissionPack
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         WriteIfChanged(Path.Combine(folder, HubMissionsFile), Encoding.ASCII.GetBytes(string.Concat(inHubs.Select(n => n + "\r\n"))));
         if (inHubs.Count > 0) said.Add($"Played from their hub, not listed in the menu: {string.Join(", ", inHubs)}.");
+        // The sectors, for the loader (it keeps which are liberated, with the missions and targets done).
+        foreach (MissionSector s in list.Sectors)
+            if (s.Problem(missions) is { } sectorProblem) said.Add($"Sector {s.Name} is left out: {sectorProblem}.");
+        List<MissionSector> sectors = list.Sectors.Where(s => s.Problem(missions) == null).ToList();
+        WriteIfChanged(Path.Combine(folder, SectorLayer.SectorsFile), SectorLayer.ListFile(sectors));
+        if (sectors.Count > 0) said.Add($"Sectors: {string.Join(", ", sectors.Select(s => s.Name))}.");
         said.Add($"Pack written to {folder}: {missions.Count} mission{(missions.Count == 1 ? "" : "s")}. The game reads the pack's tables when it starts.");
         return said;
     }

@@ -44,7 +44,15 @@ namespace RfaEditor;
 /// </summary>
 sealed class NewLevel
 {
-    public enum Mode { Ruin, Infestation }
+    /// <summary>
+    /// Which mode it's for: Ruin's or Infestation's map list, or a custom mission's level (Mission: loaded as Ruin's
+    /// levels are, in no map list; a starter mission made for it, played from CUSTOM MISSIONS).
+    /// </summary>
+    public enum Mode { Ruin, Infestation, Mission }
+
+    /// <summary>Where the made level's player starts (and its middle): for a custom mission's level, its starter mission.</summary>
+    public Vector3 PlayerStart { get; private set; }
+    public Vector3 Middle { get; private set; }
 
     const string Cache = @"build\pc\cache\";
     const string Tables = Cache + "table.vpp_pc", Misc = Cache + "misc.vpp_pc", Interface = Cache + "interface.vpp_pc";
@@ -131,7 +139,7 @@ sealed class NewLevel
         if (assets.ZoneSchema is not { } schema) throw new InvalidDataException("the game's zone schema (rfg_zonex_format.txt) couldn't be read");
 
         // The groups the game loads a level of this mode by: the first of the mode's levels has them.
-        string pattern = LevelsOf(workspace, mode).FirstOrDefault(l => File.Exists(Path.Combine(workspace.GameFolder, Cache + l + ".vpp_pc")))
+        string pattern = LevelsOf(workspace, mode == Mode.Mission ? Mode.Ruin : mode).FirstOrDefault(l => File.Exists(Path.Combine(workspace.GameFolder, Cache + l + ".vpp_pc")))
                          ?? throw new InvalidDataException($"the game has none of {mode}'s levels to see how its levels are loaded");
         GameLevel basis = ReadLevel(pattern);
 
@@ -351,6 +359,8 @@ sealed class NewLevel
         int made = 0;
         var middle = new Vector3(centre.X, y, centre.Y);
         float reach = MathF.Max(4, MathF.Min(half - 6, 24));
+        Middle = middle;
+        PlayerStart = middle + new Vector3(0, 0, -reach);
 
         ZoneObject Add(string className, Vector3 at, params (string Name, object Value)[] values) => AddWithin(className, at, null, values);
         ZoneObject AddWithin(string className, Vector3 at, Vector3? extent, params (string Name, object Value)[] values)
@@ -384,7 +394,14 @@ sealed class NewLevel
 
         // The player's starts.
         Vector3 start = middle + new Vector3(0, 0, -reach);
-        if (mode == Mode.Ruin)
+        if (mode == Mode.Mission)
+        {
+            // A custom mission's level: a player start (its missions put their own in their layers).
+            ZoneObject player = Add("player_start", start, ("mp_team", "Neutral"), ("respawn", true), ("initial_spawn", true), ("mission_info", "none"));
+            Face(player, middle);
+            Persist(player);
+        }
+        else if (mode == Mode.Ruin)
         {
             ZoneObject player = Add("player_start", start, ("mp_team", "Neutral"), ("respawn", true), ("initial_spawn", false), ("mission_info", "none"));
             Face(player, middle);
@@ -406,15 +423,15 @@ sealed class NewLevel
             foreach (Vector3 at in new[] { new Vector3(-edge, 0, -edge), new Vector3(edge, 0, -edge), new Vector3(edge, 0, edge), new Vector3(-edge, 0, edge) })
                 Face(Add("object_squad_spawn_node", middle + at, ("squad_def", "Creeper"), ("default_orders", "Immediate Attack"), ("spawn_prob", 0f)), middle);
         }
-        // The spectator's intro camera: behind and above the start, looking at the middle.
-        Face(Add("multi_object_marker", start + new Vector3(0, 8, -10), ("marker_type", "Spectator intro camera"), ("mp_team", "Neutral")), middle);
+        // The spectator's intro camera: behind and above the start, looking at the middle (a mode's map, not a mission's level).
+        if (mode != Mode.Mission) Face(Add("multi_object_marker", start + new Vector3(0, 8, -10), ("marker_type", "Spectator intro camera"), ("mp_team", "Neutral")), middle);
 
         // One environment box round the zone, with the sky.
         Vector3 box = new(ZoneWidth / 2 + 1, 600, ZoneWidth / 2 + 1);
         AddWithin("object_env_settings", new Vector3(centre.X, y, centre.Y), box, ("cam_effect_1", sky), ("skybox_enable", true), ("far_clip", 1500f),
             ("cull_distance", 475f), ("stitch_lod_distance", 200f), ("area_shape", "box"), ("bb", new[] { -box.X, -box.Y, -box.Z, box.X, box.Y, box.Z }));
-        report.Add($"its zone made new: {made} objects ({(mode == Mode.Ruin ? "a player start, an exo spawn" : "four player starts, the objective, four enemy spawns")}, " +
-                   $"the intro camera, the zone object, an environment box with the sky {sky}); its persistent zone its player starts");
+        report.Add($"its zone made new: {made} objects ({(mode == Mode.Mission ? "a player start" : mode == Mode.Ruin ? "a player start, an exo spawn, the intro camera" : "four player starts, the objective, four enemy spawns, the intro camera")}, " +
+                   $"the zone object, an environment box with the sky {sky}); its persistent zone its player starts");
         return (zone.ToBytes(), persistent.ToBytes());
     }
 
@@ -751,7 +768,7 @@ sealed class NewLevel
         string resourcesName = "Default";
         Func<int, int, RgbaImage> pixels = picture != null ? (w, h) => LoadPicture(picture, w, h) : (w, h) => TitleCard(displayName, mode, w, h);
         string from = picture != null ? Path.GetFileName(picture) : "a title card with its name";
-        var (tableName, row, key) = TableOf(mode);
+        var (tableName, row, key) = TableOf(mode == Mode.Mission ? Mode.Ruin : mode);
         string table = Encoding.Latin1.GetString(workspace.Read(Tables, tableName));
         string upper = name.ToUpperInvariant();
         var strings = new List<(string Tag, string Text)>();
@@ -770,6 +787,12 @@ sealed class NewLevel
                 resourcesName = name;
                 report.Add($"spawn_resource.xtbl: its own spawn resources \"{name}\", to start with what {mode} levels spawn ({templateResources}'s); change them with Spawn resources");
             }
+        }
+        if (mode == Mode.Mission)
+        {
+            // In no map list: CUSTOM MISSIONS lists its missions (the pack's rows name the level). Only its spawn resources.
+            report.Add("in no map list: its missions are played from the main menu's CUSTOM MISSIONS");
+            return resourcesName;
         }
         if (mode == Mode.Ruin)
         {

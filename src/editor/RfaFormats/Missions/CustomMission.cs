@@ -826,6 +826,8 @@ public sealed class CustomMissionList
     public int Version { get; set; } = 1;
     public List<CustomMission> Missions { get; set; } = [];
     public List<MissionHub> Hubs { get; set; } = [];
+    /// <summary>Sectors of the custom levels, liberated by their missions and targets.</summary>
+    public List<MissionSector> Sectors { get; set; } = [];
 
     static readonly JsonSerializerOptions Options = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
 

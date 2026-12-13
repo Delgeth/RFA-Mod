@@ -162,12 +162,12 @@ sealed partial class MissionBuilder
             CustomMission? next = list.Missions.FirstOrDefault(x => x.Name.Equals(g.NextMission.Trim(), StringComparison.OrdinalIgnoreCase));
             endNote.Text = g.WhenComplete switch
             {
-                MissionEnd.Stay => "\"Mission complete\" (and its salvage) shows on the HUD, and the mission ends where the player is: the level plays on with no mission, its enemies and markers gone.",
+                MissionEnd.Stay => "MISSION COMPLETE shows (CONTINUE, or a few seconds, closes it) and the mission ends where the player is: the level plays on with no mission, its enemies and markers gone.",
                 MissionEnd.Next when g.NextMission.Trim().Length == 0 => "Pick the next mission above.",
                 MissionEnd.Next when next != null && !next.Level.Equals(m.Level, StringComparison.OrdinalIgnoreCase) =>
                     $"{next.Name} is on another level ({next.Level}): only a mission on this level can follow on in place, so this ends on the mission-over screen.",
                 MissionEnd.Next when next == null => $"{g.NextMission} isn't one of these custom missions: only one of them on this level can follow on in place.",
-                MissionEnd.Next => $"\"Mission complete\" shows on the HUD, then {next!.Name} starts where the player is, in the same level.",
+                MissionEnd.Next => $"MISSION COMPLETE shows (CONTINUE closes it), then {next!.Name} starts where the player is, in the same level.",
                 _ => "MISSION COMPLETE on the mission-over screen, then the main menu (as before).",
             } + " Either way the game marks the mission completed and gives its achievement.";
         }

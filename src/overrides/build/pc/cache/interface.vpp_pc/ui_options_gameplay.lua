@@ -260,7 +260,7 @@ local function rfa_create_rows()
 	for i, size in ipairs(RFA_SIZES) do sizes[i] = size .. " M" end
 	sizes[#sizes] = "255 M (THE WHOLE ZONE)"
 	Rfa_create_level = {
-		{type = TYPE_TOGGLE, label = "Mode", choice = true, current_value = 1, options = {"RUIN", "INFESTATION"},
+		{type = TYPE_TOGGLE, label = "Mode", choice = true, current_value = 1, options = {"RUIN", "INFESTATION", "CUSTOM MISSION"},
 			section = "NewLevel", key = "Mode", default = 0},
 		{type = TYPE_BUTTON, label = "File name", current_value = 1, options = {""}, rfa_text = "file", rfa_value = ""},
 		{type = TYPE_BUTTON, label = "Name in the menu", current_value = 1, options = {""}, rfa_text = "display", rfa_value = ""},
@@ -275,7 +275,10 @@ local function rfa_create_rows()
 end
 
 local function rfa_mode_name()
-	return (Data[RFA_ROW_MODE].current_value == 2) and "infestation" or "ruin"
+	local mode = Data[RFA_ROW_MODE].current_value
+	if mode == 2 then return "infestation" end
+	if mode == 3 then return "mission" end -- a custom mission's level: in no map list, with a starter mission (CUSTOM MISSIONS)
+	return "ruin"
 end
 
 -- What a text row shows when not being typed in.

@@ -1308,6 +1308,9 @@ inline const auto ScriptArgument = rfa::game::At<const char*(__fastcall*)(void* 
 std::string g_customMissionWon;  // the label of the mission of ours just completed (or failed), until the next level loads
 bool g_customMissionFailed = false;  // it failed (MISSION FAILED), rather than completed
 std::string g_customMissionFailLine;  // why, for the screen's line
+bool g_customMissionPlayOn = false;  // complete, and the level plays on (MissionEnd.Stay / Next): the screen's CONTINUE closes it
+bool g_customMissionSector = false;  // the screen is SECTOR LIBERATED (a sector of ours), not a mission's
+bool g_ourScreenOpen = false;        // a screen we opened is up (ui_failure.lua tells us it closed: rfa_custom_screen_closed)
 // The game opens that screen itself only in its campaign state: the mission's end (0x503950) calls 0x578D30 when
 // 0x53FE80 (the game state's kind) is 2, and a pack's mode isn't. So it is opened here as 0x578D30 does: the heading
 // and the line under it (0x135AE60, 64 bytes; 0x135ADE0, 128; ui_failure.lua's fail_header_responder reads them), then
@@ -1375,6 +1378,148 @@ void SwitchToMission(const std::string& name) {
     TerminateMission();
 }
 
+// ---- Sectors (the editor's MissionSector): parts of a custom level liberated once every one of their missions is
+// complete and every one of their targets destroyed. The pack lists them (build\dlc07\pc\cache\dlc07_sectors.txt:
+// name, level, missions, target count, tab-separated); each target's watcher in the level reports it destroyed with
+// sf_mf_mission_failure("#<sector>:<target>"). What's done is kept in custom_missions_progress.txt in the game folder
+// (lines "mission <name>", "target <sector>:<n>", "sector <name>"), so a liberation is kept between sessions. A
+// liberated sector shows SECTOR LIBERATED on the same screen as MISSION COMPLETE (ui_failure.lua, in green): after
+// the mission's own screen when a mission's end liberates it (the screen asks rfa_custom_sector_next), else opened
+// here in the mission system's update once none of ours is up.
+struct CustomSector {
+    std::string name, level;
+    std::vector<std::string> missions;
+    int targets = 0;
+};
+std::vector<CustomSector> g_sectors;
+std::set<std::string> g_doneMissions, g_doneTargets, g_liberatedSectors;  // lower case
+bool g_progressRead = false;
+std::deque<std::string> g_sectorScreens;  // sectors liberated, their screen still to show
+DWORD g_sectorQueuedAt = 0;
+
+std::string LowerCase(std::string text) {
+    for (char& c : text) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+std::string ScreenLabel(std::string text) {
+    for (char& c : text) c = c == '_' ? ' ' : static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    return text;
+}
+void ReadSectors() {
+    g_sectors.clear();
+    std::ifstream file(RfaPackFolder() + L"\\dlc07_sectors.txt");
+    for (std::string line; std::getline(file, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        std::vector<std::string> fields;
+        for (size_t start = 0;;) {
+            const size_t tab = line.find('\t', start);
+            fields.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+            if (tab == std::string::npos) break;
+            start = tab + 1;
+        }
+        if (fields.size() < 4 || fields[0].empty()) continue;
+        CustomSector sector;
+        sector.name = fields[0];
+        sector.level = fields[1];
+        for (size_t start = 0; start < fields[2].size();) {
+            const size_t comma = fields[2].find(',', start);
+            const std::string m = fields[2].substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (!m.empty()) sector.missions.push_back(m);
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        sector.targets = atoi(fields[3].c_str());
+        g_sectors.push_back(sector);
+    }
+    if (!g_sectors.empty()) rfa::Log("Custom missions: %zu sector(s) in the pack", g_sectors.size());
+}
+std::wstring ProgressPath() { return rfa::RootDir() + L"\\custom_missions_progress.txt"; }
+void ReadProgress() {
+    if (g_progressRead) return;
+    g_progressRead = true;
+    std::ifstream file(ProgressPath());
+    for (std::string line; std::getline(file, line);) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        const size_t space = line.find(' ');
+        if (space == std::string::npos) continue;
+        const std::string kind = line.substr(0, space), what = LowerCase(line.substr(space + 1));
+        if (kind == "mission") g_doneMissions.insert(what);
+        else if (kind == "target") g_doneTargets.insert(what);
+        else if (kind == "sector") g_liberatedSectors.insert(what);
+    }
+}
+void KeepProgress(const std::string& line) {
+    std::ofstream file(ProgressPath(), std::ios::app);
+    file << line << "\r\n";
+}
+bool SectorDone(const CustomSector& sector) {
+    if (sector.missions.empty() && sector.targets <= 0) return false;
+    for (const std::string& m : sector.missions)
+        if (!g_doneMissions.count(LowerCase(m))) return false;
+    for (int k = 0; k < sector.targets; ++k)
+        if (!g_doneTargets.count(LowerCase(sector.name) + ":" + std::to_string(k))) return false;
+    return true;
+}
+std::string SectorLine(const CustomSector& sector) {
+    std::string line = ScreenLabel(sector.name);
+    std::string tally;
+    if (!sector.missions.empty()) tally += std::to_string(sector.missions.size()) + (sector.missions.size() == 1 ? " MISSION" : " MISSIONS");
+    if (sector.targets > 0) tally += (tally.empty() ? "" : ", ") + std::to_string(sector.targets) + (sector.targets == 1 ? " TARGET DESTROYED" : " TARGETS DESTROYED");
+    return tally.empty() ? line : line + "   " + tally;
+}
+void CheckSectors() {
+    for (const CustomSector& sector : g_sectors) {
+        const std::string key = LowerCase(sector.name);
+        if (g_liberatedSectors.count(key) || !SectorDone(sector)) continue;
+        g_liberatedSectors.insert(key);
+        KeepProgress("sector " + sector.name);
+        g_sectorScreens.push_back(sector.name);
+        g_sectorQueuedAt = GetTickCount();
+        rfa::Log("Custom missions: sector %s liberated", sector.name.c_str());
+    }
+}
+void SectorMissionCompleted(const char* mission) {
+    if (!mission || !mission[0]) return;
+    ReadProgress();
+    if (g_sectors.empty()) ReadSectors();
+    if (g_doneMissions.insert(LowerCase(mission)).second) KeepProgress(std::string("mission ") + mission);
+    CheckSectors();
+}
+void SectorTargetDestroyed(const char* report) {  // "<sector>:<n>"
+    if (!report || !strchr(report, ':')) return;
+    ReadProgress();
+    if (g_sectors.empty()) ReadSectors();
+    if (g_doneTargets.insert(LowerCase(report)).second) {
+        KeepProgress(std::string("target ") + report);
+        rfa::Log("Custom missions: sector target %s destroyed", report);
+    }
+    CheckSectors();
+}
+const CustomSector* SectorNamed(const std::string& name) {
+    for (const CustomSector& sector : g_sectors)
+        if (_stricmp(sector.name.c_str(), name.c_str()) == 0) return &sector;
+    return nullptr;
+}
+// A liberation no mission's screen will show (a target destroyed in free play, a mission played from a hub): SECTOR
+// LIBERATED opened here, a moment after, once none of our screens is up and no mission is ending.
+void ShowPendingSector() {
+    if (g_sectorScreens.empty() || g_ourScreenOpen || g_endInPlaceStage || g_hubEndStage || GetTickCount() - g_sectorQueuedAt < 1500) return;
+    const CustomSector* sector = SectorNamed(g_sectorScreens.front());
+    g_sectorScreens.pop_front();
+    if (!sector) return;
+    g_customMissionWon = ScreenLabel(sector->name);
+    g_customMissionFailed = false;
+    g_customMissionFailLine = SectorLine(*sector);
+    g_customMissionPlayOn = true;
+    g_customMissionSector = true;
+    g_ourScreenOpen = true;
+    strncpy_s(kFailureHeading, 64, "SECTOR LIBERATED", _TRUNCATE);
+    strncpy_s(kFailureLine, 128, g_customMissionFailLine.c_str(), _TRUNCATE);
+    PushScreen(kScreenStack, nullptr, kFailureBackdropScreen);
+    PushScreen(kScreenStack, nullptr, kFailureScreen);
+    rfa::Log("Custom missions: SECTOR LIBERATED shows for %s", sector->name.c_str());
+}
+
 void ShowOffer();
 void __cdecl MissionUpdateHook() {
     if (!g_offerToShow.empty()) ShowOffer();
@@ -1400,6 +1545,7 @@ void __cdecl MissionUpdateHook() {
         rfa::Log("Custom missions: %s ended in place (active %d)%s", g_customMissionName, *kActiveMission,
                  g_pendingMission >= 0 ? (", next: " + g_pendingName).c_str() : "; the level plays on");
     }
+    ShowPendingSector();
     if (g_pendingMission >= 0 && *kActiveMission == -1 && *kRequestedMission == -1) {
         const int index = g_pendingMission;
         g_pendingMission = -1;
@@ -1464,6 +1610,10 @@ void __cdecl MissionFailureHook(void* call, void* owner, void* args) {
             OfferMission(reason + 1);
             return;
         }
+        if (reason && reason[0] == '#') {  // a sector's target destroyed (SectorLayer): kept, and maybe its liberation
+            SectorTargetDestroyed(reason + 1);
+            return;
+        }
         const bool complete = reason && (_stricmp(reason, kMissionCompleteReason) == 0 || _stricmp(reason, kMissionCompleteStayReason) == 0
                                          || _strnicmp(reason, kMissionCompleteNextPrefix, sizeof(kMissionCompleteNextPrefix) - 1) == 0);
         if (complete && g_endInPlaceStage == 0 && g_hubEndStage == 0)
@@ -1471,6 +1621,8 @@ void __cdecl MissionFailureHook(void* call, void* owner, void* args) {
                 MarkMissionCompleted(record, nullptr);
                 rfa::Log("Custom missions: %s marked completed (its achievement, if any, given)", g_customMissionName);
             }
+        if (complete && g_endInPlaceStage == 0 && g_hubEndStage == 0)
+            SectorMissionCompleted(g_customMissionName);  // (a sector it liberates shows after its screen)
         if (!g_hubMission.empty() && _stricmp(g_customMissionName, g_hubMission.c_str()) != 0) {  // played from a hub
             // Ended as the game's own "mission - success" does (0x504C00: [0x12E18C4] and [0x12E18C7] set): the
             // mission system ends it with no GAME OVER and no mission after it, and the hub's level goes on with
@@ -1500,7 +1652,26 @@ void __cdecl MissionFailureHook(void* call, void* owner, void* args) {
                 }
             }
             if (inPlace) {
-                rfa::Log("Custom missions: %s complete; ending it in place%s", g_customMissionName, next ? ", then its next mission" : "");
+                // MISSION COMPLETE on the mission-over screen, as the menu's ending has it, but its CONTINUE closes the
+                // screen (ui_failure.lua: rf4_pop_ui, as the pause menu's Back) and the level plays on: the mission is
+                // ended in place in the next update (MissionUpdateHook).
+                auto label = [](const std::string& name) {
+                    std::string l = name;
+                    for (char& c : l) c = c == '_' ? ' ' : static_cast<char>(toupper(static_cast<unsigned char>(c)));
+                    return l;
+                };
+                g_customMissionWon = label(g_customMissionName);
+                g_customMissionFailed = false;
+                g_customMissionFailLine = next ? g_customMissionWon + "   NEXT: " + label(g_pendingName) : g_customMissionWon;
+                g_customMissionPlayOn = true;
+                g_customMissionSector = false;
+                g_ourScreenOpen = true;
+                strncpy_s(kFailureHeading, 64, "MISSION COMPLETE", _TRUNCATE);
+                strncpy_s(kFailureLine, 128, g_customMissionFailLine.c_str(), _TRUNCATE);
+                PushScreen(kScreenStack, nullptr, kFailureBackdropScreen);
+                PushScreen(kScreenStack, nullptr, kFailureScreen);
+                rfa::Log("Custom missions: %s complete; the mission-over screen opens, then it ends in place%s", g_customMissionName,
+                         next ? " and its next mission starts" : "");
                 g_endInPlaceStage = 1;
                 return;
             }
@@ -1518,6 +1689,8 @@ void __cdecl MissionFailureHook(void* call, void* owner, void* args) {
     }
     g_missionFailure(call, owner, args);
     if (ours) {
+        g_customMissionSector = false;
+        g_ourScreenOpen = true;
         strncpy_s(kFailureHeading, 64, g_customMissionFailed ? "MISSION FAILED" : "MISSION COMPLETE", _TRUNCATE);
         strncpy_s(kFailureLine, 128, g_customMissionFailLine.c_str(), _TRUNCATE);
         PushScreen(kScreenStack, nullptr, kFailureBackdropScreen);
@@ -1581,6 +1754,9 @@ void __cdecl LoadSpLevel(SpLevel* level) {
     g_hubEndStage = 0;
     g_endInPlaceStage = 0;
     g_missionEndedInPlace = false;
+    g_ourScreenOpen = false;
+    g_sectorScreens.clear();
+    if (level->pack == kRfaPack) { ReadSectors(); ReadProgress(); }
     if (!g_hubMission.empty()) rfa::Log("Custom missions: %s is a hub: its givers' missions start from it and come back to it", level->mission);
     MissionPreset(key);
     SetLevelMissionPreset(kLevelLoader, nullptr, key);
@@ -1803,7 +1979,37 @@ int __cdecl LuaCustomMissionWon(lua_State* L) {
     rfa::game::lua_pushstring(L, g_customMissionWon.c_str());
     rfa::game::lua_pushboolean(L, g_customMissionFailed);
     rfa::game::lua_pushstring(L, g_customMissionFailLine.c_str());
-    return 3;
+    rfa::game::lua_pushboolean(L, g_customMissionPlayOn);
+    rfa::game::lua_pushboolean(L, g_customMissionSector);
+    if (g_customMissionPlayOn) {  // asked once, as the screen opens: a later game over is the game's own screen again
+        g_customMissionPlayOn = false;
+        g_customMissionSector = false;
+        g_customMissionWon.clear();
+    }
+    return 5;
+}
+
+// rfa_custom_sector_next() -> a sector liberated whose screen is still to show: its label and its line (ui_failure.lua
+// shows it next, as its MISSION COMPLETE closes), or nil.
+int __cdecl LuaCustomSectorNext(lua_State* L) {
+    while (!g_sectorScreens.empty()) {
+        const CustomSector* sector = SectorNamed(g_sectorScreens.front());
+        g_sectorScreens.pop_front();
+        if (!sector) continue;
+        rfa::Log("Custom missions: SECTOR LIBERATED shows for %s after the mission's screen", sector->name.c_str());
+        rfa::game::lua_pushstring(L, ScreenLabel(sector->name).c_str());
+        rfa::game::lua_pushstring(L, SectorLine(*sector).c_str());
+        return 2;
+    }
+    rfa::game::lua_pushnil(L);
+    return 1;
+}
+// rfa_custom_screen_closed(): our screen (MISSION COMPLETE, MISSION FAILED, SECTOR LIBERATED) is going.
+int __cdecl LuaCustomScreenClosed(lua_State* L) {
+    (void)L;
+    g_ourScreenOpen = false;
+    g_sectorQueuedAt = GetTickCount();  // (another liberation waits a moment)
+    return 0;
 }
 
 // After MISSION COMPLETE the game's way out of a level (rf4_failure_quit_game) lands in the packs' menu, which is ours
@@ -2305,7 +2511,8 @@ bool SendToOpenEditor(const std::wstring& arguments, HANDLE* process) {
     return true;
 }
 
-// Lua: rfa_open_level_editor([mode]) -> true if the editor was started (or the open one asked). With "ruin" or "infestation" it
+// Lua: rfa_open_level_editor([mode]) -> true if the editor was started (or the open one asked). With "ruin", "infestation" or
+// "mission" (a custom mission's level: in no map list, a starter mission made for it and the CUSTOM MISSIONS pack built) it
 // opens New level for that mode, as a base, once it has read the game's files.
 // rfa_open_level_editor(mode, name, display, ground, size, textures, sky, replace): the Create level page chose it all
 // (ground "new" or "none", size in metres, textures a level of the game's or "" for the first, replace: make the
@@ -2320,7 +2527,8 @@ int __cdecl LuaOpenLevelEditor(lua_State* L) {
     auto Wide = [](const std::string& text) { return std::wstring(text.begin(), text.end()); };  // (ASCII: the menu keeps to it)
     auto Quoted = [&](const std::string& text) { return L"\"" + Wide(text) + L"\""; };
     const std::string mode = Text(1), name = Text(2);
-    const bool known = _stricmp(mode.c_str(), "ruin") == 0 || _stricmp(mode.c_str(), "infestation") == 0;
+    const bool known = _stricmp(mode.c_str(), "ruin") == 0 || _stricmp(mode.c_str(), "infestation") == 0 ||
+                       _stricmp(mode.c_str(), "mission") == 0;  // (mission: a custom mission's level, with a starter mission)
     // --dock: the editor docks this game in its Game panel.
     std::wstring arguments = L"--dock";
     if (known) arguments += L" --new-level " + Wide(mode);
@@ -2377,7 +2585,8 @@ int __cdecl LuaNewLevelCheck(lua_State* L) {
 // Lua: rfa_new_level_suggest(mode) -> a free file name for a new level of the mode: custom_ruin_01, custom_ruin_02...
 int __cdecl LuaNewLevelSuggest(lua_State* L) {
     const char* mode = rfa::game::lua_tolstring(L, 1, nullptr);
-    const std::string stem = (mode && _stricmp(mode, "infestation") == 0) ? "custom_infestation_" : "custom_ruin_";
+    const std::string stem = (mode && _stricmp(mode, "infestation") == 0) ? "custom_infestation_"
+                           : (mode && _stricmp(mode, "mission") == 0) ? "custom_mission_" : "custom_ruin_";
     std::string name = stem + "01";
     for (int n = 1; n < 100; ++n) {
         char number[4];
@@ -2567,6 +2776,8 @@ void __cdecl RegisterLuaFunctions(lua_State* L) {
     lua_register(L, "rfa_custom_missions_get", LuaCustomMissionsGet);
     lua_register(L, "rfa_custom_missions_choose", LuaCustomMissionsChoose);
     lua_register(L, "rfa_custom_mission_won", LuaCustomMissionWon);
+    lua_register(L, "rfa_custom_sector_next", LuaCustomSectorNext);
+    lua_register(L, "rfa_custom_screen_closed", LuaCustomScreenClosed);
     lua_register(L, "rfa_custom_missions_leave", LuaCustomMissionsLeave);
     lua_register(L, "rfa_custom_missions_accept", LuaCustomMissionsAccept);
     g_uiLua = L;

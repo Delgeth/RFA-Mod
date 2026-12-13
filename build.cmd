@@ -5,6 +5,9 @@ rem   build.cmd             into bin\, the copy you play
 rem   build.cmd <folder>    into another folder instead, such as a staging copy of bin\ that
 rem                         tools\stage.ps1 makes (stage\<name>\): its build leftovers go to
 rem                         build\stage-<name>\, so several builds can run at once.
+rem   build.cmd -native     only the launcher, loader and mods (C++)    (before a folder, if any)
+rem   build.cmd -editor     only the editor (C#)
+rem   build.cmd -all        everything again, changed or not (else only what changed is built)
 rem What the compilers say goes to build\build.log (shown if the build fails); a build into another
 rem folder keeps its own, build\stage-<name>\build.log, so two builds at once don't share one.
 rem
@@ -14,6 +17,16 @@ rem vcvarsall.bat can stop there too. vcvarsall runs in a cmd of its own, from t
 rem settings it makes are taken from there.
 setlocal
 set "HERE=%~dp0"
+rem What to build: -native, -editor (else both); -all builds again what hasn't changed too.
+set "DO_NATIVE=1"
+set "DO_EDITOR=1"
+set "ALL="
+if /i "%~1"=="-native" (set "DO_EDITOR=" & shift)
+if /i "%~1"=="-editor" (set "DO_NATIVE=" & shift)
+if /i "%~1"=="-all" (set "ALL=-All" & shift)
+if /i "%~1"=="-native" (set "DO_EDITOR=" & shift)
+if /i "%~1"=="-editor" (set "DO_NATIVE=" & shift)
+if /i "%~1"=="-all" (set "ALL=-All" & shift)
 set "STAGE=%~1"
 set "SHOWN=%~dp0bin"
 if not "%~1"=="" set "SHOWN=%~f1"
@@ -42,12 +55,18 @@ if not defined VCVARS (echo Visual Studio C++ tools not found: no vcvarsall.bat 
 echo vcvarsall: %VCVARS% >> "%LOG%"
 
 set "DRIVE="
+rem The letter the last build used is tried first: the editor's build leftovers keep the path they were made
+rem through, and with the same letter they are used again (an incremental build) instead of made afresh.
+set "LASTDRIVE="
+if exist "%LOGDIR%\drive.txt" set /p LASTDRIVE=<"%LOGDIR%\drive.txt"
+if defined LASTDRIVE if not exist %LASTDRIVE%\ (subst %LASTDRIVE% "%HERE:~0,-1%" >> "%LOG%" 2>&1 & if exist %LASTDRIVE%\build.cmd set "DRIVE=%LASTDRIVE%")
 rem Each free-looking letter is tried in turn, and the first one that really maps to this folder is kept.
 rem A letter can look free and still be refused ("Drive already SUBSTed": a build stopped before it let
 rem go, its folder has moved since, or another window made it), so a refusal just moves on to the next.
 for %%d in (R S T U V W X Y Z Q P O N M L K J I H G) do if not defined DRIVE if not exist %%d:\ (subst %%d: "%HERE:~0,-1%" >> "%LOG%" 2>&1 & if exist %%d:\build.cmd set "DRIVE=%%d:")
 if not defined DRIVE (echo No free drive letter to build through, see %LOG% & exit /b 1)
 if not exist %DRIVE%\build.cmd (echo Couldn't map %DRIVE% to the project folder & exit /b 1)
+> "%LOGDIR%\drive.txt" echo %DRIVE%
 set "ROOT=%DRIVE%\"
 set "OUT=%ROOT%bin"
 set "OBJ=%ROOT%build"
@@ -72,41 +91,76 @@ if not exist "%OUT%\mods" mkdir "%OUT%\mods"
 if not exist "%OBJ%" mkdir "%OBJ%"
 if not exist "%OUT%\rfa_mods.ini" copy /y "%ROOT%config\rfa_mods.ini" "%OUT%\rfa_mods.ini" >nul
 
-set CFLAGS=/nologo /std:c++17 /permissive- /O2 /MT /W3 /EHsc /DUNICODE /D_UNICODE /I"%ROOT%src\common"
+rem /MP: a target's source files compile at once, one per processor.
+set CFLAGS=/nologo /std:c++17 /permissive- /O2 /MT /W3 /EHsc /MP /DUNICODE /D_UNICODE /I"%ROOT%src\common"
+if not defined DO_NATIVE goto :native_done
 pushd "%OBJ%"
 
-echo Building the launcher, loader and mods ...
-cl %CFLAGS% "%ROOT%src\launcher\launcher.cpp" /Fe"%OUT%\RFAModLauncher.exe" /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib >> "%LOG%" 2>&1 || goto :fail
-rem Dear ImGui (src\third_party\imgui), for the in-game menus: the loader hosts it with its
-rem Direct3D 11 and Win32 backends; a mod with menus is built with its core files. NDEBUG leaves out
-rem its debug checks, which would stop the game with a dialog.
+rem Only what changed is built: a target is built again when its output is missing or older than any file
+rem of its sources' folder, src\common, ImGui's library (for those with menus), build.cmd or tools\stale.ps1
+rem (one PowerShell run asks for all of them; -all builds everything).
+rem Dear ImGui (src\third_party\imgui), for the in-game menus, is compiled once into imgui.lib (its core
+rem files; NDEBUG leaves out its debug checks, which would stop the game with a dialog), which each DLL with
+rem menus links: every DLL still has its own copy. The loader hosts it, with its Direct3D 11 and Win32 backends.
 set "IMGUI=%ROOT%src\third_party\imgui"
-set IMGUI_CORE="%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp"
-cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\loader\loader.cpp" "%ROOT%src\loader\menus.cpp" %IMGUI_CORE% "%IMGUI%\backends\imgui_impl_dx11.cpp" "%IMGUI%\backends\imgui_impl_win32.cpp" /Fe"%OUT%\rfa_loader.dll" /link /IMPLIB:rfa_loader.lib user32.lib >> "%LOG%" 2>&1 || goto :fail
+set "IMGUILIB=%OBJ%\imgui\imgui.lib"
+set "M=%ROOT%src\mods"
+set "C=%ROOT%src\common|%ROOT%build.cmd|%ROOT%tools\stale.ps1"
+set "STALE=%OBJ%\stale.txt"
+if exist "%STALE%" del "%STALE%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tools\stale.ps1" -List "%STALE%" %ALL% ^
+    "imgui|%IMGUILIB%|%IMGUI%|%ROOT%build.cmd" ^
+    "launcher|%OUT%\RFAModLauncher.exe|%ROOT%src\launcher|%C%" ^
+    "loader|%OUT%\rfa_loader.dll|%ROOT%src\loader|%IMGUI%\backends|%IMGUILIB%|%C%" ^
+    "rfa_qol|%OUT%\mods\rfa_qol.dll|%M%\rfa_qol|%IMGUILIB%|%C%" ^
+    "live_analysis_mcp|%OUT%\live_analysis_mcp.exe|%M%\rfa_qol\live_analysis_mcp.cpp|%C%" ^
+    "guerrilla_world|%OUT%\mods\guerrilla_world.dll|%M%\guerrilla_world|%C%" ^
+    "guerrilla_hud|%OUT%\mods\guerrilla_hud.dll|%M%\guerrilla_hud|%IMGUILIB%|%C%" ^
+    "guerrilla_vehicles|%OUT%\mods\guerrilla_vehicles.dll|%M%\guerrilla_vehicles|%IMGUILIB%|%C%" ^
+    "guerrilla_people|%OUT%\mods\guerrilla_people.dll|%M%\guerrilla_people|%C%" ^
+    "guerrilla_save|%OUT%\mods\guerrilla_save.dll|%M%\guerrilla_save|%C%" ^
+    "guerrilla_campaign|%OUT%\mods\guerrilla_campaign.dll|%M%\guerrilla_campaign|%C%" ^
+    "guerrilla_kiosks|%OUT%\mods\guerrilla_kiosks.dll|%M%\guerrilla_kiosks|%C%" ^
+    "guerrilla_voices|%OUT%\mods\guerrilla_voices.dll|%M%\guerrilla_voices|%C%" ^
+    "guerrilla_gear|%OUT%\mods\guerrilla_gear.dll|%M%\guerrilla_gear|%IMGUILIB%|%C%" >> "%LOG%" 2>&1
+rem If PowerShell couldn't tell, everything is built.
+if not exist "%STALE%" (echo imgui& echo launcher& echo loader& echo rfa_qol& echo live_analysis_mcp& echo guerrilla_world& echo guerrilla_hud& echo guerrilla_vehicles& echo guerrilla_people& echo guerrilla_save& echo guerrilla_campaign& echo guerrilla_kiosks& echo guerrilla_voices& echo guerrilla_gear) > "%STALE%"
+set "BUILT=0"
+for /f "usebackq delims=" %%t in ("%STALE%") do if not "%%t"=="" set /a BUILT+=1
+if "%BUILT%"=="0" (echo The launcher, loader and mods are up to date.) else (echo Building the launcher, loader and mods: %BUILT% to build ...)
+
+findstr /x /i /c:"imgui" "%STALE%" >nul 2>&1 && (
+    if not exist "%OBJ%\imgui" mkdir "%OBJ%\imgui"
+    cl %CFLAGS% /DNDEBUG /c "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp" /Fo"%OBJ%\imgui\\" >> "%LOG%" 2>&1 || goto :fail
+    lib /nologo /out:"%IMGUILIB%" "%OBJ%\imgui\imgui.obj" "%OBJ%\imgui\imgui_draw.obj" "%OBJ%\imgui\imgui_tables.obj" "%OBJ%\imgui\imgui_widgets.obj" >> "%LOG%" 2>&1 || goto :fail
+)
+findstr /x /i /c:"launcher" "%STALE%" >nul 2>&1 && (cl %CFLAGS% "%ROOT%src\launcher\launcher.cpp" /Fe"%OUT%\RFAModLauncher.exe" /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib >> "%LOG%" 2>&1 || goto :fail)
+findstr /x /i /c:"loader" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\loader\loader.cpp" "%ROOT%src\loader\menus.cpp" "%IMGUI%\backends\imgui_impl_dx11.cpp" "%IMGUI%\backends\imgui_impl_win32.cpp" "%IMGUILIB%" /Fe"%OUT%\rfa_loader.dll" /link /IMPLIB:rfa_loader.lib user32.lib >> "%LOG%" 2>&1 || goto :fail)
 rem rfa_qol.dll: the quality-of-life mods (borderless, console, fov, video_settings, spawner), one
 rem source file each, in one DLL. The loader skips their old DLLs if an older build left them in bin\mods.
-cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\mods\rfa_qol\*.cpp" %IMGUI_CORE% /Fe"%OUT%\mods\rfa_qol.dll" /link /IMPLIB:rfa_qol.lib user32.lib psapi.lib dbghelp.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"rfa_qol" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%M%\rfa_qol\*.cpp" "%IMGUILIB%" /Fe"%OUT%\mods\rfa_qol.dll" /link /IMPLIB:rfa_qol.lib user32.lib psapi.lib dbghelp.lib >> "%LOG%" 2>&1 || goto :fail)
 rem live_analysis_mcp.exe: standalone MCP server for live analysis
-cl %CFLAGS% "%ROOT%src\mods\rfa_qol\live_analysis_mcp.cpp" /Fe"%OUT%\live_analysis_mcp.exe" >> "%LOG%" 2>&1 || goto :fail
-cl %CFLAGS% /LD "%ROOT%src\mods\guerrilla_world\guerrilla_world.cpp" /Fe"%OUT%\mods\guerrilla_world.dll" /link /IMPLIB:guerrilla_world.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"live_analysis_mcp" "%STALE%" >nul 2>&1 && (cl %CFLAGS% "%M%\rfa_qol\live_analysis_mcp.cpp" /Fe"%OUT%\live_analysis_mcp.exe" >> "%LOG%" 2>&1 || goto :fail)
+findstr /x /i /c:"guerrilla_world" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /LD "%M%\guerrilla_world\guerrilla_world.cpp" /Fe"%OUT%\mods\guerrilla_world.dll" /link /IMPLIB:guerrilla_world.lib >> "%LOG%" 2>&1 || goto :fail)
 rem guerrilla_hud.dll: Guerrilla's HUD, and its keys' F7 window (ImGui).
-cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\mods\guerrilla_hud\*.cpp" %IMGUI_CORE% /Fe"%OUT%\mods\guerrilla_hud.dll" /link /IMPLIB:guerrilla_hud.lib user32.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"guerrilla_hud" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%M%\guerrilla_hud\*.cpp" "%IMGUILIB%" /Fe"%OUT%\mods\guerrilla_hud.dll" /link /IMPLIB:guerrilla_hud.lib user32.lib >> "%LOG%" 2>&1 || goto :fail)
 rem guerrilla_vehicles.dll: Guerrilla's vehicles, and the flyer controls' F7 menu item (ImGui).
-cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\mods\guerrilla_vehicles\*.cpp" %IMGUI_CORE% /Fe"%OUT%\mods\guerrilla_vehicles.dll" /link /IMPLIB:guerrilla_vehicles.lib user32.lib >> "%LOG%" 2>&1 || goto :fail
-cl %CFLAGS% /LD "%ROOT%src\mods\guerrilla_people\*.cpp" /Fe"%OUT%\mods\guerrilla_people.dll" /link /IMPLIB:guerrilla_people.lib >> "%LOG%" 2>&1 || goto :fail
-cl %CFLAGS% /LD "%ROOT%src\mods\guerrilla_save\guerrilla_save.cpp" /Fe"%OUT%\mods\guerrilla_save.dll" /link /IMPLIB:guerrilla_save.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"guerrilla_vehicles" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%M%\guerrilla_vehicles\*.cpp" "%IMGUILIB%" /Fe"%OUT%\mods\guerrilla_vehicles.dll" /link /IMPLIB:guerrilla_vehicles.lib user32.lib >> "%LOG%" 2>&1 || goto :fail)
+findstr /x /i /c:"guerrilla_people" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /LD "%M%\guerrilla_people\*.cpp" /Fe"%OUT%\mods\guerrilla_people.dll" /link /IMPLIB:guerrilla_people.lib >> "%LOG%" 2>&1 || goto :fail)
+findstr /x /i /c:"guerrilla_save" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /LD "%M%\guerrilla_save\guerrilla_save.cpp" /Fe"%OUT%\mods\guerrilla_save.dll" /link /IMPLIB:guerrilla_save.lib >> "%LOG%" 2>&1 || goto :fail)
 rem guerrilla_campaign.dll: Guerrilla's alert level (and, being made, the rest of its campaign's systems).
-cl %CFLAGS% /LD "%ROOT%src\mods\guerrilla_campaign\*.cpp" /Fe"%OUT%\mods\guerrilla_campaign.dll" /link /IMPLIB:guerrilla_campaign.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"guerrilla_campaign" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /LD "%M%\guerrilla_campaign\*.cpp" /Fe"%OUT%\mods\guerrilla_campaign.dll" /link /IMPLIB:guerrilla_campaign.lib >> "%LOG%" 2>&1 || goto :fail)
 rem guerrilla_kiosks.dll: Guerrilla's EDF news kiosks (their screens; the broadcast's voice and music next).
-cl %CFLAGS% /LD "%ROOT%src\mods\guerrilla_kiosks\*.cpp" /Fe"%OUT%\mods\guerrilla_kiosks.dll" /link /IMPLIB:guerrilla_kiosks.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"guerrilla_kiosks" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /LD "%M%\guerrilla_kiosks\*.cpp" /Fe"%OUT%\mods\guerrilla_kiosks.dll" /link /IMPLIB:guerrilla_kiosks.lib >> "%LOG%" 2>&1 || goto :fail)
 rem guerrilla_voices.dll: Guerrilla's NPC voices (personas, lines and their rules; an export to play a line on a person).
-cl %CFLAGS% /LD "%ROOT%src\mods\guerrilla_voices\*.cpp" /Fe"%OUT%\mods\guerrilla_voices.dll" /link /IMPLIB:guerrilla_voices.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"guerrilla_voices" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /LD "%M%\guerrilla_voices\*.cpp" /Fe"%OUT%\mods\guerrilla_voices.dll" /link /IMPLIB:guerrilla_voices.lib >> "%LOG%" 2>&1 || goto :fail)
 rem guerrilla_gear.dll: Guerrilla's weapons' room, hammer and movement, and its upgrades' F7 window (ImGui).
-cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\mods\guerrilla_gear\*.cpp" %IMGUI_CORE% /Fe"%OUT%\mods\guerrilla_gear.dll" /link /IMPLIB:guerrilla_gear.lib user32.lib >> "%LOG%" 2>&1 || goto :fail
+findstr /x /i /c:"guerrilla_gear" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%M%\guerrilla_gear\*.cpp" "%IMGUILIB%" /Fe"%OUT%\mods\guerrilla_gear.dll" /link /IMPLIB:guerrilla_gear.lib user32.lib >> "%LOG%" 2>&1 || goto :fail)
 rem guerrilla_hud's scripts, which editor\GuerrillaBuilder.exe packs with Guerrilla's HUD documents.
 xcopy /i /y /q "%ROOT%src\mods\guerrilla_hud\*.lua" "%OUT%\mods\guerrilla_hud" >nul || goto :fail
 
 popd
+:native_done
 rem overrides\ mirrors the game folder (one folder per archive), so copy the whole tree.
 xcopy /e /i /y /q "%ROOT%src\overrides" "%OUT%\overrides" >nul || goto :fail_unpopped
 rem console.ini is yours to edit: only copy the template if there is none yet.
@@ -117,8 +171,10 @@ if not exist "%OUT%\defaults" mkdir "%OUT%\defaults"
 copy /y "%ROOT%config\rfa_mods.ini" "%OUT%\defaults\rfa_mods.ini" >nul || goto :fail_unpopped
 copy /y "%ROOT%config\console.ini" "%OUT%\defaults\console.ini" >nul || goto :fail_unpopped
 
-rem The editor is C# and needs the .NET 10 SDK. Its build leftovers go to build\editor, made afresh
-rem each time (they keep the path they were made through, and the drive letter can change). The
+if not defined DO_EDITOR goto :done
+rem The editor is C# and needs the .NET 10 SDK. Its build leftovers go to build\editor. They keep the path
+rem they were made through, so they are made afresh only when the drive letter isn't the last build's (the
+rem letter is kept in build\editor\drive.txt); otherwise MSBuild builds only what changed. The
 rem DOTNET_* settings turn off the SDK's usage reporting and its first-run web certificate.
 set DOTNET_CLI_TELEMETRY_OPTOUT=1
 set DOTNET_NOLOGO=1
@@ -128,7 +184,12 @@ rem editor too and build it 32-bit, with 2 GB of memory: too little for big leve
 set Platform=
 where dotnet >nul 2>nul || (echo Skipping the editor: the .NET 10 SDK is not installed & goto :done)
 echo Building the editor ...
-if exist "%OBJ%\editor" rd /s /q "%OBJ%\editor"
+set "EDITORDRIVE="
+if exist "%OBJ%\editor\drive.txt" set /p EDITORDRIVE=<"%OBJ%\editor\drive.txt"
+if defined ALL set "EDITORDRIVE="
+if /i not "%EDITORDRIVE%"=="%DRIVE%" if exist "%OBJ%\editor" rd /s /q "%OBJ%\editor"
+if not exist "%OBJ%\editor" mkdir "%OBJ%\editor"
+> "%OBJ%\editor\drive.txt" echo %DRIVE%
 dotnet build "%ROOT%src\editor\RfaEditor\RfaEditor.csproj" -c Release -o "%OUT%\editor" --artifacts-path "%OBJ%\editor" -v q -nologo -nodeReuse:false >> "%LOG%" 2>&1 || goto :fail_unpopped
 rem GuerrillaBuilder.exe, next to the editor: makes Guerrilla's world, HUD, vehicles, weapons and people
 rem usable from your copy of Guerrilla. It took the place of four programs, whose files go from bin\editor.
