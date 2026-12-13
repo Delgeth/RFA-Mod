@@ -84,7 +84,7 @@ sealed partial class MissionBuilder
                         MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { q.GoalPosition = p.Position; where.Text = Where(q.GoalPosition); Done(); } })));
                     if (q.Orders == SquadOrders.Guard)
                     {
-                        detail.Children.Add(Labelled("Radius (m)", NumberBox(q.GoalRadius, r => { if (r < 2) return false; q.GoalRadius = r; return true; }, UpdateMarkers)));
+                        detail.Children.Add(Labelled("Radius (m)", SizeBox(q.GoalRadius, 2, 60, r => { if (r < 2) return false; q.GoalRadius = r; return true; }, UpdateMarkers)));
                         detail.Children.Add(Note("They hold the area and fight whatever comes into it (Defend, an area the game knows as a bounding box)."));
                     }
                     else
@@ -125,6 +125,9 @@ sealed partial class MissionBuilder
         knows.Click += (_, _) => { q.KnowsPlayer = knows.IsChecked == true; Done(); };
         into.Children.Add(knows);
         into.Children.Add(Note("Leash: how far they chase from where their orders keep them (Low stays close, High goes far; Default: none, a closet's High)."));
+        into.Children.Add(Labelled("Voice", Choice(q.Voice, PersonaNames(), v => q.Voice = v)));
+        into.Children.Add(Note("Voice: the persona they shout and talk with (sf_af_set_voice_persona); empty keeps the squad's own. " +
+                               "It's loaded with the mission (added to its personas)."));
     }
 
     /// <summary>An objective's spawn waves (Kill squads, Hold out): on or off, and each wave's trigger, points and delays.</summary>
@@ -209,12 +212,12 @@ sealed partial class MissionBuilder
             sizes.Children.Clear();
             if (!shape.Box)
             {
-                sizes.Children.Add(Labelled("Radius (m)", NumberBox(radius(), r => { if (r < leastRadius) return false; setRadius(r); return true; }, changed)));
+                sizes.Children.Add(Labelled("Radius (m)", SizeBox(radius(), leastRadius, MathF.Max(leastRadius * 4, 100), r => { if (r < leastRadius) return false; setRadius(r); return true; }, changed)));
                 return;
             }
-            sizes.Children.Add(Labelled("Width (m)", NumberBox(shape.Width, v => { if (v < 0.5f) return false; shape.Width = v; return true; }, changed)));
-            sizes.Children.Add(Labelled("Depth (m)", NumberBox(shape.Depth, v => { if (v < 0.5f) return false; shape.Depth = v; return true; }, changed)));
-            sizes.Children.Add(Labelled("Height (m)", NumberBox(shape.Height, v => { if (v < 1) return false; shape.Height = v; return true; }, changed)));
+            sizes.Children.Add(Labelled("Width (m)", SizeBox(shape.Width, 0.5f, 200, v => { if (v < 0.5f) return false; shape.Width = v; return true; }, changed)));
+            sizes.Children.Add(Labelled("Depth (m)", SizeBox(shape.Depth, 0.5f, 200, v => { if (v < 0.5f) return false; shape.Depth = v; return true; }, changed)));
+            sizes.Children.Add(Labelled("Height (m)", SizeBox(shape.Height, 1, 100, v => { if (v < 1) return false; shape.Height = v; return true; }, changed)));
             sizes.Children.Add(Labelled("Facing (degrees)", NumberBox(shape.Facing, v => { shape.Facing = v; return true; }, changed)));
             sizes.Children.Add(Note("Width across, depth along its facing; from a metre under its middle up to its height. Turn it in the view with the turn tool (E)."));
         }

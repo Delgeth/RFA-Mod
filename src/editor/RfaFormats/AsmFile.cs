@@ -26,6 +26,13 @@ public sealed class AsmFile
 
     public static AsmFile Read(byte[] data)
     {
+        // Cut short (read from a stale or broken archive): not an asset list, as anything else wrong with it.
+        try { return ReadAll(data); }
+        catch (EndOfStreamException) { throw new InvalidDataException("the asset list ends too soon"); }
+    }
+
+    static AsmFile ReadAll(byte[] data)
+    {
         var r = new BinaryReader(new MemoryStream(data));
         if (r.ReadUInt32() != Signature) throw new InvalidDataException("not an asset list (.asm_pc)");
         ushort version = r.ReadUInt16();

@@ -1194,12 +1194,20 @@ void* __cdecl FirstPackMission() {
 // made when there's none. While one of our missions is the level's (the game's preset, [0x12DF308], is its key),
 // only its own start nodes find it.
 DWORD g_customMissionKey = 0;
+int g_endInPlaceStage = 0;   // a mission of ours (not from a hub) complete and ending in place: 1 in the next update
+bool g_missionEndedInPlace = false;  // and ended: the level plays on with none (a load of it starts none again)
 inline const DWORD* const kMissionPresetKey = rfa::game::At<const DWORD*>(0x12DF308);
 // A mission of our pack (a row of its sp_levels): a hub's start nodes name them.
 bool IsOurPackMission(const char* name) {
     for (int i = 0, n = SpLevelCount(); i < n; ++i)
         if (const SpLevel* level = SpLevelAt(i); level && level->pack == kRfaPack && _stricmp(level->mission, name) == 0) return true;
     return false;
+}
+// Our pack's sp_levels row for a mission (its level), or null.
+const SpLevel* OurLevelRow(const char* mission) {
+    for (int i = 0, n = mission ? SpLevelCount() : 0; i < n; ++i)
+        if (const SpLevel* level = SpLevelAt(i); level && level->pack == kRfaPack && _stricmp(level->mission, mission) == 0) return level;
+    return nullptr;
 }
 void* __cdecl FindMissionForStartNode(const char* name) {
     if (g_customMissionKey && *kMissionPresetKey == g_customMissionKey && name && MissionNameKey(name) != g_customMissionKey && !IsOurPackMission(name)) {
@@ -1221,6 +1229,10 @@ bool IsHubName(const char* name);
 int __cdecl MissionForLevelLoad() {
     const int saved = SavedMission();
     if (saved != -1 || !g_customMissionKey || *kMissionPresetKey != g_customMissionKey || !g_customMissionName[0]) return saved;
+    if (g_missionEndedInPlace) {  // complete and played on (MissionEnd.Stay): the level again with none on
+        rfa::Log("Custom missions: %s is over; the level loads with no mission", g_customMissionName);
+        return -1;
+    }
     if (IsHubName(g_customMissionName)) {  // a hub: the level with no mission on (its givers, in the level, start them)
         rfa::Log("Custom missions: %s is a hub: no mission starts with the level", g_customMissionName);
         return -1;
@@ -1269,6 +1281,18 @@ void* __fastcall MakeSquadHook(BYTE* spawn, void* unused) {
 constexpr DWORD kMissionFailure = 0x94ECF0;
 constexpr size_t kMissionFailurePrologue = 6;  // push ebp / mov ebp,esp / sub esp,8
 constexpr char kMissionCompleteReason[] = "RFA_MISSION_COMPLETE";
+// A mission's choice of how it ends when complete (the editor's MissionEnd; MissionLayer.CompleteReasonFor):
+// RFA_MISSION_COMPLETE the screen above; RFA_MISSION_COMPLETE_STAY, as Guerrilla's, the mission ends where the player
+// is and the level plays on with none on; RFA_MISSION_COMPLETE><mission>, it ends so and that mission starts (in the
+// same level). Its script shows "Mission complete" on the HUD itself first.
+constexpr char kMissionCompleteStayReason[] = "RFA_MISSION_COMPLETE_STAY";
+constexpr char kMissionCompleteNextPrefix[] = "RFA_MISSION_COMPLETE>";
+// What the game's own success does for a mission, done here for ours (they end through sf_mf_mission_failure, so
+// 0x503950 never takes its success branch): 0x500FC0 (thiscall on the mission's record) marks it completed (record
+// +0xE8 |= 0x1D: bit 0 is what ec_mission_was_completed and the start nodes read) and gives its completion_achievement
+// (+0x34, 0x554F30); in the main campaign only, statistics. The game's success also chains Next_Mission through the
+// world's start nodes and the level loader, which ours don't have (and which reloaded the level and ran out of pool).
+inline const auto MarkMissionCompleted = rfa::game::At<void(__fastcall*)(void* record, void*)>(0x500FC0);
 // The editor's missions fail with these (MissionLayer: a time limit run out, the mission's area left too long); the
 // screen says MISSION FAILED with the line here. Another reason of ours shows as it is.
 struct FailedReason { const char* reason; const char* line; };
@@ -1365,6 +1389,17 @@ void __cdecl MissionUpdateHook() {
         rfa::Log("Custom missions: %s ended; back in the hub %s (active %d)", g_customMissionName, g_hubMission.c_str(), *kActiveMission);
         strncpy_s(g_customMissionName, g_hubMission.c_str(), _TRUNCATE);
     }
+    if (g_endInPlaceStage == 1) {  // as the hub's: the mission's layers go, the level stays; ours is still the level's
+        kMissionEndFlags[2] = 1;
+        if (*kActiveMission != -1) MissionCleanup();
+        kMissionEndFlags[0] = kMissionEndFlags[1] = kMissionEndFlags[2] = kMissionEndFlags[3] = 0;
+        MissionPlayerLock(false);
+        g_endInPlaceStage = 0;
+        g_missionEndedInPlace = true;
+        MissionPreset(g_customMissionKey);  // (0x501C10 cleared it: our start nodes and hooks still count the level ours)
+        rfa::Log("Custom missions: %s ended in place (active %d)%s", g_customMissionName, *kActiveMission,
+                 g_pendingMission >= 0 ? (", next: " + g_pendingName).c_str() : "; the level plays on");
+    }
     if (g_pendingMission >= 0 && *kActiveMission == -1 && *kRequestedMission == -1) {
         const int index = g_pendingMission;
         g_pendingMission = -1;
@@ -1374,6 +1409,7 @@ void __cdecl MissionUpdateHook() {
         g_customMissionWon.clear();
         g_customMissionFailed = false;
         g_customMissionFailLine.clear();
+        g_missionEndedInPlace = false;
         rfa::Log("Custom missions: starting %s (index %d)", g_customMissionName, index);
         RequestMission(index, -1, false);
     }
@@ -1428,20 +1464,51 @@ void __cdecl MissionFailureHook(void* call, void* owner, void* args) {
             OfferMission(reason + 1);
             return;
         }
+        const bool complete = reason && (_stricmp(reason, kMissionCompleteReason) == 0 || _stricmp(reason, kMissionCompleteStayReason) == 0
+                                         || _strnicmp(reason, kMissionCompleteNextPrefix, sizeof(kMissionCompleteNextPrefix) - 1) == 0);
+        if (complete && g_endInPlaceStage == 0 && g_hubEndStage == 0)
+            if (void* record = FindMission(g_customMissionName)) {
+                MarkMissionCompleted(record, nullptr);
+                rfa::Log("Custom missions: %s marked completed (its achievement, if any, given)", g_customMissionName);
+            }
         if (!g_hubMission.empty() && _stricmp(g_customMissionName, g_hubMission.c_str()) != 0) {  // played from a hub
             // Ended as the game's own "mission - success" does (0x504C00: [0x12E18C4] and [0x12E18C7] set): the
             // mission system ends it with no GAME OVER and no mission after it, and the hub's level goes on with
             // none on. (Its failure, or terminate 0x504B70, ends with "Mission Failed": GAME OVER in this mode.)
             if (g_hubEndStage != 0) return;  // ending already
-            rfa::Log("Custom missions: %s %s; back to the hub %s", g_customMissionName,
-                     reason && _stricmp(reason, kMissionCompleteReason) == 0 ? "complete" : "failed", g_hubMission.c_str());
+            rfa::Log("Custom missions: %s %s; back to the hub %s", g_customMissionName, complete ? "complete" : "failed", g_hubMission.c_str());
             g_hubEndStage = 1;
             return;
+        }
+        if (complete && _stricmp(reason, kMissionCompleteReason) != 0) {  // ending in place: on in the level, or the next
+            if (g_endInPlaceStage != 0) return;  // ending already
+            const char* next = _strnicmp(reason, kMissionCompleteNextPrefix, sizeof(kMissionCompleteNextPrefix) - 1) == 0
+                                   ? reason + sizeof(kMissionCompleteNextPrefix) - 1 : nullptr;
+            bool inPlace = true;
+            if (next) {
+                const SpLevel* from = OurLevelRow(g_customMissionName);
+                const SpLevel* to = OurLevelRow(next);
+                const int index = to ? MissionIndex(next) : -1;
+                if (!from || !to || index < 0 || _stricmp(from->level, to->level) != 0) {
+                    rfa::Log("Custom missions: %s's next mission %s isn't one of ours on its level (%s); the mission-over screen instead",
+                             g_customMissionName, next, to ? to->level : "not in the pack");
+                    inPlace = false;
+                    reason = kMissionCompleteReason;
+                } else {
+                    g_pendingMission = index;  // started once this one is gone (MissionUpdateHook)
+                    g_pendingName = to->mission;
+                }
+            }
+            if (inPlace) {
+                rfa::Log("Custom missions: %s complete; ending it in place%s", g_customMissionName, next ? ", then its next mission" : "");
+                g_endInPlaceStage = 1;
+                return;
+            }
         }
         ours = true;
         g_customMissionWon = g_customMissionName;
         for (char& c : g_customMissionWon) c = c == '_' ? ' ' : static_cast<char>(toupper(static_cast<unsigned char>(c)));
-        g_customMissionFailed = !(reason && _stricmp(reason, kMissionCompleteReason) == 0);
+        g_customMissionFailed = !complete;
         g_customMissionFailLine = g_customMissionWon;
         if (g_customMissionFailed) {
             g_customMissionFailLine = reason && reason[0] ? reason : "";
@@ -1512,6 +1579,8 @@ void __cdecl LoadSpLevel(SpLevel* level) {
     g_offeredMission.clear();
     g_offerToShow.clear();
     g_hubEndStage = 0;
+    g_endInPlaceStage = 0;
+    g_missionEndedInPlace = false;
     if (!g_hubMission.empty()) rfa::Log("Custom missions: %s is a hub: its givers' missions start from it and come back to it", level->mission);
     MissionPreset(key);
     SetLevelMissionPreset(kLevelLoader, nullptr, key);

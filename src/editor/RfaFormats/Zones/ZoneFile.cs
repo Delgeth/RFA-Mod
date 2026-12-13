@@ -168,6 +168,19 @@ public sealed class ZoneFile
     /// </summary>
     public const uint EditorOnlyHandles = 0xFFFE0000;
 
+    /// <summary>
+    /// Handles the editor gives a custom mission's own objects while a level is open (in the zone to be edited as objects,
+    /// but the mission's: never saved with the level, put into the mission's layers when its pack is built). A copy of one
+    /// is one too (<see cref="NewHandle(ZoneObject, IEnumerable{uint})"/> keeps the first two bytes).
+    /// </summary>
+    public const uint MissionObjectHandles = 0xFFFD0000;
+
+    /// <summary>An object from a block taken with <see cref="ZoneObject.ToBlock"/> (a mission's objects, kept outside any zone), not in any zone yet.</summary>
+    public static ZoneObject FromBlock(byte[] block) => new((byte[])block.Clone());
+
+    /// <summary>A handle for a new object of a class among the zone's own (not an editor-only one's or a mission object's first two bytes).</summary>
+    public uint NewLevelHandle(uint classHash, IEnumerable<uint> taken) => NewHandle(PrefixFor(classHash), taken);
+
     uint NewHandle(uint prefix, IEnumerable<uint> taken)
     {
         var used = objects.Select(o => o.Handle).Concat(taken).Where(h => (h & 0xFFFF0000) == prefix).Select(h => h & 0xFFFF).ToHashSet();
@@ -199,7 +212,7 @@ public sealed class ZoneFile
     uint PrefixFor(uint classHash)
     {
         uint? MostCommonPrefix(IEnumerable<ZoneObject> these) =>
-            these.Where(o => (o.Handle & 0xFFFF0000) != EditorOnlyHandles)
+            these.Where(o => (o.Handle & 0xFFFF0000) is not (EditorOnlyHandles or MissionObjectHandles))
                  .GroupBy(o => o.Handle & 0xFFFF0000).OrderByDescending(g => g.Count()).Select(g => (uint?)g.Key).FirstOrDefault();
         return MostCommonPrefix(objects.Where(o => o.ClassHash == classHash)) ?? MostCommonPrefix(objects)
                ?? throw new InvalidOperationException("the zone has no objects to take a handle's zone and layer from");

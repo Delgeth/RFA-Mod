@@ -110,18 +110,24 @@ public static class MissionPack
         var asm = new AsmFile();
         var missionFiles = new List<(string Name, byte[] Data)>();
         var containers = new List<(string Name, byte[] Data)>();
+        var layerFiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);  // each mission's layers' names (without .layer_pc)
         foreach (CustomMission m in missions)
         {
-            string layerFile = MissionLayer.LayerName(m, layers[m.Name]) + ".layer_pc";
-            byte[] layer = MissionLayer.Build(m, layers[m.Name]);
-            byte[] container = Packfile.CreateContainer([(layerFile, layer)]);
+            // Its layers (one a zone of the world it stands in), all in its container, as the campaign's missions'.
+            List<(string Name, byte[] Data)> built = MissionLayer.BuildLayers(m, layers[m.Name]);
+            byte[] container = Packfile.CreateContainer(built);
             Packfile packed = Packfile.FromBytes(m.Name + ".str2_pc", container);
             var entry = new AsmContainer { Name = m.Name, Type = 6, Flags = 128, DataOffset = (uint)packed.DataStart, CompressedSize = packed.CompressedDataSize };
-            entry.Sizes.Add(layer.Length);
-            entry.Primitives.Add(new AsmPrimitive { Name = layerFile, Type = 3, HeaderSize = layer.Length });
+            foreach (var (layerFile, layer) in built)
+            {
+                entry.Sizes.Add(layer.Length);
+                entry.Primitives.Add(new AsmPrimitive { Name = layerFile, Type = 3, HeaderSize = layer.Length });
+            }
             asm.Containers.Add(entry);
             containers.Add((m.Name + ".str2_pc", container));
-            said.Add($"{m.Name}: on {m.Level}, layer {layerFile} ({layer.Length:N0} bytes), {m.Objectives.Count} objective{(m.Objectives.Count == 1 ? "" : "s")}.");
+            layerFiles[m.Name] = built.Select(b => b.Name[..^".layer_pc".Length]).ToList();
+            said.Add($"{m.Name}: on {m.Level}, layer{(built.Count == 1 ? "" : "s")} {string.Join(", ", built.Select(b => $"{b.Name} ({b.Data.Length:N0} bytes)"))}, " +
+                     $"{m.Objectives.Count} objective{(m.Objectives.Count == 1 ? "" : "s")}" + (m.Objects.Count > 0 ? $", {m.Objects.Count} object{(m.Objects.Count == 1 ? "" : "s")} of its own." : "."));
         }
         foreach (MissionHub h in list.Hubs)
         {
@@ -163,7 +169,7 @@ public static class MissionPack
                 {
                     "sp_levels" => WithRows(table, rows.Select(SpLevelRow), replace: true),
                     "missions" => WithRows(table, rows.Select(MissionRow), replace: true),
-                    "rf4_layer_definition" => WithRows(table, rows.Select(m => LayerRow(m, layers[m.Name])), replace: true),
+                    "rf4_layer_definition" => WithRows(table, rows.Select(m => LayerRow(m, layerFiles.GetValueOrDefault(m.Name) ?? new List<string> { MissionLayer.LayerName(m, layers[m.Name]) })), replace: true),
                     "mission_objectives" => WithRows(table, missions.SelectMany(m => Enumerable.Range(0, m.Objectives.Count).Select(i => ObjectiveRow(m, i))), replace: false),
                     "text" => WithRows(table, strings.Select(s => TextRow(s.Tag)), replace: false),
                     "spawn_resource" => table,  // (below, once every squads table is known)
@@ -263,45 +269,77 @@ public static class MissionPack
 
         """;
 
-    static string MissionRow(CustomMission m) =>
-        $"""
-        	<mission>
-        		<Name>{m.Name}</Name>
-        		<description>{MissionLayer.DescriptionId(m)}</description>
-        		<resource_reservation>{SpawnResourceName(m)}</resource_reservation>
-        		<reward_salvage>0</reward_salvage>
-        		<crit_area_line>mis_agn_leave_warning_rfc</crit_area_line>
-        		<managed_layer_info>{m.Name}</managed_layer_info>
-        		<_Editor>
-        			<Category>Entries</Category>
-        			</_Editor>
-        		<crit_area_text>MISS_RETURN_TO_AREA</crit_area_text>
-        		<Player_Starts_in_Walker>False</Player_Starts_in_Walker>
-        		<Use_Flyer_Hud>False</Use_Flyer_Hud>
-        		<Loading_Screens>
-        			</Loading_Screens>
-        		<Salvage_Multiplier>1</Salvage_Multiplier>
-        		<Thumbnail>
-        			<Filename>ui_mission_01dlc.tga</Filename>
-        			</Thumbnail>
-        		<Checkpoints>{MissionLayer.CheckpointCount(m)}</Checkpoints>
-        		</mission>
+    /// <summary>
+    /// The mission's row of the pack's missions.xtbl: what the mod needs (its name, description, spawn resource, layer and
+    /// checkpoints) and the game's own fields as the mission's settings give them (<see cref="MissionSettings"/>), in the
+    /// order the campaign's rows have them; an empty field is left out.
+    /// </summary>
+    static string MissionRow(CustomMission m)
+    {
+        MissionSettings g = m.Game;
+        static string X(string text) => System.Security.SecurityElement.Escape(text.Trim()) ?? "";
+        var row = new StringBuilder();
+        void Line(string text) => row.Append("\t\t").Append(text).Append("\r\n");
+        void Field(string name, string value) { if (value.Trim().Length > 0) Line($"<{name}>{X(value)}</{name}>"); }
+        bool walker = g.StartsInWalker ?? (m.StartVehicle is { Kind: VehicleKind.Vehicle } v && v.Type.Contains("Walker", StringComparison.OrdinalIgnoreCase));
+        row.Append("\t<mission>\r\n");
+        Field("Name", m.Name);
+        Field("description", MissionLayer.DescriptionId(m));
+        Field("reward_salvage", "0");  // (the mission's script gives its salvage: it ends as the mod's missions do)
+        Field("crit_area_line", g.CritAreaLine.Trim().Length > 0 ? g.CritAreaLine : "mis_agn_leave_warning_rfc");
+        Line("<_Editor>");
+        Line("\t<Category>Entries</Category>");
+        Line("\t</_Editor>");
+        Field("resource_reservation", SpawnResourceName(m));
+        Field("managed_layer_info", m.Name);
+        Field("Next_Mission", g.NextMission);
+        Field("Ambient_Audio_Bank_Name", g.AmbientBank);
+        Field("crit_area_text", g.CritAreaText.Trim().Length > 0 ? g.CritAreaText : "MISS_RETURN_TO_AREA");
+        Field("music_mode_name", g.Music);
+        var personas = m.PersonasUsed();
+        if (personas.Count > 0)
+        {
+            Line("<Persona_List>");
+            foreach (string p in personas) Line($"\t<Persona>\r\n\t\t\t\t<Name>{X(p)}</Name>\r\n\t\t\t\t</Persona>");
+            Line("\t</Persona_List>");
+        }
+        var cutscenes = g.StartingCutscenes.Select(c => c.Trim()).Where(c => c.Length > 0).ToList();
+        if (cutscenes.Count > 0)
+        {
+            Line("<Starting_Cutscenes>");
+            foreach (string c in cutscenes) Line($"\t<Cutscene>\r\n\t\t\t\t<Filename>\r\n\t\t\t\t\t<Filename>{X(c)}</Filename>\r\n\t\t\t\t\t</Filename>\r\n\t\t\t\t</Cutscene>");
+            Line("\t</Starting_Cutscenes>");
+        }
+        Field("Player_Starts_in_Walker", walker ? "True" : "False");
+        Line("<Loading_Screens>");
+        var screens = g.LoadingScreens.Where(l => l.Name.Trim().Length > 0).ToList();
+        for (int i = 0; i < screens.Count; i++)
+        {
+            bool primary = screens[i].Primary || (i == 0 && !screens.Any(l => l.Primary));
+            Line($"\t<Screen>\r\n\t\t\t\t<Name>{X(screens[i].Name)}</Name>\r\n\t\t\t\t<Primary>{(primary ? "True" : "False")}</Primary>\r\n\t\t\t\t</Screen>");
+        }
+        Line("\t</Loading_Screens>");
+        Field("Use_Flyer_Hud", g.FlyerHud ? "True" : "False");
+        Field("Salvage_Multiplier", g.SalvageMultiplier.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
+        Field("completion_achievement", g.Achievement);
+        if (g.CompletionCutscene.Trim().Length > 0)
+            Line($"<completion_cutscene>\r\n\t\t\t<Filename>{X(g.CompletionCutscene)}</Filename>\r\n\t\t\t</completion_cutscene>");
+        if (g.RestartCheckpoint != 0) Field("Restart_Checkpoint", g.RestartCheckpoint.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Line($"<Thumbnail>\r\n\t\t\t<Filename>{X(g.Thumbnail.Trim().Length > 0 ? g.Thumbnail : "ui_mission_01dlc.tga")}</Filename>\r\n\t\t\t</Thumbnail>");
+        Field("Checkpoints", MissionLayer.CheckpointCount(m).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        row.Append("\t\t</mission>\r\n\r\n");
+        return row.ToString();
+    }
 
-        """;
-
-    static string LayerRow(CustomMission m, int layer) =>
-        $"""
-        	<managed_layer_info>
-        		<Name>{m.Name}</Name>
-        		<managed_layer_list>
-        			<managed_layer_name>{MissionLayer.LayerName(m, layer)}</managed_layer_name>
-        			</managed_layer_list>
-        		<_Editor>
-        			<Category>Entries</Category>
-        			</_Editor>
-        		</managed_layer_info>
-
-        """;
+    /// <summary>The mission's row of the layer definitions: its name, and its layers (one a zone it stands in).</summary>
+    static string LayerRow(CustomMission m, IReadOnlyList<string> layerNames)
+    {
+        var row = new StringBuilder();
+        row.Append($"\t<managed_layer_info>\r\n\t\t<Name>{m.Name}</Name>\r\n\t\t<managed_layer_list>\r\n");
+        foreach (string name in layerNames) row.Append($"\t\t\t<managed_layer_name>{name}</managed_layer_name>\r\n");
+        row.Append("\t\t\t</managed_layer_list>\r\n\t\t<_Editor>\r\n\t\t\t<Category>Entries</Category>\r\n\t\t\t</_Editor>\r\n\t\t</managed_layer_info>\r\n\r\n");
+        return row.ToString();
+    }
 
     static string ObjectiveRow(CustomMission m, int index) =>
         $"""

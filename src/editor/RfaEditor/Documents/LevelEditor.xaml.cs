@@ -313,10 +313,11 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     /// <summary>What an object is called in the outliner: the model it places, or its most telling text, or its number.</summary>
     static string Label(ZoneObject obj)
     {
+        string mark = IsMissionObject(obj) ? "[mission] " : "";  // (a custom mission's own: see LevelEditor.Missions.cs)
         foreach (string name in new[] { "chunk_name", "script_name", "name", "mission_name", "Props", "vehicle_type", "item_type", "spawn_set" })
             if (obj.Property(name) is { Type: ZoneProperty.TextType } text && text.Text.Length > 0)
-                return text.Text;
-        return $"#{obj.Index} (handle {obj.Handle:X8})";
+                return mark + text.Text;
+        return $"{mark}#{obj.Index} (handle {obj.Handle:X8})";
     }
 
     /// <summary>An object of this zone named in a logic handler's script: its class and outliner label; null if it isn't here.</summary>
@@ -1476,6 +1477,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         undo.Push(change);
         redo.Clear();
         MarkUnsaved();
+        missionBuilder?.MissionObjectsMayHaveChanged();  // (a mission's own objects changed: its missions unsaved)
         UpdateUndoButtons();
         LinksChanged();  // a property naming another object may have changed, or the object moved
         KeepSpawnResourcesStocked();  // a spawn node added, or its squad, vehicle set or exo changed
@@ -1526,6 +1528,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         if (selected != null && (change.Object == selected || change.Others?.Contains(selected) == true)) ShowProperties();
         ShowSelection();
         MarkUnsaved();
+        missionBuilder?.MissionObjectsMayHaveChanged();
         UpdateUndoButtons();
         context.Log(change.Object != null ? $"{done}: {change.What.ToLowerInvariant()} {Label(change.Object)}" : $"{done}: {change.What.ToLowerInvariant()}");
     }
@@ -2648,7 +2651,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
             return false;
         }
         // Objects with a model outside the zone's square: the game drops them (and what's attached to them).
-        var outside = zone.Objects.Where(o => o.Property("chunk_name") != null && !IsGeometry(o) && AddedOrMoved(o) && !InZone(o.Placement.Position)).ToList();
+        var outside = zone.Objects.Where(o => o.Property("chunk_name") != null && !IsGeometry(o) && !IsMissionObject(o) && AddedOrMoved(o) && !InZone(o.Placement.Position)).ToList();
         if (outside.Count > 0 &&
             MessageBox.Show($"{outside.Count} object(s) with a model are outside this zone, where the game drops them when the level loads " +
                             "(\"Mover is physically located outside its zone\"), with what is attached to them:\n\n" +
@@ -2687,6 +2690,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
             message += BringRigAnimations();
             byte[] bytes = ZoneBytesWithoutGeometry();  // (the level geometry goes into the stitch list: SaveGeometry)
             message += "Saved: " + string.Join("; ", Copies().Select(p => Put(p.Archive, p.Container, bytes))) + ".";
+            message += SavePersistentCopies();
             message += SaveGeometry();
             if (SculptChanged) message += " " + SaveSculpt() + MoveWhatStandsOnGround();
             message += SaveFoliage();

@@ -40,6 +40,17 @@ namespace RfaFormats.Missions;
 public static class MissionLayer
 {
     public const string CompleteReason = "RFA_MISSION_COMPLETE";
+    /// <summary>Complete and playing on in the level (MissionEnd.Stay); complete and on to a mission (MissionEnd.Next: this, then its name).</summary>
+    public const string CompleteStayReason = "RFA_MISSION_COMPLETE_STAY", CompleteNextReason = "RFA_MISSION_COMPLETE>";
+    /// <summary>The HUD's "Mission complete" line (with its salvage) for a mission that doesn't end on the mission-over screen.</summary>
+    public static string CompleteId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_COMPLETE";
+    /// <summary>Why the mission's script ends it when complete (the loader reads it): CompleteReason, or a Stay / Next one.</summary>
+    public static string CompleteReasonFor(CustomMission m) => m.Game.WhenComplete switch
+    {
+        MissionEnd.Stay => CompleteStayReason,
+        MissionEnd.Next when m.Game.NextMission.Trim().Length > 0 => CompleteNextReason + m.Game.NextMission.Trim(),
+        _ => CompleteReason,
+    };
     public const string FailedTimeReason = "RFA_FAILED_TIME";
     public const string FailedAreaReason = "RFA_FAILED_AREA";
     public const string FailedAllyReason = "RFA_FAILED_ALLY";
@@ -77,6 +88,8 @@ public static class MissionLayer
         }
         if (m.Objectives.Any(o => o.TimeLimit > 0 && !o.Timed)) yield return (TimeLimitId(m), "Time left");
         if (m.AreaOn) yield return (LeaveAreaId(m), "Return to the mission area");
+        if (CompleteReasonFor(m) != CompleteReason)
+            yield return (CompleteId(m), m.RewardSalvage > 0 ? $"Mission complete: {m.RewardSalvage} salvage" : "Mission complete");
         for (int i = 0; i < m.Objectives.Count; i++)
             if (m.Objectives[i].Briefing.Trim().Length > 0) yield return (BriefingId(m, i), m.Objectives[i].Briefing.Trim());
         for (int i = 0; i < m.Objectives.Count; i++)
@@ -88,7 +101,8 @@ public static class MissionLayer
         for (int i = 0; i < m.Objectives.Count; i++)
             for (int e = 0; e < m.Objectives[i].Events.Count; e++)
                 for (int a = 0; a < m.Objectives[i].Events[e].Actions.Count; a++)
-                    if (m.Objectives[i].Events[e].Actions[a] is { Kind: EventActionKind.Message } message)
+                    if (m.Objectives[i].Events[e].Actions[a] is { Kind: EventActionKind.Message or EventActionKind.Radio } message
+                        && message.Text.Trim().Length > 0)
                         yield return (EventMessageId(m, i, e, a), message.Text.Trim());
     }
 
@@ -125,6 +139,7 @@ public static class MissionLayer
         public readonly Dictionary<MissionEvent, ZoneObject> EventTriggers = [];             // events on reaching an area
         public readonly Dictionary<EventAction, ZoneObject> ActionPlaces = [];               // a dummy where an action happens
         public readonly Dictionary<EventAction, List<ZoneObject>> ActionNodes = [];          // reinforcements' spawn nodes
+        public readonly Dictionary<EventAction, ZoneObject> Conversations = [];              // conversations' object_prepared_audio
         public readonly List<ZoneObject> Allies = [];                                        // friendly squads' nodes
         public readonly List<(VehiclePlacement Vehicle, ZoneObject Node)> Vehicles = [];     // its vehicles', exos' and turrets' nodes
         public ZoneObject? Wave;                                                             // its object_spawn_wave (Waves)
@@ -175,8 +190,16 @@ public static class MissionLayer
         _ => Test("ec_gem_vehicle_destroyed", Obj(node)),
     };
 
-    /// <summary>The layer's zone file.</summary>
-    public static byte[] Build(CustomMission mission, int layer)
+    /// <summary>The layer's zone file (the mission's first; see <see cref="BuildLayers"/> for all of them).</summary>
+    public static byte[] Build(CustomMission mission, int layer) => BuildLayers(mission, layer)[0].Data;
+
+    /// <summary>
+    /// The mission's layer files (name with .layer_pc, zone file): the level's zone's first, then, on the world map, one for
+    /// each other zone its objects stand in (as the campaign's missions have one layer per zone they use: Mission_04 six).
+    /// An object goes with its zone by where the topmost object it hangs under stands, so what is attached stays together;
+    /// its handle's first byte is that zone's (column × 16 + row), as the campaign's layers' are.
+    /// </summary>
+    public static List<(string Name, byte[] Data)> BuildLayers(CustomMission mission, int layer)
     {
         if (layer is < 129 or > 255) throw new ArgumentOutOfRangeException(nameof(layer), "a mission layer's number is 129 to 255");
         var zone = ZoneFile.Create(0, 0, relationTable: false);
@@ -315,8 +338,28 @@ public static class MissionLayer
                         EffectStreamer(zone, NewHandle(), action.AtPosition, action.Name.Trim());
                     if (action.Kind == EventActionKind.Reinforcements)
                         parts[i].ActionNodes[action] = action.Squads.Select(q => SquadSpawn(q, parts[i])).ToList();
+                    // A conversation is played from an object_prepared_audio naming it (voice_conversations.xtbl), as the
+                    // campaign's: where the action says, or at the start.
+                    if (action.Kind == EventActionKind.Conversation && action.Name.Trim().Length > 0)
+                    {
+                        Vector3 plays = action.AtPosition == Vector3.Zero ? start : action.AtPosition;
+                        parts[i].Conversations[action] = Add(zone, "object_prepared_audio", NewHandle(), plays, 0.5f,
+                                                             [Place(plays, 0), Text("audio_file", action.Name.Trim())]);
+                    }
                 }
             }
+
+        // The mission's own objects (placed in the level editor), each a copy with a handle of the layer's, attached to nothing.
+        foreach (byte[] block in mission.Objects)
+        {
+            ZoneObject own;
+            try { own = ZoneFile.Copy(ZoneFile.FromBlock(block), NewHandle()); }
+            catch (System.IO.InvalidDataException) { continue; }
+            zone.Insert(zone.Objects.Count, own);
+        }
+
+        // Objects standing in other zones of the world: their handles made those zones' (for their layers, below).
+        var homes = HomeZones(mission, zone);
 
         // The script, on a dummy at the start
         ZoneObject owner = Add(zone, "object_dummy", NewHandle(), start, 0.5f, [Text("dummy_type", "None"), Place(start, 0)]);
@@ -330,7 +373,82 @@ public static class MissionLayer
         ]);
         handler.Flags = 1;
         zone.Attach(handler, owner);
-        return zone.ToBytes();
+        return SplitByZone(mission, layer, zone, homes);
+    }
+
+    /// <summary>A world zone's column and row from its name (world_08_03); null for a level of its own.</summary>
+    static (int Column, int Row)? WorldZone(string level) =>
+        System.Text.RegularExpressions.Regex.Match(level, @"^world_(\d\d)_(\d\d)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) is { Success: true } m
+            ? (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value)) : null;
+
+    /// <summary>The world zone a point is in (256 m squares: column ⌊x / 256⌋ + 8, row 7 − ⌊z / 256⌋), as its handle byte; null off the map.</summary>
+    static byte? ZoneByteAt(Vector3 p)
+    {
+        int column = (int)MathF.Floor(p.X / 256) + 8, row = 7 - (int)MathF.Floor(p.Z / 256);
+        return column is >= 0 and < 16 && row is >= 0 and < 16 ? (byte)(column * 16 + row) : null;
+    }
+
+    /// <summary>
+    /// On the world map, each object's zone (by its topmost parent's place) where it isn't the level's: its handle, its
+    /// attachments and the handles naming it (patrol_start, obj_links) made that zone's. Done before the script is made
+    /// (it names objects by their handles). Returns the zone of each object moved.
+    /// </summary>
+    static Dictionary<ZoneObject, byte> HomeZones(CustomMission mission, ZoneFile zone)
+    {
+        var homes = new Dictionary<ZoneObject, byte>();
+        if (WorldZone(mission.Level) is not { } own) return homes;
+        byte level = (byte)(own.Column * 16 + own.Row);
+        var byHandle = zone.Objects.ToDictionary(o => o.Handle);
+        var renamed = new Dictionary<uint, uint>();
+        foreach (ZoneObject o in zone.Objects)
+        {
+            ZoneObject top = o;
+            for (int depth = 0; depth < 16 && top.Parent != ZoneObject.None && byHandle.TryGetValue(top.Parent, out ZoneObject? up); depth++) top = up;
+            if (ZoneByteAt(top.Placement.Position) is not byte home || home == level) continue;
+            homes[o] = home;
+            renamed[o.Handle] = ((uint)home << 24) | (o.Handle & 0x00FFFFFF);
+        }
+        if (renamed.Count == 0) return homes;
+        uint Renamed(uint h) => renamed.TryGetValue(h, out uint to) ? to : h;
+        foreach (ZoneObject o in zone.Objects)
+        {
+            o.Handle = Renamed(o.Handle);
+            o.Parent = Renamed(o.Parent);
+            o.Sibling = Renamed(o.Sibling);
+            o.Child = Renamed(o.Child);
+            if (o.Property("patrol_start") is { Size: 4 } start) start.SetValue(BitConverter.GetBytes(Renamed(BitConverter.ToUInt32(start.Value))));
+            if (o.Property("obj_links") is { } links && links.Size % 4 == 0 && links.Size > 0)
+            {
+                byte[] value = links.Value;
+                for (int k = 0; k < value.Length; k += 4) BitConverter.TryWriteBytes(value.AsSpan(k), Renamed(BitConverter.ToUInt32(value, k)));
+                links.SetValue(value);
+            }
+        }
+        return homes;
+    }
+
+    /// <summary>The layer zone as files: the level's own zone's, then one for each other zone objects were moved to (<see cref="HomeZones"/>).</summary>
+    static List<(string Name, byte[] Data)> SplitByZone(CustomMission mission, int layer, ZoneFile zone, Dictionary<ZoneObject, byte> homes)
+    {
+        var files = new List<(string Name, byte[] Data)>();
+        foreach (var group in homes.GroupBy(h => h.Value).OrderBy(g => g.Key))
+        {
+            var other = ZoneFile.Create(0, 0, relationTable: false);
+            List<ZoneObject> moving = zone.Objects.Where(o => homes.ContainsKey(o) && homes[o] == group.Key).ToList();
+            foreach (ZoneObject o in moving)
+            {
+                ZoneObject copy = ZoneFile.Copy(o, o.Handle);
+                copy.Parent = o.Parent;
+                copy.Sibling = o.Sibling;
+                copy.Child = o.Child;
+                copy.Flags = o.Flags;
+                other.Insert(other.Objects.Count, copy);
+            }
+            zone.Remove(moving);
+            files.Add((LayerName($"world_{group.Key >> 4:00}_{group.Key & 0xF:00}", group.Key, layer) + ".layer_pc", other.ToBytes()));
+        }
+        files.Insert(0, (LayerName(mission, layer) + ".layer_pc", zone.ToBytes()));
+        return files;
     }
 
     internal static ZoneObject Add(ZoneFile zone, string cls, uint handle, Vector3 at, float half, IReadOnlyList<NewProperty> properties) =>
@@ -612,8 +730,22 @@ public static class MissionLayer
         }
         LogicState done = machine.AddState("Done");
         done.OnEnter.Add(Act("sf_of_remove_all_highlights"));
-        done.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(HubCompleteId)));  // (played from a hub: shown as it comes back)
-        done.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(CompleteReason)));
+        string completeReason = CompleteReasonFor(mission);
+        if (completeReason == CompleteReason)  // the mission-over screen (or, played from a hub, back to it)
+        {
+            done.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(HubCompleteId)));  // (played from a hub: shown as it comes back)
+            done.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(CompleteReason)));
+        }
+        else
+        {
+            // As Guerrilla's: "Mission complete" (and its salvage) on the HUD a while, then the loader ends the mission
+            // in place: the level plays on with none on, or the next mission starts in it.
+            done.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(CompleteId(mission))));
+            LogicState ended = machine.AddState("Ended");
+            Edge(done, ended, Test("ec_always_true"), 5);
+            ended.OnEnter.Add(Act("sf_hf_remove_help_message"));
+            ended.OnEnter.Add(Act("sf_mf_mission_failure", LogicValue.OfText(completeReason)));
+        }
         // From a hub the mission starts with the screen faded out (the hub ended with the mission's terminate) and the
         // giver's "press X" line up: both put right.
         start.OnEnter.Add(Act("sf_hud_fade_in", LogicValue.OfNumber(1)));
@@ -981,6 +1113,9 @@ public static class MissionLayer
             yield break;
         }
         (SquadPlacement squad, ZoneObject? target) = known;
+        // Their voice first (as the campaign's scripts set a squad's persona before its lines).
+        if (squad.Voice.Trim().Length > 0)
+            yield return Act("sf_af_set_voice_persona", Obj(node), LogicValue.OfText(squad.Voice.Trim()));
         switch (squad.Orders)
         {
             case SquadOrders.Default:
@@ -1104,7 +1239,41 @@ public static class MissionLayer
                     break;
             }
         }
-        if (messageSeconds > 0)
+
+        // Radio lines and conversations, one after another: each waits for the one before to be over (its persona
+        // quiet, or its conversation finished; a line of text alone, its seconds), or gives up after a while.
+        var spoken = Enumerable.Range(0, ev.Actions.Count).Where(a => ev.Actions[a].Spoken
+            && (ev.Actions[a].Kind == EventActionKind.Radio || p.Conversations.ContainsKey(ev.Actions[a]))).ToList();
+        if (spoken.Count > 0)
+        {
+            LogicState before = fire;
+            EventAction? last = null;
+            for (int k = 0; k < spoken.Count; k++)
+            {
+                int a = spoken[k];
+                EventAction action = ev.Actions[a];
+                LogicState say = machine.AddState($"Say{k + 1}");
+                if (last != null) LeaveSpoken(before, say, last);
+                else Edge(before, say, Test("ec_always_true"));
+                if (last is { Kind: EventActionKind.Radio } && last.Text.Trim().Length > 0) say.OnEnter.Add(Act("sf_hf_remove_help_message"));
+                if (action.Kind == EventActionKind.Radio)
+                {
+                    if (action.Name.Trim().Length > 0)
+                        say.OnEnter.Add(Act("sf_audio_play_persona_line", LogicValue.OfText(action.Persona.Trim()), LogicValue.OfText(action.Name.Trim())));
+                    if (action.Text.Trim().Length > 0)
+                        say.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(EventMessageId(mission, objective, index, a))));
+                }
+                else say.OnEnter.Add(Act("sf_audio_play_conversation", Obj(p.Conversations[action])));
+                before = say;
+                last = action;
+            }
+            LogicState said = machine.AddState("Said");
+            LeaveSpoken(before, said, last!);
+            if (last is { Kind: EventActionKind.Radio } && last.Text.Trim().Length > 0 || messageSeconds > 0)
+                said.OnEnter.Add(Act("sf_hf_remove_help_message"));
+            Edge(said, over, Test("ec_always_true"));
+        }
+        else if (messageSeconds > 0)
         {
             LogicState clear = machine.AddState("Clear");
             clear.OnEnter.Add(Act("sf_hf_remove_help_message"));
@@ -1116,6 +1285,21 @@ public static class MissionLayer
         foreach (LogicState st in machine.States) { st.X = x; st.Y = 80; x += 170; }
         machine.SetFirstState(0);
         return machine;
+
+        // From a spoken action's state to the next once it's over, or after its seconds and 20 more at the latest.
+        void LeaveSpoken(LogicState at, LogicState next, EventAction done)
+        {
+            if (done.Kind == EventActionKind.Conversation)
+                Edge(at, next, Test("ec_is_conversation_finished", Obj(p.Conversations[done])), 1);
+            else if (done.Name.Trim().Length > 0)
+                Edge(at, next, Not(Test("ec_is_2d_persona_active", LogicValue.OfText(done.Persona.Trim()))), 1);
+            else
+            {
+                Edge(at, next, Test("ec_always_true"), Math.Max(1, done.Seconds));
+                return;
+            }
+            Edge(at, next, Test("ec_always_true"), Math.Max(1, done.Seconds) + 20);
+        }
     }
 
     /// <summary>

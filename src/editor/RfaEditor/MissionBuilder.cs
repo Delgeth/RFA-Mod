@@ -11,6 +11,9 @@ namespace RfaEditor;
 /// <summary>What the mission builder asks of the level it was opened from.</summary>
 interface IMissionLevel
 {
+    /// <summary>The pack was written (build\dlc07): what the editor kept of its old archives is let go.</summary>
+    void MissionPackWritten();
+
     /// <summary>The level's name for the pack: its zone's (world_08_03, or an editor level's own).</summary>
     string MissionLevelName { get; }
 
@@ -54,6 +57,24 @@ interface IMissionLevel
     /// none is within about 50 m); null if the level has no nav mesh.
     /// </summary>
     (Vector3 Point, float Distance)? MissionNavNearest(Vector3 at);
+
+    /// <summary>Puts missions' own objects (blocks) into the open zone as mission objects; their handles there, in order.</summary>
+    IReadOnlyList<uint> MissionPutObjects(IReadOnlyList<byte[]> blocks);
+
+    /// <summary>Every mission object in the open zone as it is now: its handle and block.</summary>
+    IReadOnlyList<(uint Handle, byte[] Block)> MissionObjectsNow();
+
+    /// <summary>Takes mission objects out of the open zone (a deleted mission's).</summary>
+    void MissionRemoveObjects(IReadOnlyCollection<uint> handles);
+
+    /// <summary>The picked object's handle if it is a mission object.</summary>
+    uint? MissionPickedObjectHandle { get; }
+
+    /// <summary>Picks an object in the view (and looks at it).</summary>
+    void MissionSelectObject(uint handle);
+
+    /// <summary>Makes the picked level object a mission object (<paramref name="take"/>), or the picked mission object the level's again; why not, or null.</summary>
+    string? MissionTakeOrGivePicked(bool take);
 }
 
 enum MissionMarkerKind { Start, Squad, Closet, Area, Target, MissionArea, StartArea, Respawn, Removed, EventArea, EventPlace, Giver, StartNode, Ally, Vehicle, PathPoint, Goal, NodeRing }
@@ -138,6 +159,7 @@ sealed partial class MissionBuilder : UserControl
     public bool ConfirmLeave()
     {
         level.ShowMissionMarkers([]);
+        MissionObjectsMayHaveChanged();
         if (!changed) return true;
         MessageBoxResult answer = MessageBox.Show(Host, "Save the custom missions before closing the level?", "Missions", MessageBoxButton.YesNoCancel);
         if (answer == MessageBoxResult.Cancel) return false;
@@ -218,6 +240,7 @@ sealed partial class MissionBuilder : UserControl
         int others = list.Missions.Count(m => !OnThisLevel(m));
         status.Text = others > 0 ? $"{others} mission{(others == 1 ? "" : "s")} on other levels (open a level to see its own). Build pack writes all of them." : "Missions are saved in " + missionsPath;
         FillMissionList(null);
+        LoadObjects();
     }
 
     bool OnThisLevel(CustomMission m) => m.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase);
@@ -299,7 +322,9 @@ sealed partial class MissionBuilder : UserControl
             return;
         }
         if (mission == null) return;
-        if (MessageBox.Show(Host, $"Delete the mission {mission.MenuName}?", "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        if (MessageBox.Show(Host, $"Delete the mission {mission.MenuName}?" + (OwnedHandles(mission).Count > 0 ? $" Its {OwnedHandles(mission).Count} object(s) of its own go with it." : ""),
+                            "Missions", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        level.MissionRemoveObjects(OwnedHandles(mission));
         list.Missions.Remove(mission);
         Changed();
         FillMissionList(null);
@@ -309,6 +334,7 @@ sealed partial class MissionBuilder : UserControl
     {
         try
         {
+            SyncObjects();
             foreach (CustomMission m in list.Missions.Where(OnThisLevel)) m.HandleZone = level.MissionHandleZone;
             foreach (MissionHub h in list.Hubs.Where(h => h.Level.Equals(level.MissionLevelName, StringComparison.OrdinalIgnoreCase))) h.HandleZone = level.MissionHandleZone;
             list.Save(missionsPath);
@@ -351,7 +377,9 @@ sealed partial class MissionBuilder : UserControl
         {
             string? squads = baseSquads();
             string? vehicleGroups = level.MissionGameTable("spawn_group_vehicle.xtbl");
-            List<string> said = await Task.Run(() => MissionPack.Build(gameFolder, root, list, squads, vehicleGroups));
+            List<string> said;
+            try { said = await Task.Run(() => MissionPack.Build(gameFolder, root, list, squads, vehicleGroups)); }
+            finally { level.MissionPackWritten(); }  // (even half written, the old directories no longer fit the files)
             foreach (string line in said) level.MissionLog("Missions: " + line);
             status.Text = said.Count > 0 ? said[^1] : "Built.";
         }
@@ -431,6 +459,58 @@ sealed partial class MissionBuilder : UserControl
             box.Text = value.ToString("0.#", CultureInfo.InvariantCulture);
         };
         return box;
+    }
+
+    /// <summary>
+    /// A size in metres (a radius, a box's sides): a slider from <paramref name="least"/> to <paramref name="most"/>
+    /// (further if the value is past it) beside its number, both changing it as they move (in half metres on the slider).
+    /// </summary>
+    FrameworkElement SizeBox(float value, float least, float most, Func<float, bool> take, Action? after = null)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        var slider = new Slider
+        {
+            Minimum = least, Maximum = Math.Max(most, value), Value = Math.Clamp(value, least, Math.Max(most, value)),
+            Width = 170, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0),
+            SmallChange = 0.5, LargeChange = Math.Max(1, (most - least) / 10),
+        };
+        var box = new TextBox { Text = value.ToString("0.#", CultureInfo.InvariantCulture), Width = 60, VerticalAlignment = VerticalAlignment.Center };
+        bool quiet = false, dragging = false, owed = false;
+        void Take(float v, bool fromSlider)
+        {
+            if (v == value || !take(v)) { box.Text = value.ToString("0.#", CultureInfo.InvariantCulture); return; }
+            value = v;
+            Changed();  // (the view's markers follow at once)
+            // Lists and the like once the slider is let go: refreshed mid-drag, they could build the panel again under it.
+            if (dragging) owed = true;
+            else after?.Invoke();
+            quiet = true;
+            box.Text = v.ToString("0.#", CultureInfo.InvariantCulture);
+            if (!fromSlider)
+            {
+                if (v > slider.Maximum) slider.Maximum = v;
+                slider.Value = Math.Clamp(v, slider.Minimum, slider.Maximum);
+            }
+            quiet = false;
+        }
+        slider.ValueChanged += (_, e) => { if (!quiet) Take(MathF.Round((float)e.NewValue * 2) / 2, true); };
+        slider.AddHandler(System.Windows.Controls.Primitives.Thumb.DragStartedEvent,
+            new System.Windows.Controls.Primitives.DragStartedEventHandler((_, _) => dragging = true));
+        slider.AddHandler(System.Windows.Controls.Primitives.Thumb.DragCompletedEvent,
+            new System.Windows.Controls.Primitives.DragCompletedEventHandler((_, _) =>
+            {
+                dragging = false;
+                if (owed) { owed = false; after?.Invoke(); }
+            }));
+        box.LostFocus += (_, _) =>
+        {
+            if (ParseNumber(box.Text) is float v) Take(v, false);
+            else box.Text = value.ToString("0.#", CultureInfo.InvariantCulture);
+        };
+        box.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter && ParseNumber(box.Text) is float v) Take(v, false); };
+        row.Children.Add(slider);
+        row.Children.Add(box);
+        return row;
     }
 
     void ShowDetails()
@@ -521,6 +601,7 @@ sealed partial class MissionBuilder : UserControl
             MakeButton("At the player start", (_, _) => { m.AreaPosition = m.StartPosition; areaWhere.Text = Where(m.AreaPosition); Changed(); })));
         areaPart.Children.Add(Note("Out of the sphere, the HUD counts down; the mission is failed unless the player comes back in time."));
         missionPanel.Children.Add(areaPart);
+        ObjectsEditor(missionPanel, m);
 
         // The player at the start
         playerPanel.Children.Add(Heading("Weapons, tier and reward"));
@@ -632,15 +713,19 @@ sealed partial class MissionBuilder : UserControl
         objectivesPanel.Children.Add(listSide);
         objectivesPanel.Children.Add(objectivePart);
 
+        var gamePanel = new StackPanel();
+        GameSettingsEditor(gamePanel, m);
         Sectioned(missionPanel);
         Sectioned(playerPanel);
+        Sectioned(gamePanel);
         var tabs = new TabControl { Background = Brushes.Transparent };
         TabItem Tab(string title, UIElement content) =>
             new() { Header = title, Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(6) } };
         tabs.Items.Add(Tab("Mission", missionPanel));
         tabs.Items.Add(Tab("Player", playerPanel));
         tabs.Items.Add(Tab("Objectives", objectivesPanel));
-        tabs.SelectedIndex = Math.Clamp(missionTab, 0, 2);
+        tabs.Items.Add(Tab("Game settings", gamePanel));
+        tabs.SelectedIndex = Math.Clamp(missionTab, 0, 3);
         tabs.SelectionChanged += (_, e) => { if (e.Source == tabs) missionTab = tabs.SelectedIndex; };
         tabs.Margin = new Thickness(12, 0, 0, 0);
         detailsHost.Content = tabs;
@@ -1230,6 +1315,8 @@ sealed partial class MissionBuilder : UserControl
         EventActionKind.Teleport => "Move the player",
         EventActionKind.RemoveObjects => "Remove objects",
         EventActionKind.Music => "Music",
+        EventActionKind.Radio => "Radio line",
+        EventActionKind.Conversation => "Conversation",
         _ => kind.ToString(),
     };
 
@@ -1482,6 +1569,12 @@ sealed partial class MissionBuilder : UserControl
             case EventActionKind.Music:
                 part.Children.Add(Note("A trigger of the game's music system, such as the campaign's scripts use."));
                 break;
+            case EventActionKind.Radio:
+                RadioEditor(part, a, refresh);
+                break;
+            case EventActionKind.Conversation:
+                ConversationEditor(part, a, refresh);
+                break;
         }
     }
 
@@ -1606,7 +1699,7 @@ sealed partial class MissionBuilder : UserControl
         part.Children.Add(Buttons(
             MakeButton("Where the view points", (_, _) => { g.AtPosition = Grounded(level.MissionAimPoint()); where.Text = Where(g.AtPosition); Changed(); refresh(); }),
             MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { g.AtPosition = p.Position; where.Text = Where(g.AtPosition); Changed(); refresh(); } })));
-        part.Children.Add(Labelled("Talking distance (m)", NumberBox(g.Radius, r => { if (r < 1) return false; g.Radius = r; return true; })));
+        part.Children.Add(Labelled("Talking distance (m)", SizeBox(g.Radius, 1, 20, r => { if (r < 1) return false; g.Radius = r; return true; })));
         var prompt = new TextBox { Text = g.Prompt };
         prompt.LostFocus += (_, _) => { if (prompt.Text != g.Prompt) { g.Prompt = prompt.Text; Changed(); } };
         part.Children.Add(Labelled("\"Press\" line", prompt));

@@ -579,6 +579,20 @@ public sealed class Workspace
         return true;
     }
 
+    /// <summary>
+    /// Forget the archives in a folder of the game (relative, such as build\dlc07\pc\cache) after something else wrote
+    /// them: their kept directories would read the new files at the old places ("Unable to read beyond the end of the
+    /// stream" on the next save, its asset lists among them).
+    /// </summary>
+    public void ArchivesRewritten(string folder)
+    {
+        string prefix = folder.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        foreach (string archive in archives.Keys.Where(a => a.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+            archives.Remove(archive);
+        assetLists = null;
+        Changed();
+    }
+
     /// <summary>Forget what is in overrides\, so it is looked at again (after files there changed).</summary>
     public void RefreshOverrides() => Changed();
 

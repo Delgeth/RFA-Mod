@@ -250,7 +250,7 @@ public partial class LevelEditor
     }
 
     /// <summary>Objects the game has as objects of its own (level geometry pieces are parts of one mesh there).</summary>
-    static bool LiveKind(ZoneObject obj) => !IsGeometry(obj) && !IsBarrier(obj);
+    static bool LiveKind(ZoneObject obj) => !IsGeometry(obj) && !IsBarrier(obj) && !IsMissionObject(obj);
 
     /// <summary>Spawn nodes the game's link puts their squad, vehicle or exo down from as soon as they are made (see rfa_qol's console.cpp).</summary>
     static readonly HashSet<uint> SpawnsLive =

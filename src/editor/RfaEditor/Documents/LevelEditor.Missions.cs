@@ -48,19 +48,21 @@ public partial class LevelEditor : IMissionLevel
     string IMissionLevel.MissionLevelName => CustomMission.LevelOf(zoneName);
 
     byte IMissionLevel.MissionHandleZone =>
-        zone.Objects.Where(o => (o.Handle & 0xFFFF0000) != ZoneFile.EditorOnlyHandles && o.Handle != ZoneObject.None)
+        zone.Objects.Where(o => (o.Handle & 0xFFFF0000) is not (ZoneFile.EditorOnlyHandles or ZoneFile.MissionObjectHandles) && o.Handle != ZoneObject.None)
             .GroupBy(o => (byte)(o.Handle >> 24)).OrderByDescending(g => g.Count()).Select(g => g.Key).FirstOrDefault();
 
     Vector3 IMissionLevel.MissionAimPoint() => PointAhead();
 
     (uint Handle, uint Number, string Label, Vector3 Position, string Class)? IMissionLevel.MissionPickedObject()
     {
-        if (selected == null || !zone.Objects.Contains(selected) || (selected.Handle & 0xFFFF0000) == ZoneFile.EditorOnlyHandles) return null;
+        if (selected == null || !zone.Objects.Contains(selected) || (selected.Handle & 0xFFFF0000) is ZoneFile.EditorOnlyHandles or ZoneFile.MissionObjectHandles) return null;
         string label = Label(selected);
         return (selected.Handle, selected.Number, $"{names.Class(selected.ClassHash)} {(label.StartsWith('#') ? "" : label)}".Trim(), selected.Placement.Position, names.Class(selected.ClassHash));
     }
 
     void IMissionLevel.MissionLog(string line) => context.Log(line);
+
+    void IMissionLevel.MissionPackWritten() => context.Workspace.ArchivesRewritten(System.IO.Path.Combine("build", "dlc07"));
 
     IReadOnlyList<string> IMissionLevel.MissionChoices(string function, int parameter, string parameterName) =>
         context.Assets.ScriptTextChoices(function, parameter, parameterName);
@@ -88,6 +90,98 @@ public partial class LevelEditor : IMissionLevel
     }
 
     byte[]? IMissionLevel.MissionReadFile(string fileName) => context.Assets.ReadAnywhere(fileName);
+
+    // ---- A mission's own objects: zone objects in the open zone with handles 0xFFFD.... (ZoneFile.MissionObjectHandles),
+    // edited as any object (the Add list, the handles, the inspector, the controller, magnets, copies, undo), never saved
+    // with the level (see ZoneBytesWithoutGeometry) and never sent to the game live; the builder keeps them with their
+    // missions (CustomMission.Objects) and Build pack puts them into the missions' layers.
+    static bool IsMissionObject(ZoneObject obj) => (obj.Handle & 0xFFFF0000) == ZoneFile.MissionObjectHandles;
+
+    uint NextMissionHandle()
+    {
+        uint most = zone.Objects.Where(IsMissionObject).Select(o => o.Handle & 0xFFFF).DefaultIfEmpty(0u).Max();
+        if (most >= 0xFFFE) throw new InvalidOperationException("no handles are left for missions' objects");
+        return ZoneFile.MissionObjectHandles | (most + 1);
+    }
+
+    IReadOnlyList<uint> IMissionLevel.MissionPutObjects(IReadOnlyList<byte[]> blocks)
+    {
+        var handles = new List<uint>();
+        foreach (byte[] block in blocks)
+        {
+            ZoneObject obj;
+            try { obj = ZoneFile.Copy(ZoneFile.FromBlock(block), NextMissionHandle()); }
+            catch (Exception ex) when (ex is System.IO.InvalidDataException or InvalidOperationException or ArgumentException)
+            {
+                context.Log($"Missions: an object of a mission couldn't be read ({ex.Message}); left out.");
+                continue;
+            }
+            zone.Insert(zone.Objects.Count, obj);
+            scene?.Add(obj);
+            handles.Add(obj.Handle);
+        }
+        if (handles.Count > 0) ObjectsChanged();
+        return handles;
+    }
+
+    IReadOnlyList<(uint Handle, byte[] Block)> IMissionLevel.MissionObjectsNow() =>
+        zone.Objects.Where(IsMissionObject).Select(o => (o.Handle, o.ToBlock())).ToList();
+
+    void IMissionLevel.MissionRemoveObjects(IReadOnlyCollection<uint> handles)
+    {
+        var going = zone.Objects.Where(o => IsMissionObject(o) && handles.Contains(o.Handle)).ToList();
+        if (going.Count == 0) return;
+        if (selected != null && going.Contains(selected)) Select(null, focus: false);
+        zone.Remove(going);
+        foreach (ZoneObject o in going) scene?.Remove(o);
+        ObjectsChanged();
+    }
+
+    uint? IMissionLevel.MissionPickedObjectHandle => selected != null && IsMissionObject(selected) ? selected.Handle : null;
+
+    void IMissionLevel.MissionSelectObject(uint handle)
+    {
+        if (zone.Objects.FirstOrDefault(o => o.Handle == handle) is { } obj) { PickInOutliner(obj); FocusOnSelected(); }
+    }
+
+    /// <summary>The picked object of the level made a mission's (a copy with a mission object's handle in its place, attached to nothing), or back; one step to undo.</summary>
+    string? IMissionLevel.MissionTakeOrGivePicked(bool take)
+    {
+        if (selected == null || !Editable(selected)) return "Pick an object of this level first.";
+        if (IsGeometry(selected) || IsBarrier(selected) || (selected.Handle & 0xFFFF0000) == ZoneFile.EditorOnlyHandles)
+            return "Level geometry and invisible walls can't be a mission's.";
+        if (take == IsMissionObject(selected)) return take ? "It is a mission's already." : "It isn't a mission's.";
+        if (!take && !context.Assets.IndexReady) return "The editor is still reading the game's files (for a handle no other file uses). Try again in a few seconds.";
+        ZoneObject original = selected;
+        int at = original.Index;
+        ZoneObject copy;
+        try { copy = ZoneFile.Copy(original, take ? NextMissionHandle() : zone.NewLevelHandle(original.ClassHash, TakenHandles())); }
+        catch (InvalidOperationException ex) { return ex.Message; }
+        RemovedObjects removedOriginal = zone.Remove(original);
+        scene?.Remove(original);
+        zone.Insert(Math.Min(at, zone.Objects.Count), copy);
+        scene?.Add(copy);
+        RemovedObjects? removedCopy = null;
+        Record(new Change(copy, take ? "Make the mission's" : "Give back to the level",
+            Undo: () =>
+            {
+                removedCopy = zone.Remove(copy);
+                scene?.Remove(copy);
+                zone.PutBack(removedOriginal);
+                scene?.Add(original);
+            },
+            Redo: () =>
+            {
+                removedOriginal = zone.Remove(original);
+                scene?.Remove(original);
+                if (removedCopy != null) zone.PutBack(removedCopy);
+                scene?.Add(copy);
+            },
+            AddsOrRemoves: true));
+        ObjectsChanged();
+        PickInOutliner(copy);
+        return null;
+    }
 
     // ---- The level's nav mesh, for where squads are put: the game puts a squad's people on the navigation mesh (its people
     // layer), so a node off it (on a roof, in the air, where the aim missed) has them spawn at the nearest walkable spot,

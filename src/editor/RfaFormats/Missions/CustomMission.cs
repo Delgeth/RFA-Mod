@@ -62,6 +62,15 @@ public sealed class CustomMission
     /// <summary>Salvage given when it's complete (sf_pf_give_salvage).</summary>
     public int RewardSalvage { get; set; }
 
+    /// <summary>The game's own fields for the mission (its missions.xtbl row): music, ambience, personas, cutscenes, screens and the rest.</summary>
+    public MissionSettings Game { get; set; } = new();
+
+    /// <summary>
+    /// The mission's own objects (zone objects placed in the level editor: barricades, crates, lights, effects, chunks...),
+    /// each as a zone object's block (ZoneObject.ToBlock). They are there only while the mission is on: built into its layers.
+    /// </summary>
+    public List<byte[]> Objects { get; set; } = [];
+
     [JsonIgnore] public Vector3 StartPosition { get => Vec(Start); set => Start = Arr(value); }
 
     /// <summary>The menu's name for it: the name in capitals, _ as spaces (as the loader shows it).</summary>
@@ -101,12 +110,34 @@ public sealed class CustomMission
         if (Weapons.Any(w => w.Trim().Length == 0)) return "a weapon given at the start has no name";
         if (StartVehicle is { } v && v.Problem() is { } vp) return $"the vehicle the player starts in: {vp}";
         if (StartVehicle is { Kind: VehicleKind.Turret }) return "the player can't start in a turret (start them at it instead)";
+        if (Game.Problem() is { } settings) return $"its game settings: {settings}";
         for (int i = 0; i < Objectives.Count; i++)
             if (Objectives[i].Problem() is { } problem) return $"objective {i + 1}: {problem}";
         int patrols = Objectives.SelectMany(o => o.Squads.Concat(o.Allies).Concat(o.Events.SelectMany(e => e.Actions.SelectMany(a => a.Squads))))
                                 .Count(q => q.Orders == SquadOrders.Patrol);
         if (patrols > SquadPlacement.MostPatrols) return $"{patrols} patrolling squads: the game holds at most {SquadPlacement.MostPatrols} patrols at once";
         return null;
+    }
+
+    /// <summary>
+    /// Every persona the mission speaks with: its Persona_List, the radio lines' and the squads' voices
+    /// (the game plays only personas loaded with the mission).
+    /// </summary>
+    public List<string> PersonasUsed()
+    {
+        var all = new List<string>();
+        void Add(string p) { p = p.Trim(); if (p.Length > 0 && !all.Contains(p, StringComparer.OrdinalIgnoreCase)) all.Add(p); }
+        foreach (var p in Game.Personas) Add(p);
+        foreach (var o in Objectives)
+        {
+            foreach (var a in o.Events.SelectMany(e => e.Actions))
+            {
+                if (a.Kind == EventActionKind.Radio && a.Name.Trim().Length > 0) Add(a.Persona);
+                foreach (var q in a.Squads) Add(q.Voice);
+            }
+            foreach (var q in o.Squads.Concat(o.Allies)) Add(q.Voice);
+        }
+        return all;
     }
 
     public static Vector3 Vec(float[]? a) => a is { Length: 3 } ? new Vector3(a[0], a[1], a[2]) : Vector3.Zero;
@@ -398,6 +429,10 @@ public enum EventActionKind
     RemoveObjects,
     /// <summary>A music trigger (the game's music system).</summary>
     Music,
+    /// <summary>A voice line over the radio (sf_audio_play_persona_line: a persona and its line), with text on screen; the next spoken action waits for it.</summary>
+    Radio,
+    /// <summary>A conversation (voice_conversations.xtbl) played (object_prepared_audio, sf_audio_play_conversation); the next spoken action waits for it.</summary>
+    Conversation,
 }
 
 /// <summary>A scripted event: when it happens, and what happens then (each event happens once).</summary>
@@ -452,6 +487,11 @@ public sealed class EventAction
     public float Seconds { get; set; } = 5;
     public List<SquadPlacement> Squads { get; set; } = [];
     public List<LevelObject> Objects { get; set; } = [];
+    /// <summary>Radio: who says it (audio_personas.xtbl Audio_Persona).</summary>
+    public string Persona { get; set; } = "";
+
+    /// <summary>Whether it's a radio line or a conversation: spoken actions of an event play one after another.</summary>
+    [JsonIgnore] public bool Spoken => Kind is EventActionKind.Radio or EventActionKind.Conversation;
 
     [JsonIgnore] public Vector3 AtPosition { get => CustomMission.Vec(At); set => At = CustomMission.Arr(value); }
 
@@ -471,6 +511,8 @@ public sealed class EventAction
         EventActionKind.Teleport => "the player moved",
         EventActionKind.RemoveObjects => $"{Objects.Count} object{(Objects.Count == 1 ? "" : "s")} removed",
         EventActionKind.Music => $"music {Name}",
+        EventActionKind.Radio => Name.Trim().Length > 0 ? $"{Persona}: {Name}" : $"radio \"{Text}\"",
+        EventActionKind.Conversation => $"conversation {Name}",
         _ => Kind.ToString(),
     };
 
@@ -484,6 +526,9 @@ public sealed class EventAction
         EventActionKind.Message when Text.Trim().Length == 0 => "its message is empty",
         EventActionKind.RemoveObjects when Objects.Count == 0 => "it removes nothing",
         EventActionKind.CameraShake when Intensity is < 0 or > 1 => "its shake's intensity isn't 0 to 1",
+        EventActionKind.Radio when Name.Trim().Length == 0 && Text.Trim().Length == 0 => "its radio line has no voice line or text",
+        EventActionKind.Radio when Name.Trim().Length > 0 && Persona.Trim().Length == 0 => "its radio line has no persona to say it",
+        EventActionKind.Conversation when Name.Trim().Length == 0 => "its conversation has no name",
         _ => null,
     };
 }
@@ -528,6 +573,8 @@ public sealed class SquadPlacement
     public string Leash { get; set; } = "";
     /// <summary>They know where the player is from the start (force_player_knowledge).</summary>
     public bool KnowsPlayer { get; set; }
+    /// <summary>The persona they speak with (sf_af_set_voice_persona), or "" for the squad's own.</summary>
+    public string Voice { get; set; } = "";
 
     [JsonIgnore] public Vector3 GoalPosition { get => CustomMission.Vec(Goal); set => Goal = CustomMission.Arr(value); }
     [JsonIgnore] public IReadOnlyList<Vector3> PathPoints => Path.Select(CustomMission.Vec).ToList();
@@ -808,4 +855,72 @@ public sealed class CustomMissionList
         }
         return numbers;
     }
+}
+
+/// <summary>
+/// A custom mission's fields in the game's missions.xtbl row, as the campaign's rows have them (each named after its field):
+/// what the game loads for it and shows around it. Empty text leaves a field out.
+/// </summary>
+public sealed class MissionSettings
+{
+    /// <summary>music_mode_name (game_music_modes.xtbl Music_Mode): the music bank loaded with the mission ("Mission 4").</summary>
+    public string Music { get; set; } = "";
+    /// <summary>Ambient_Audio_Bank_Name (audio_banks.xtbl): its ambient sounds ("AMB_Mission04").</summary>
+    public string AmbientBank { get; set; } = "";
+    /// <summary>Persona_List (audio_personas.xtbl): the voices loaded with it, for voice lines and radio (the game tracks at most a few).</summary>
+    public List<string> Personas { get; set; } = [];
+    /// <summary>Starting_Cutscenes: videos (.bik) played as it starts.</summary>
+    public List<string> StartingCutscenes { get; set; } = [];
+    /// <summary>completion_cutscene: a video (.bik) played when it is complete.</summary>
+    public string CompletionCutscene { get; set; } = "";
+    /// <summary>completion_achievement (achievements.xtbl).</summary>
+    public string Achievement { get; set; } = "";
+    /// <summary>Next_Mission (missions.xtbl): the mission after it.</summary>
+    public string NextMission { get; set; } = "";
+    /// <summary>What happens when it's complete: the mission-over screen and the menu, play on in the level, or the next mission.</summary>
+    public MissionEnd WhenComplete { get; set; } = MissionEnd.Menu;
+    /// <summary>Player_Starts_in_Walker: the walker's sounds loaded at the start; null: when the player starts in a vehicle.</summary>
+    public bool? StartsInWalker { get; set; }
+    /// <summary>Use_Flyer_Hud: the flyer's HUD loaded.</summary>
+    public bool FlyerHud { get; set; }
+    /// <summary>Loading_Screens (loading_screen.xtbl): the screens shown while it loads, one of them first (Primary).</summary>
+    public List<LoadingScreen> LoadingScreens { get; set; } = [];
+    /// <summary>Thumbnail: the picture for save games (a .tga).</summary>
+    public string Thumbnail { get; set; } = "ui_mission_01dlc.tga";
+    /// <summary>Salvage_Multiplier: salvage picked up is worth this much.</summary>
+    public float SalvageMultiplier { get; set; } = 1;
+    /// <summary>Restart_Checkpoint: where a restart starts (-1 the start; 0 none set).</summary>
+    public int RestartCheckpoint { get; set; }
+    /// <summary>crit_area_line: the voice line when the player leaves the game's critical area.</summary>
+    public string CritAreaLine { get; set; } = "mis_agn_leave_warning_rfc";
+    /// <summary>crit_area_text: the string shown then.</summary>
+    public string CritAreaText { get; set; } = "MISS_RETURN_TO_AREA";
+
+    public static readonly string[] CritAreaLines = ["mis_agn_leave_warning_rfc", "mis_agn_leave_warning_driver", "mis_agn_leave_warning_tech", "mis_agn_leave_warning_vasha"];
+
+    public string? Problem() =>
+        SalvageMultiplier < 0 ? "its salvage multiplier is under 0"
+        : RestartCheckpoint < -1 ? "its restart checkpoint is under -1"
+        : StartingCutscenes.Any(c => !c.Trim().EndsWith(".bik", StringComparison.OrdinalIgnoreCase)) ? "a starting cutscene isn't a .bik video"
+        : CompletionCutscene.Trim().Length > 0 && !CompletionCutscene.Trim().EndsWith(".bik", StringComparison.OrdinalIgnoreCase) ? "its completion cutscene isn't a .bik video"
+        : LoadingScreens.Any(l => l.Name.Trim().Length == 0) ? "a loading screen has no name"
+        : WhenComplete == MissionEnd.Next && NextMission.Trim().Length == 0 ? "it goes on to the next mission when complete, but has no next mission"
+        : null;
+}
+
+/// <summary>How a mission ends when it's complete (the loader does it; the game marks it completed and gives its achievement either way).</summary>
+public enum MissionEnd
+{
+    /// <summary>MISSION COMPLETE on the mission-over screen, then the main menu.</summary>
+    Menu,
+    /// <summary>As Guerrilla's: "Mission complete" on the HUD, and the level plays on with no mission.</summary>
+    Stay,
+    /// <summary>"Mission complete" on the HUD, then the next mission (Next_Mission) starts in the same level.</summary>
+    Next,
+}
+
+public sealed class LoadingScreen
+{
+    public string Name { get; set; } = "";
+    public bool Primary { get; set; }
 }

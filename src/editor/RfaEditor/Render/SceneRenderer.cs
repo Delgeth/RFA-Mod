@@ -438,7 +438,8 @@ sealed class SceneRenderer : IDisposable
         drawn = 0;
         // Solid things first, then see-through ones over them without hiding what is behind them.
         bool SeeThrough(DrawItem item) =>
-            GameMaterial.Of(item.Front ?? item.Back)?.SeeThrough == true || (item.Front ?? item.Back) is DiffuseMaterial { Brush.Opacity: < 1 };
+            GameMaterial.Of(item.Front ?? item.Back)?.SeeThrough == true || (item.Front ?? item.Back) is DiffuseMaterial { Brush.Opacity: < 1 }
+            || (item.Front ?? item.Back) is MaterialGroup group && Look(group).Colour.W < 1;
         foreach (DrawItem item in items.Where(i => !SeeThrough(i)).Concat(items.Where(SeeThrough)))
         {
             if (Mesh(item.Mesh) is not GpuMesh mesh) continue;
@@ -566,6 +567,9 @@ sealed class SceneRenderer : IDisposable
             else if (part is EmissiveMaterial { Brush: SolidColorBrush glow })
                 emissive = ColourOf(glow.Color);
         }
+        // Glow alone (the editor's helpers: light cones, camera views, invisible walls: a clear diffuse under a
+        // see-through glow): as see-through as its glow, as WPF draws it, not invisible.
+        if (colour.W <= 0 && emissive.W > 0) colour = new Vector4(0, 0, 0, emissive.W);
         return (colour, emissive, picture);
     }
 
