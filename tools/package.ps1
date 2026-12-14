@@ -12,7 +12,10 @@
 #   powershell -ExecutionPolicy Bypass -File tools\package.ps1 -NoEditor   leave the editor out
 #   powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Version v0.1.0-beta
 #       a release: the zip is named after the version, and version.txt says which commit it is
-param([switch]$Build, [switch]$NoEditor, [string]$Version)
+#   powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Runtime    RFA-Mod Runtime, for players of custom
+#       levels: the launcher, the loader, the game launcher's msimg32.dll, the menus and RfaLevels.exe, no mods or
+#       editor (dist\RFA-Mod-Runtime\)
+param([switch]$Build, [switch]$NoEditor, [switch]$Runtime, [string]$Version)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $bin = Join-Path $root 'bin'
@@ -26,6 +29,8 @@ if ($Build) {
 $parts = @(
     @{ From = 'bin\RFAModLauncher.exe'; To = 'RFAModLauncher.exe' },
     @{ From = 'bin\rfa_loader.dll';     To = 'rfa_loader.dll' },
+    # RFA-Mod in the game's own launcher (rf4_launcher.exe, which Steam's Play starts), beside which it goes.
+    @{ From = 'bin\msimg32.dll';        To = 'msimg32.dll' },
     @{ From = 'config\rfa_mods.ini';    To = 'rfa_mods.ini' },
     @{ From = 'config\console.ini';     To = 'console.ini' },
     # The same templates again, which an update replaces while the player keeps their own two files:
@@ -48,13 +53,24 @@ $parts = @(
 # source files): bin\mods may also hold mods others made with the framework, which aren't ours to
 # ship, and old DLLs of our mods now built into another (borderless.dll, ... into rfa_qol.dll),
 # whose own folders are gone.
-foreach ($dll in Get-ChildItem -LiteralPath (Join-Path $bin 'mods') -Filter '*.dll') {
+if ($Runtime) {
+    # The Runtime: what custom levels and missions need (all in the loader), no mods and no editor; RfaLevels.exe
+    # (with its libraries) beside the launcher, where the game launcher's Custom levels... looks first.
+    $NoEditor = $true
+    $parts = @($parts | Where-Object { $_.From -notlike 'docs\*' -and $_.From -ne 'README.md' })
+    $parts += @{ From = 'docs\runtime-readme.md'; To = 'README.md' }
+    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $bin 'editor') -File | Where-Object { $_.Name -match '^(RfaLevels\.(exe|dll|runtimeconfig\.json|deps\.json)|RfaFormats\.dll)$' }) {
+        $parts += @{ From = "bin\editor\$($file.Name)"; To = $file.Name }
+    }
+    if (-not ($parts | Where-Object { $_.To -eq 'RfaLevels.exe' })) { throw 'Missing bin\editor\RfaLevels.exe: build first (or pass -Build).' }
+}
+foreach ($dll in Get-ChildItem -LiteralPath (Join-Path $bin 'mods') -Filter '*.dll' | Where-Object { -not $Runtime }) {
     if (-not (Test-Path -LiteralPath (Join-Path $root "src\mods\$($dll.BaseName)\$($dll.BaseName).cpp"))) { continue }
     $parts += @{ From = "bin\mods\$($dll.Name)"; To = "mods\$($dll.Name)" }
 }
 # A mod's own scripts (guerrilla_hud's, which GuerrillaBuilder.exe packs with Guerrilla's documents),
 # from src\mods: never bin\mods\<mod>\, which also holds files made from the player's own games.
-foreach ($script in Get-ChildItem -LiteralPath (Join-Path $root 'src\mods') -Recurse -Filter '*.lua' -File) {
+foreach ($script in Get-ChildItem -LiteralPath (Join-Path $root 'src\mods') -Recurse -Filter '*.lua' -File | Where-Object { -not $Runtime }) {
     $mod = $script.Directory.Name
     $parts += @{ From = "src\mods\$mod\$($script.Name)"; To = "mods\$mod\$($script.Name)" }
 }
@@ -113,7 +129,8 @@ if ($found) {
 }
 
 $dist = Join-Path $root 'dist'
-$out = Join-Path $dist 'RFA-Mod'
+$name = if ($Runtime) { 'RFA-Mod-Runtime' } else { 'RFA-Mod' }
+$out = Join-Path $dist $name
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 foreach ($part in $parts) {
     $to = Join-Path $out $part.To
@@ -130,9 +147,9 @@ if ($Version) {
     Set-Content -LiteralPath (Join-Path $out 'version.txt') -Encoding ASCII -Value @(
         "RFA-Mod $Version, built from $from.",
         'Source code: https://github.com/FragsAreUs/RFA-Mod')
-    $zip = Join-Path $dist "RFA-Mod-$Version.zip"
+    $zip = Join-Path $dist "$name-$Version.zip"
 } else {
-    $zip = Join-Path $dist ("RFA-Mod-{0:yyyy-MM-dd}.zip" -f (Get-Date))
+    $zip = Join-Path $dist ("$name-{0:yyyy-MM-dd}.zip" -f (Get-Date))
 }
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip

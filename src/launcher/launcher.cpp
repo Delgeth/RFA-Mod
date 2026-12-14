@@ -327,6 +327,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     settings::Update(rfa::RootDir(), L"rfa_mods.ini");
     settings::Update(rfa::RootDir(), L"console.ini");
 
+    // Where RFA-Mod is, for the game's own launcher (rf4_launcher.exe) to find it when RFA-Mod isn't in the game's
+    // folder: its msimg32.dll (src\rf4hook) starts the game through us.
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\RFA-Mod", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        const std::wstring& root = rfa::RootDir();
+        RegSetValueExW(key, L"Root", 0, REG_SZ, reinterpret_cast<const BYTE*>(root.c_str()), static_cast<DWORD>((root.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+    }
+
     // When Steam launches us via "%command%", argv[1] is the game's own launcher exe.
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);

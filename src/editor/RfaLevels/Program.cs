@@ -21,7 +21,10 @@ static class Program
     static int Main(string[] args)
     {
         // Started by dropping files on it (or double-clicking a package): the window closes at the end, so it waits.
-        bool pause = args.Length > 0 && args.All(a => a.EndsWith(LevelPackage.Extension, StringComparison.OrdinalIgnoreCase));
+        // (--pause: wait anyway, as the game launcher's Install a level... asks.)
+        bool pause = args.Any(a => a.Equals("--pause", StringComparison.OrdinalIgnoreCase)) ||
+                     args.Length > 0 && args.All(a => a.EndsWith(LevelPackage.Extension, StringComparison.OrdinalIgnoreCase));
+        args = [.. args.Where(a => !a.Equals("--pause", StringComparison.OrdinalIgnoreCase))];
         int code;
         try { code = Run([.. args]); }
         catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
@@ -30,8 +33,9 @@ static class Program
             Console.WriteLine("Not done: " + ex.Message);
             Console.ResetColor();
             code = 1;
+            pause = true;  // (its window would close before it could be read)
         }
-        if (pause || args.Length == 0)
+        if (pause)
         {
             Console.WriteLine();
             Console.WriteLine("Press a key to close.");
@@ -45,17 +49,13 @@ static class Program
         string? game = Option(args, "--game"), root = Option(args, "--root");
         root ??= FindRoot();
         game ??= FindGame(root);
-        if (args.Count == 0)
-        {
-            Usage();
-            return 0;
-        }
         if (game == null)
             throw new InvalidOperationException($"the game's folder isn't known: put RFA-Mod in the game's folder, set GameDir in {Path.Combine(root, "rfa_mods.ini")}, or pass --game <folder>");
         if (!GameFolder.IsGameFolder(game)) throw new InvalidOperationException($"{game} isn't the game's folder (no {GameFolder.ExeName} there)");
         if (!File.Exists(Path.Combine(root, "rfa_loader.dll")))
             Warn($"{root} has no rfa_loader.dll: installed levels need RFA-Mod or its Runtime there to be played");
 
+        if (args.Count == 0) return Menu(game, root);  // started on its own (or by the game launcher's Custom levels...)
         string command = args[0].ToLowerInvariant();
         if (command.EndsWith(LevelPackage.Extension)) { command = "install"; args.Insert(0, command); }
         switch (command)
@@ -81,6 +81,9 @@ static class Program
             case "list":
                 List(root);
                 return 0;
+            case "register":
+                Register();
+                return 0;
             case "info":
                 if (args.Count < 2) throw new InvalidOperationException("info on what? (a .rfalevel file)");
                 Show(LevelPackage.Open(Path.GetFullPath(args[1])).Manifest);
@@ -89,6 +92,99 @@ static class Program
                 Usage();
                 return 1;
         }
+    }
+
+    /// <summary>What is installed, and what to do with it, until the player quits.</summary>
+    static int Menu(string game, string root)
+    {
+        Console.Title = "RFA-Mod custom levels";
+        while (true)
+        {
+            Console.Clear();
+            Console.WriteLine("RFA-Mod custom levels");
+            Console.WriteLine();
+            List(root);
+            List<InstalledPackage> installed = LevelPackage.Installed(root);
+            Console.WriteLine();
+            Console.WriteLine("  I  install a .rfalevel file (or drop one on this window and press Enter)");
+            if (installed.Count > 0)
+            {
+                Console.WriteLine("  U  uninstall one");
+                Console.WriteLine("  F  put one's missions first (the game plays only the first few)");
+            }
+            Console.WriteLine("  R  open .rfalevel files with this, when double-clicked");
+            Console.WriteLine("  Q  quit");
+            Console.WriteLine();
+            Console.Write("> ");
+            string? line = Console.ReadLine()?.Trim().Trim('"');
+            if (line == null) return 0;
+            try
+            {
+                if (line.EndsWith(LevelPackage.Extension, StringComparison.OrdinalIgnoreCase)) Install(line, game, root);
+                else switch (line.ToUpperInvariant())
+                {
+                    case "Q" or "":
+                        if (line.Length == 0) continue;
+                        return 0;
+                    case "I":
+                        Console.Write("The .rfalevel file (drop it here): ");
+                        string? file = Console.ReadLine()?.Trim().Trim('"');
+                        if (!string.IsNullOrEmpty(file)) Install(file, game, root);
+                        break;
+                    case "U" when installed.Count > 0:
+                        if (Pick(installed, "Uninstall") is { } gone) Say(LevelPackage.Uninstall(gone.Id, game, root));
+                        break;
+                    case "F" when installed.Count > 0:
+                        if (Pick(installed, "Put first") is { } first) Say(LevelPackage.PutFirst(first.Id, game, root));
+                        break;
+                    case "R":
+                        Register();
+                        break;
+                    default:
+                        continue;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("Not done: " + ex.Message);
+                Console.ResetColor();
+            }
+            Console.WriteLine();
+            Console.Write("Press Enter to go on.");
+            Console.ReadLine();
+        }
+    }
+
+    static InstalledPackage? Pick(List<InstalledPackage> installed, string what)
+    {
+        for (int i = 0; i < installed.Count; i++) Console.WriteLine($"  {i + 1}  {installed[i].Name} ({installed[i].Id})");
+        Console.Write($"{what} which (its number)? ");
+        return int.TryParse(Console.ReadLine(), out int n) && n >= 1 && n <= installed.Count ? installed[n - 1] : null;
+    }
+
+    static void Install(string file, string game, string root)
+    {
+        Console.WriteLine($"Installing {Path.GetFileName(file)} ...");
+        Show(LevelPackage.Open(Path.GetFullPath(file)).Manifest);
+        Say(LevelPackage.Install(Path.GetFullPath(file), game, root));
+        Console.WriteLine("Restart the game if it is running. The missions are under CUSTOM MISSIONS in the main menu.");
+    }
+
+    /// <summary>Double-clicking a .rfalevel file installs it with this program (for this Windows user).</summary>
+    static void Register()
+    {
+        if (!OperatingSystem.IsWindows()) throw new InvalidOperationException("only on Windows");
+        string exe = Environment.ProcessPath ?? throw new InvalidOperationException("this program's path isn't known");
+        using (var ext = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + LevelPackage.Extension))
+            ext.SetValue("", "RFAMod.Level");
+        using (var type = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Classes\RFAMod.Level"))
+        {
+            type.SetValue("", "Red Faction: Armageddon custom level");
+            using (var icon = type.CreateSubKey("DefaultIcon")) icon.SetValue("", $"\"{exe}\",0");
+            using (var open = type.CreateSubKey(@"shell\open\command")) open.SetValue("", $"\"{exe}\" \"%1\"");
+        }
+        Console.WriteLine($"Double-clicking a {LevelPackage.Extension} file now installs it with {exe}.");
     }
 
     static void List(string root)
@@ -171,6 +267,8 @@ static class Program
               RfaLevels.exe list                         what is installed
               RfaLevels.exe first <id>                   put its missions first: the game plays only the first few
               RfaLevels.exe info <file.rfalevel>         what a package holds
+              RfaLevels.exe register                     double-clicking a .rfalevel file installs it
+              RfaLevels.exe                              a menu of these
               --game <folder>, --root <folder>           the game's folder; RFA-Mod's (with rfa_mods.ini)
 
             Custom missions need Path to War (the game's DLC) installed: their pack is made from it.
