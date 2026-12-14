@@ -128,6 +128,28 @@ public partial class LevelEditor : IMissionLevel
 
     byte[]? IMissionLevel.MissionReadFile(string fileName) => context.Assets.ReadAnywhere(fileName);
 
+    bool IMissionLevel.MissionLevelIsOwn => context.Workspace.IsNewArchive(archive);
+
+    bool IMissionLevel.MissionLevelUnsaved => unsaved;
+
+    (string FileName, byte[] Data)? IMissionLevel.MissionLevelArchive()
+    {
+        if (!context.Workspace.IsNewArchive(archive)) return null;
+        // Every file as the game will see it: the editor's edits of its containers (ns_base with the zone, ...) folded in.
+        RfaFormats.Packfile own = context.Workspace.Archive(archive);
+        var files = own.Entries.Select(e => (e.Name, context.Workspace.Read(archive, e.Name))).ToList();
+        string temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"rfa_export_{Guid.NewGuid():N}.vpp_pc");
+        try
+        {
+            RfaFormats.Packfile.Write(temp, files, own.IsCompressed);
+            return (System.IO.Path.GetFileName(archive), System.IO.File.ReadAllBytes(temp));
+        }
+        finally
+        {
+            if (System.IO.File.Exists(temp)) System.IO.File.Delete(temp);
+        }
+    }
+
     // ---- A mission's own objects: zone objects in the open zone with handles 0xFFFD.... (ZoneFile.MissionObjectHandles),
     // edited as any object (the Add list, the handles, the inspector, the controller, magnets, copies, undo), never saved
     // with the level (see ZoneBytesWithoutGeometry) and never sent to the game live; the builder keeps them with their

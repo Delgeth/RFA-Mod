@@ -66,6 +66,15 @@ interface IMissionLevel
     /// <summary>A file of the game's as the game sees it, or null.</summary>
     byte[]? MissionReadFile(string fileName);
 
+    /// <summary>The level is one of the editor's own (a new archive in overrides\), not one of the game's.</summary>
+    bool MissionLevelIsOwn { get; }
+
+    /// <summary>The level has changes not saved yet.</summary>
+    bool MissionLevelUnsaved { get; }
+
+    /// <summary>The level's own archive with the editor's changes folded in, to share (Export level); null for one of the game's levels.</summary>
+    (string FileName, byte[] Data)? MissionLevelArchive();
+
     /// <summary>
     /// The nearest point of the level's nav mesh (where the game puts people) to a point and how far it is (infinite if
     /// none is within about 50 m); null if the level has no nav mesh.
@@ -241,6 +250,9 @@ sealed partial class MissionBuilder : UserControl
         var build = MakeButton("Build pack", OnBuild);
         build.ToolTip = "Save, then write the custom missions pack (build\\dlc07\\pc\\cache) with every mission, for the game's CUSTOM MISSIONS menu. Restart the game to play them.";
         bottomButtons.Children.Add(build);
+        var export = MakeButton("Export level...", OnExport);
+        export.ToolTip = "Save, then put this level's missions, hubs and sectors (and the level itself, when it is one you made) in a .rfalevel file to share. Players install it with RfaLevels.exe, with RFA-Mod or its Runtime.";
+        bottomButtons.Children.Add(export);
         DockPanel.SetDock(bottomButtons, Dock.Right);
         bottom.Children.Add(bottomButtons);
         bottom.Children.Add(status);

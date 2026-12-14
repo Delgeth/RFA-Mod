@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- RfaLevels.exe: installs custom levels and missions shared as .rfalevel packages (RfaFormats' LevelPackage), for
+       players with RFA-Mod or only its Runtime. Drop a .rfalevel on it, or run it with a command. Built into
+       bin\editor\ by build.cmd; the Runtime package puts it beside the launcher. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>RfaLevels</RootNamespace>
+    <AssemblyName>RfaLevels</AssemblyName>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\RfaFormats\RfaFormats.csproj" />
+  </ItemGroup>
+
+</Project>
