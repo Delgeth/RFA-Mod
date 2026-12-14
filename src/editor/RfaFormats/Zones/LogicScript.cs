@@ -370,7 +370,12 @@ public sealed class LogicEdge
 {
     public FixedText From { get; set; } = new("");
     public FixedText To { get; set; } = new("");
+    /// <summary>
+    /// Its priority (the game's edge +0x8, 0x937DF0): each frame a state's edges are checked priority 1 first, up to 9, in
+    /// their order within one priority, and the first whose condition holds is taken (0x936130). Outside 1-9 it is never.
+    /// </summary>
     public uint Unknown0 { get; set; } = 1;
+    public uint Priority { get => Unknown0; set => Unknown0 = value; }
     public uint Unknown1 { get; set; }
     public float MinWait { get; set; }
     public float MaxWait { get; set; }

@@ -65,6 +65,10 @@ public sealed class CustomMission
     /// <summary>The game's own fields for the mission (its missions.xtbl row): music, ambience, personas, cutscenes, screens and the rest.</summary>
     public MissionSettings Game { get; set; } = new();
 
+    /// <summary>A briefing screen as it starts, and a debriefing screen once it's complete (none: empty).</summary>
+    public MissionScreen Briefing { get; set; } = new();
+    public MissionScreen Debriefing { get; set; } = new();
+
     /// <summary>
     /// The mission's own objects (zone objects placed in the level editor: barricades, crates, lights, effects, chunks...),
     /// each as a zone object's block (ZoneObject.ToBlock). They are there only while the mission is on: built into its layers.
@@ -111,6 +115,14 @@ public sealed class CustomMission
         if (StartVehicle is { } v && v.Problem() is { } vp) return $"the vehicle the player starts in: {vp}";
         if (StartVehicle is { Kind: VehicleKind.Turret }) return "the player can't start in a turret (start them at it instead)";
         if (Game.Problem() is { } settings) return $"its game settings: {settings}";
+        if (Briefing.Problem() is { } brief) return $"its briefing screen: {brief}";
+        if (Debriefing.Problem() is { } debrief) return $"its debriefing screen: {debrief}";
+        if (Objectives.All(o => o.Optional)) return "every objective is a side objective (at least one must be needed)";
+        for (int i = 0; i < Objectives.Count; i++)
+            if (Objectives[i].Optional && (Objectives[i].Checkpoint || Objectives[i].CheckpointArea)) return $"objective {i + 1}: a side objective can't have a checkpoint";
+        var flagsSet = Objectives.SelectMany(o => o.Events.SelectMany(e => e.Actions)).Where(a => a.Kind == EventActionKind.SetFlag).Select(a => a.Name.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in Objectives.SelectMany(o => o.Events).Where(e => e.When == EventWhen.FlagSet))
+            if (!flagsSet.Contains(e.Name.Trim())) return $"an event waits for the flag \"{e.Name.Trim()}\", which no event sets";
         for (int i = 0; i < Objectives.Count; i++)
             if (Objectives[i].Problem() is { } problem) return $"objective {i + 1}: {problem}";
         // The game keeps a mission's checkpoint as 0 to 11 (sf_mf_checkpoint_save_index takes up to 11; its start is 0).
@@ -170,6 +182,10 @@ public enum ObjectiveKind
     EnterVehicle,
     /// <summary>Destroy vehicles: the objective's vehicles, exos and turrets; done when all are destroyed.</summary>
     DestroyVehicles,
+    /// <summary>Collect salvage: done once the player has at least <see cref="MissionObjective.Count"/> salvage (ec_player_has_salvage_amount).</summary>
+    CollectSalvage,
+    /// <summary>Kill a number of people: done once <see cref="MissionObjective.Count"/> of the objective's squads' people (and its events' reinforcements') are dead, by anyone: worked out each frame from how many are alive.</summary>
+    KillCount,
 }
 
 public enum VehicleKind
@@ -197,12 +213,31 @@ public sealed class VehiclePlacement
     public bool Invulnerable { get; set; }
     /// <summary>A turret that fires by itself (autoturret), with nobody in it.</summary>
     public bool Automatic { get; set; }
+    // ---- Once it's there (a vehicle: its handle from its node, sf_vf_get_vehicle_from_node)
+    /// <summary>Its health never falls under 1 (sf_vehicle_never_die): it can be beaten but not destroyed.</summary>
+    public bool NeverDies { get; set; }
+    /// <summary>Its health at the start, percent (100: as it comes).</summary>
+    public float Health { get; set; } = 100;
+    /// <summary>Its headlights: "" as the game decides, "on", or "off".</summary>
+    public string Headlights { get; set; } = "";
+    /// <summary>Held where it is (sf_of_vehicle_lock_position).</summary>
+    public bool Locked { get; set; }
+    /// <summary>The player can't get in (sf_of_vehicle_player_enable false).</summary>
+    public bool NoPlayer { get; set; }
+    /// <summary>Can't be pushed about (sf_of_vehicle_set_infinite_mass).</summary>
+    public bool Immovable { get; set; }
+    /// <summary>Whether anything is set once it's there.</summary>
+    [JsonIgnore] public bool HasSetup => Kind == VehicleKind.Vehicle && (NeverDies || Health < 100 || Headlights.Length > 0 || Locked || NoPlayer || Immovable);
 
     [JsonIgnore] public Vector3 At { get => CustomMission.Vec(Position); set => Position = CustomMission.Arr(value); }
 
-    [JsonIgnore] public string Summary => $"{Kind}: {(Type.Length > 0 ? Type : "?")}" + (Invulnerable ? " (can't be destroyed)" : "") + (Kind == VehicleKind.Turret && Automatic ? " (automatic)" : "");
+    [JsonIgnore] public string Summary => $"{Kind}: {(Type.Length > 0 ? Type : "?")}" + (Invulnerable ? " (can't be destroyed)" : "") + (Kind == VehicleKind.Turret && Automatic ? " (automatic)" : "")
+        + (NeverDies ? " (never dies)" : "") + (Health < 100 ? $" ({Health:0}%)" : "") + (Locked ? " (held)" : "") + (NoPlayer ? " (not for the player)" : "");
 
-    public string? Problem() => Type.Trim().Length == 0 ? $"a {Kind.ToString().ToLowerInvariant()} has no type" : null;
+    public string? Problem() => Type.Trim().Length == 0 ? $"a {Kind.ToString().ToLowerInvariant()} has no type"
+        : Health is <= 0 or > 100 ? "a vehicle's health is 1 to 100 percent"
+        : Headlights is not ("" or "on" or "off") ? "a vehicle's headlights are \"\", on or off"
+        : null;
 
     public static string DefaultType(VehicleKind kind) => kind switch
     {
@@ -299,8 +334,18 @@ public sealed class MissionObjective
 
     [JsonIgnore] public Vector3 AreaPosition { get => CustomMission.Vec(Area); set => Area = CustomMission.Arr(value); }
 
+    /// <summary>A side objective: it runs beside the mission (the next objective starts at once); failing it only takes it off the HUD.</summary>
+    public bool Optional { get; set; }
+    /// <summary>Collect salvage, Kill a number: how many.</summary>
+    public int Count { get; set; } = 10;
+    /// <summary>An "x of y" counter on the HUD (the gameplay GUI's widget) for what is left to do: squads, vehicles or kills.</summary>
+    public bool ShowCounter { get; set; }
+    /// <summary>The counter's line (empty: the objective's own).</summary>
+    public string CounterText { get; set; } = "";
+    [JsonIgnore] public bool TakesCounter => Kind is ObjectiveKind.KillSquads or ObjectiveKind.MonsterCloset or ObjectiveKind.DestroyVehicles or ObjectiveKind.KillCount;
+
     /// <summary>A line for lists.</summary>
-    [JsonIgnore] public string Summary => Kind switch
+    [JsonIgnore] public string Summary => (Optional ? "(side) " : "") + Kind switch
     {
         ObjectiveKind.KillSquads when Waves.Count > 0 => $"Fight {Waves.Count} wave{(Waves.Count == 1 ? "" : "s")} from {Squads.Count} spawn{(Squads.Count == 1 ? "" : "s")}",
         ObjectiveKind.KillSquads => $"Kill {Squads.Count} squad{(Squads.Count == 1 ? "" : "s")}",
@@ -314,6 +359,8 @@ public sealed class MissionObjective
         ObjectiveKind.UseConsole => $"Use: \"{Prompt}\"",
         ObjectiveKind.EnterVehicle => $"Get in {(Vehicles.Count > 0 ? Vehicles[0].Type : "a vehicle")}",
         ObjectiveKind.DestroyVehicles => $"Destroy {Vehicles.Count} vehicle{(Vehicles.Count == 1 ? "" : "s")}",
+        ObjectiveKind.CollectSalvage => $"Collect {Count} salvage",
+        ObjectiveKind.KillCount => $"Kill {Count}",
         _ => Kind.ToString(),
     } + (TimeLimit > 0 && !Timed ? $" (in {TimeLimit:0} s)" : "") + (Text.Length > 0 ? $": \"{Text}\"" : "")
       + (StartsWhen == ObjectiveStart.AfterDelay ? $"  [after {StartDelay:0.#} s]" : StartsWhen == ObjectiveStart.WhenPlayerReaches ? "  [on reaching an area]" : "")
@@ -323,7 +370,7 @@ public sealed class MissionObjective
     [JsonIgnore] public bool HasSquads => Kind is ObjectiveKind.KillSquads or ObjectiveKind.MonsterCloset or ObjectiveKind.Survive;
     /// <summary>Whether it takes enemy squads that attack (and aren't what it's about).</summary>
     [JsonIgnore] public bool TakesAttackers => Kind is ObjectiveKind.Protect or ObjectiveKind.Escort or ObjectiveKind.Defend or ObjectiveKind.UseConsole
-                                                     or ObjectiveKind.EnterVehicle or ObjectiveKind.DestroyVehicles;
+                                                     or ObjectiveKind.EnterVehicle or ObjectiveKind.DestroyVehicles or ObjectiveKind.CollectSalvage or ObjectiveKind.KillCount;
     [JsonIgnore] public bool HasAllies => Kind is ObjectiveKind.Protect or ObjectiveKind.Escort;
     /// <summary>Whether it runs on a countdown (<see cref="Seconds"/>).</summary>
     [JsonIgnore] public bool Timed => Kind is ObjectiveKind.Survive or ObjectiveKind.Protect or ObjectiveKind.Defend;
@@ -346,6 +393,8 @@ public sealed class MissionObjective
         ObjectiveKind.UseConsole => "Use the console",
         ObjectiveKind.EnterVehicle => "Get in the vehicle",
         ObjectiveKind.DestroyVehicles => "Destroy the vehicles",
+        ObjectiveKind.CollectSalvage => "Collect salvage",
+        ObjectiveKind.KillCount => "Kill the enemies",
         _ => "",
     };
 
@@ -367,6 +416,10 @@ public sealed class MissionObjective
         ObjectiveKind.Defend when Target == 0xFFFFFFFF => "no target picked",
         ObjectiveKind.EnterVehicle when Vehicles.Count == 0 || Vehicles[0].Kind == VehicleKind.Turret => "its first vehicle (the one to get in) must be a vehicle or an exo",
         ObjectiveKind.DestroyVehicles when Vehicles.Count == 0 => "no vehicles to destroy",
+        ObjectiveKind.CollectSalvage or ObjectiveKind.KillCount when Count < 1 => "its number is under 1",
+        ObjectiveKind.KillCount when Squads.Count == 0 && !ReinforcementSquads => "no squads to kill (kills are counted from the objective's squads and its events' reinforcements)",
+        ObjectiveKind.KillCount when Count > MostKills => $"at most {MostKills} kills to count",
+        _ when ShowCounter && Kind == ObjectiveKind.KillSquads && HasWaves => "a counter can't count spawn waves (the game doesn't say how many there will be)",
         _ when Squads.Count > MaxSquads || Allies.Count > MaxSquads => $"at most {MaxSquads} squads (and {MaxSquads} allies) in one objective",
         _ when Vehicles.Count > MaxVehicles => $"at most {MaxVehicles} vehicles in one objective",
         _ when Allies.Any(s => s.Squad.Trim().Length == 0) => "an ally squad has no squad type",
@@ -389,11 +442,18 @@ public sealed class MissionObjective
         _ when CheckpointArea && CheckpointAreaShape.Problem() is { } checkpointShape => $"its checkpoint area: {checkpointShape}",
         _ when Events.Select((e, i) => (e.Problem(), i)).FirstOrDefault(x => x.Item1 != null) is ({ } problem, int at) => $"event {at + 1}: {problem}",
         _ when Events.Any(e => e.When == EventWhen.AllyReachesArea) && !(HasAllies && Allies.Count > 0) => "an event waits for an ally to get somewhere, but the objective has no allies",
+        _ when Events.Any(e => e.When == EventWhen.PlayerKills) && !(TakesAttackers || HasSquads) && !ReinforcementSquads
+            => "an event counts kills, but the objective has no squads (kills are counted from its squads and its events' reinforcements)",
         _ => null,
     };
 
     public const int MaxSquads = 8;
     public const int MaxVehicles = 6;
+    /// <summary>Whether any of its events brings in squads.</summary>
+    [JsonIgnore] public bool ReinforcementSquads => Events.Any(e => e.Actions.Any(a => a.Kind == EventActionKind.Reinforcements && a.Squads.Count > 0));
+
+    /// <summary>Kill a number: the most counted.</summary>
+    public const int MostKills = 999;
 }
 
 public enum ObjectiveStart
@@ -422,6 +482,38 @@ public enum EventWhen
     EnemyEntersArea,
     /// <summary>When one of the objective's ally squads gets into an area (ec_squad_is_in_trigger).</summary>
     AllyReachesArea,
+    /// <summary>When the player presses a button (ec_control_button_triggered, <see cref="MissionEvent.Button"/>).</summary>
+    ButtonPressed,
+    /// <summary>When the player is shot at (ec_gem_player_under_attack).</summary>
+    PlayerUnderAttack,
+    /// <summary>When the player is out of combat (ec_player_out_of_combat).</summary>
+    PlayerOutOfCombat,
+    /// <summary>When the player picks up a weapon (ec_gem_weapon_acquired, <see cref="MissionEvent.Name"/>).</summary>
+    WeaponPickedUp,
+    /// <summary>When the player has at least <see cref="MissionEvent.Count"/> salvage (ec_player_has_salvage_amount).</summary>
+    SalvageReached,
+    /// <summary>When <see cref="MissionEvent.Count"/> of the objective's squads' people are dead since it started (counted from how many are alive).</summary>
+    PlayerKills,
+    /// <summary>When one of the objective's vehicles is damaged to <see cref="MissionEvent.Percent"/> (ec_gem_vehicle_damaged).</summary>
+    VehicleDamaged,
+    /// <summary>When the player gets into one of the objective's vehicles (ec_gem_player_enters_vehicle).</summary>
+    VehicleEntered,
+    /// <summary>When the camera looks at the area's middle (ec_camera_looking_at).</summary>
+    LooksAt,
+    /// <summary>By chance: one in <see cref="MissionEvent.Count"/>, tried every <see cref="MissionEvent.Seconds"/> (ec_dice_roll_sided_dice).</summary>
+    Chance,
+    /// <summary>When the player uses the magnet gun (ec_gem_magnet_placed, any object).</summary>
+    MagnetUsed,
+    /// <summary>When another event has set a flag (<see cref="MissionEvent.Name"/>; EventActionKind.SetFlag).</summary>
+    FlagSet,
+}
+
+/// <summary>The buttons an event can wait for (ec_control_button_triggered's index: the game's pad buttons, mapped to keys on PC).</summary>
+public static class EventButtons
+{
+    public static readonly string[] Names =
+        ["A (jump)", "B (crouch)", "X (use, reload)", "Y (change weapon)", "L1 (grenade)", "R1 (melee)", "L2 (aim)", "R2 (fire)",
+         "D-pad right", "D-pad up", "D-pad left", "D-pad down", "Back", "Start", "Left stick", "Right stick"];
 }
 
 public enum EventActionKind
@@ -450,6 +542,135 @@ public enum EventActionKind
     Radio,
     /// <summary>A conversation (voice_conversations.xtbl) played (object_prepared_audio, sf_audio_play_conversation); the next spoken action waits for it.</summary>
     Conversation,
+    /// <summary>A banner across the HUD (the gameplay GUI's: sf_gf_gui_change_banner) for some seconds.</summary>
+    Banner,
+    /// <summary>The HUD hidden (<see cref="EventAction.On"/> false) or shown again (sf_hf_hide_hud / sf_hf_show_hud).</summary>
+    Hud,
+    /// <summary>The screen fades to black (<see cref="EventAction.On"/> false) or back in, over <see cref="EventAction.Seconds"/>.</summary>
+    Fade,
+    /// <summary>A cutscene: the camera's shots one after another (sf_cf_set_camera each frame), with the player's controls off (not sf_cf_start_cutscene: its screen is black outside a real cutscene).</summary>
+    Cutscene,
+    /// <summary>Objects marked on the minimap as critical (sf_minimap_set_critical_blip), or the marks taken off.</summary>
+    MapMarker,
+    /// <summary>The GPS's route to a place (sf_set_gps_destination_pos), or off (<see cref="EventAction.On"/> false).</summary>
+    Gps,
+    /// <summary>The mission ended now: complete (<see cref="EventAction.On"/>) or failed.</summary>
+    EndMission,
+    /// <summary>A setting of the player's (<see cref="EventAction.Name"/>: one of <see cref="PlayerSettings"/>), on or off.</summary>
+    PlayerSetting,
+    /// <summary>A weapon unlocked for the player (sf_pf_player_unlock_weapon), as found in the campaign.</summary>
+    UnlockWeapon,
+    /// <summary>Lights of the level: their colour, brightness, and whether they're on (sf_lf_change_light_color / _intensity, sf_lf_toggle_light_visibility).</summary>
+    Lights,
+    /// <summary>The fog: its density and colour (sf_ff_tod_set_density, sf_ff_tod_set_color).</summary>
+    Fog,
+    /// <summary>The wind: its direction (<see cref="EventAction.Facing"/>) and speed (<see cref="EventAction.Amount"/>).</summary>
+    Wind,
+    /// <summary>A switch of the music (sf_audio_set_music_switch).</summary>
+    MusicSwitch,
+    /// <summary>An event posted to the music (sf_audio_post_music_event).</summary>
+    MusicEvent,
+    /// <summary>Combat music held on (<see cref="EventAction.On"/>) or let go back to normal (sf_audio_set_music_combat_awareness_override).</summary>
+    CombatMusic,
+    /// <summary>Objects of the level moved to a place (sf_of_warp_to_position).</summary>
+    MoveObjects,
+    /// <summary>Objects of the level damaged by <see cref="EventAction.Amount"/> hit points (sf_of_damage_direct).</summary>
+    DamageObjects,
+    /// <summary>Objects of the level pushed (sf_pf_apply_physics_impulse) towards <see cref="EventAction.Facing"/>, up <see cref="EventAction.Pitch"/> degrees.</summary>
+    PushObjects,
+    /// <summary>Objects of the level hidden (<see cref="EventAction.On"/> false) or shown (sf_of_hide_object / sf_of_show_object).</summary>
+    ShowObjects,
+    /// <summary>Objects of the level brought back (sf_of_restore_object): what was destroyed or removed.</summary>
+    RestoreObjects,
+    /// <summary>Everything in a sphere broken off (sf_pf_create_shapecutter, <see cref="EventAction.Amount"/> its radius).</summary>
+    Shapecutter,
+    /// <summary>Salvage given to the player (<see cref="EventAction.Amount"/>).</summary>
+    GiveSalvage,
+    /// <summary>An item (items.xtbl) dropped at a place (sf_item_drop).</summary>
+    DropItem,
+    /// <summary>An achievement unlocked (sf_achievement_unlock).</summary>
+    Achievement,
+    /// <summary>An audio log unlocked and played at a place (sf_unlock_and_play_audio_log).</summary>
+    AudioLog,
+    /// <summary>A flag set, which events waiting for it (EventWhen.FlagSet) go on.</summary>
+    SetFlag,
+    /// <summary>The objective's squads (all of them, enemies and allies): a setting on or off, or killed or taken away (<see cref="EventAction.Name"/>: one of <see cref="SquadSettings"/>).</summary>
+    SquadSetting,
+}
+
+/// <summary>What a PlayerSetting action changes: its name (kept in the mission) and what the builder calls it.</summary>
+public static class PlayerSettings
+{
+    public static readonly (string Key, string Label)[] All =
+    [
+        ("unlimited_ammo", "Unlimited ammo"),
+        ("walk_only", "Walk only (no running)"),
+        ("jump", "Can jump"),
+        ("flashlight", "Flashlight"),
+        ("controls", "Player controls"),
+        ("salvage_drops", "Salvage drops"),
+    ];
+    public static string Label(string key) => All.FirstOrDefault(x => x.Key == key).Label ?? key;
+}
+
+/// <summary>What a SquadSetting action does to the objective's squads.</summary>
+public static class SquadSettings
+{
+    public static readonly (string Key, string Label)[] All =
+    [
+        ("perfect_aim", "Perfect aim at the player"),
+        ("ignore_player", "Ignore the player"),
+        ("invulnerable", "Can't be killed"),
+        ("kill", "Killed (now)"),
+        ("despawn", "Taken away (now)"),
+    ];
+    public static string Label(string key) => All.FirstOrDefault(x => x.Key == key).Label ?? key;
+    /// <summary>Whether it is done once (not set on or off).</summary>
+    public static bool Once(string key) => key is "kill" or "despawn";
+}
+
+/// <summary>One shot of a cutscene: the camera from a place to another (or still), looking from one point to another, for some seconds.</summary>
+public sealed class CameraShot
+{
+    public float[] From { get; set; } = [0, 0, 0];
+    public float[] To { get; set; } = [0, 0, 0];
+    public float[] LookFrom { get; set; } = [0, 0, 0];
+    public float[] LookTo { get; set; } = [0, 0, 0];
+    /// <summary>Whether the camera moves (From to To, LookFrom to LookTo); else it stays at From looking at LookFrom.</summary>
+    public bool Moves { get; set; }
+    public float Seconds { get; set; } = 4;
+
+    [JsonIgnore] public Vector3 FromPosition { get => CustomMission.Vec(From); set => From = CustomMission.Arr(value); }
+    [JsonIgnore] public Vector3 ToPosition { get => CustomMission.Vec(To); set => To = CustomMission.Arr(value); }
+    [JsonIgnore] public Vector3 LookFromPosition { get => CustomMission.Vec(LookFrom); set => LookFrom = CustomMission.Arr(value); }
+    [JsonIgnore] public Vector3 LookToPosition { get => CustomMission.Vec(LookTo); set => LookTo = CustomMission.Arr(value); }
+
+    public override string ToString() => $"{Seconds:0.#} s {(Moves ? "moving" : "still")} at {From[0]:0}, {From[1]:0}, {From[2]:0}";
+
+    public string? Problem() => Seconds < 0.5f ? "a shot is under half a second"
+        : FromPosition == LookFromPosition ? "a shot looks at the place it is (pick where it looks)"
+        : Moves && ToPosition == LookToPosition ? "a moving shot ends looking at the place it is"
+        : null;
+}
+
+/// <summary>
+/// A screen at the mission's start (a briefing) or its end (a debriefing): the player's
+/// controls stopped, a title in the banner and lines in the message box, held until a button is pressed (or some seconds).
+/// </summary>
+public sealed class MissionScreen
+{
+    public string Title { get; set; } = "";
+    public List<string> Lines { get; set; } = [];
+    /// <summary>Held until any button is pressed (after a second); else for <see cref="Seconds"/>.</summary>
+    public bool WaitForButton { get; set; } = true;
+    public float Seconds { get; set; } = 8;
+    /// <summary>Each line's seconds when not waiting for a button (they show one after another).</summary>
+    [JsonIgnore] public bool On => Title.Trim().Length > 0 || Lines.Any(l => l.Trim().Length > 0);
+
+    public string? Problem() => !On ? null
+        : Lines.Count(l => l.Trim().Length > 0) > 8 ? "at most 8 lines"
+        : !WaitForButton && Seconds < 1 ? "it shows under a second"
+        : null;
 }
 
 /// <summary>A scripted event: when it happens, and what happens then (each event happens once).</summary>
@@ -462,10 +683,22 @@ public sealed class MissionEvent
     public float Radius { get; set; } = 8;
     public RegionShape Shape { get; set; } = new();
     public List<EventAction> Actions { get; set; } = [];
+    /// <summary>ButtonPressed: the button (EventButtons).</summary>
+    public int Button { get; set; } = 2;
+    /// <summary>WeaponPickedUp: the weapon; FlagSet: the flag.</summary>
+    public string Name { get; set; } = "";
+    /// <summary>SalvageReached: the salvage; PlayerKills: the kills; Chance: one in this many.</summary>
+    public int Count { get; set; } = 5;
+    /// <summary>VehicleDamaged: how badly (percent of its health gone).</summary>
+    public float Percent { get; set; } = 50;
+    /// <summary>VehicleDamaged, VehicleEntered: which of the objective's vehicles (from 0).</summary>
+    public int Vehicle { get; set; }
 
     [JsonIgnore] public Vector3 AreaPosition { get => CustomMission.Vec(Area); set => Area = CustomMission.Arr(value); }
     /// <summary>Whether it is set off by an area (a trigger region).</summary>
     [JsonIgnore] public bool HasArea => When is EventWhen.PlayerReachesArea or EventWhen.PlayerLeavesArea or EventWhen.EnemyEntersArea or EventWhen.AllyReachesArea;
+    /// <summary>Whether it has a place (an area, or a point looked at).</summary>
+    [JsonIgnore] public bool HasPlace => HasArea || When == EventWhen.LooksAt;
 
     [JsonIgnore] public string Summary => When switch
     {
@@ -475,6 +708,18 @@ public sealed class MissionEvent
         EventWhen.PlayerLeavesArea => $"When the player leaves an area ({Shape.Describe(Radius)})",
         EventWhen.EnemyEntersArea => $"When an enemy gets into an area ({Shape.Describe(Radius)})",
         EventWhen.AllyReachesArea => $"When an ally gets to an area ({Shape.Describe(Radius)})",
+        EventWhen.ButtonPressed => $"When {EventButtons.Names[Math.Clamp(Button, 0, EventButtons.Names.Length - 1)]} is pressed",
+        EventWhen.PlayerUnderAttack => "When the player is attacked",
+        EventWhen.PlayerOutOfCombat => "When the player is out of combat",
+        EventWhen.WeaponPickedUp => $"When the player picks up {(Name.Trim().Length > 0 ? Name.Trim() : "a weapon")}",
+        EventWhen.SalvageReached => $"When the player has {Count} salvage",
+        EventWhen.PlayerKills => $"When {Count} of its squads' people are dead",
+        EventWhen.VehicleDamaged => $"When vehicle {Vehicle + 1} is {Percent:0}% damaged",
+        EventWhen.VehicleEntered => $"When the player gets in vehicle {Vehicle + 1}",
+        EventWhen.LooksAt => "When the player looks at a place",
+        EventWhen.Chance => $"By chance (1 in {Count} every {Seconds:0.#} s)",
+        EventWhen.MagnetUsed => "When the player uses the magnet gun",
+        EventWhen.FlagSet => $"When the flag \"{Name.Trim()}\" is set",
         _ => "When it is done",
     } + ": " + (Actions.Count == 0 ? "(nothing yet)" : string.Join(", ", Actions.Select(a => a.Summary)));
 
@@ -484,6 +729,13 @@ public sealed class MissionEvent
         if (When == EventWhen.AfterSeconds && Seconds < 0.1f) return "its wait is under 0.1 s";
         if (HasArea && !Shape.Box && Radius < 1) return "its area is under 1 m";
         if (HasArea && Shape.Problem() is { } shape) return $"its area: {shape}";
+        if (When == EventWhen.ButtonPressed && Button is < 0 or > 15) return "its button isn't one of the game's";
+        if (When is EventWhen.WeaponPickedUp or EventWhen.FlagSet && Name.Trim().Length == 0) return When == EventWhen.FlagSet ? "it waits for a flag with no name" : "it waits for a weapon with no name";
+        if (When is EventWhen.SalvageReached or EventWhen.PlayerKills && Count < 1) return "its number is under 1";
+        if (When == EventWhen.PlayerKills && Count > MissionObjective.MostKills) return $"at most {MissionObjective.MostKills} kills";
+        if (When == EventWhen.Chance && (Count < 2 || Seconds < 0.5f)) return "its chance must be 1 in 2 or more, tried every half second or more";
+        if (When == EventWhen.VehicleDamaged && Percent is <= 0 or > 100) return "its damage is 1 to 100 percent";
+        if (When is EventWhen.VehicleDamaged or EventWhen.VehicleEntered && Vehicle < 0) return "it names no vehicle";
         return Actions.Select(a => a.Problem()).FirstOrDefault(p => p != null);
     }
 }
@@ -506,6 +758,23 @@ public sealed class EventAction
     public List<LevelObject> Objects { get; set; } = [];
     /// <summary>Radio: who says it (audio_personas.xtbl Audio_Persona).</summary>
     public string Persona { get; set; } = "";
+    /// <summary>On or off (the HUD, a fade in, map markers, the GPS, settings, lights, objects shown); EndMission: complete (else failed).</summary>
+    public bool On { get; set; } = true;
+    /// <summary>A number: salvage, damage, a push's force, the wind's speed, a shapecutter's radius, a light's brightness, the fog's density.</summary>
+    public float Amount { get; set; } = 1;
+    /// <summary>A colour (lights, fog), 0-1 each.</summary>
+    public float[] Color { get; set; } = [1, 1, 1];
+    /// <summary>Whether a light's colour / brightness is changed (Lights).</summary>
+    public bool SetsColor { get; set; }
+    public bool SetsAmount { get; set; }
+    /// <summary>PushObjects: degrees up from level.</summary>
+    public float Pitch { get; set; } = 30;
+    /// <summary>A cutscene's shots.</summary>
+    public List<CameraShot> Shots { get; set; } = [];
+    /// <summary>Seconds after the action before it in the event (0: with it): the event's actions from here on wait this long first.</summary>
+    public float Delay { get; set; }
+    /// <summary>A message the player can turn off in the options (sf_hf_add_optional_help_message): hints.</summary>
+    public bool Optional { get; set; }
 
     /// <summary>Whether it's a radio line or a conversation: spoken actions of an event play one after another.</summary>
     [JsonIgnore] public bool Spoken => Kind is EventActionKind.Radio or EventActionKind.Conversation;
@@ -514,9 +783,18 @@ public sealed class EventAction
 
     /// <summary>Whether it happens at a place of its own (a dummy there names it to the script).</summary>
     [JsonIgnore] public bool HasPlace => Kind is EventActionKind.Explosion or EventActionKind.Effect or EventActionKind.Teleport
-                                         || Kind == EventActionKind.Sound && !Everywhere;
+                                             or EventActionKind.MoveObjects or EventActionKind.Shapecutter or EventActionKind.DropItem or EventActionKind.AudioLog
+                                         || Kind == EventActionKind.Sound && !Everywhere
+                                         || Kind == EventActionKind.Gps && On;
+    /// <summary>Whether it works on objects of the level (<see cref="Objects"/>).</summary>
+    [JsonIgnore] public bool HasObjects => Kind is EventActionKind.RemoveObjects or EventActionKind.MapMarker or EventActionKind.Lights or EventActionKind.MoveObjects
+                                               or EventActionKind.DamageObjects or EventActionKind.PushObjects or EventActionKind.ShowObjects or EventActionKind.RestoreObjects;
+    [JsonIgnore] public Vector3 ColorValue { get => CustomMission.Vec(Color); set => Color = CustomMission.Arr(value); }
+    static string Things(int n) => $"{n} object{(n == 1 ? "" : "s")}";
 
-    [JsonIgnore] public string Summary => Kind switch
+    [JsonIgnore] public string Summary => Delay > 0 ? $"(+{Delay:0.#} s) {SummaryCore}" : SummaryCore;
+
+    [JsonIgnore] string SummaryCore => Kind switch
     {
         EventActionKind.Explosion => $"explosion {Name}",
         EventActionKind.Effect => $"effect {Name}",
@@ -530,6 +808,33 @@ public sealed class EventAction
         EventActionKind.Music => $"music {Name}",
         EventActionKind.Radio => Name.Trim().Length > 0 ? $"{Persona}: {Name}" : $"radio \"{Text}\"",
         EventActionKind.Conversation => $"conversation {Name}",
+        EventActionKind.Banner => $"banner \"{Text}\"",
+        EventActionKind.Hud => On ? "HUD shown" : "HUD hidden",
+        EventActionKind.Fade => On ? $"fade in ({Seconds:0.#} s)" : $"fade out ({Seconds:0.#} s)",
+        EventActionKind.Cutscene => $"cutscene ({Shots.Count} shot{(Shots.Count == 1 ? "" : "s")}, {Shots.Sum(x => x.Seconds):0.#} s)",
+        EventActionKind.MapMarker => $"{Things(Objects.Count)} {(On ? "marked on the map" : "unmarked")}",
+        EventActionKind.Gps => On ? "GPS route to a place" : "GPS route off",
+        EventActionKind.EndMission => On ? "the mission complete" : "the mission failed",
+        EventActionKind.PlayerSetting => $"{PlayerSettings.Label(Name)} {(On ? "on" : "off")}",
+        EventActionKind.UnlockWeapon => $"weapon {Name} unlocked",
+        EventActionKind.Lights => $"{Things(Objects.Count)} (lights) {(On ? "" : "off")}".TrimEnd(),
+        EventActionKind.Fog => $"fog {Amount:0.###}",
+        EventActionKind.Wind => $"wind {Amount:0.#} towards {Facing:0}°",
+        EventActionKind.MusicSwitch => $"music switch {Name}",
+        EventActionKind.MusicEvent => $"music event {Name}",
+        EventActionKind.CombatMusic => On ? "combat music on" : "combat music back to normal",
+        EventActionKind.MoveObjects => $"{Things(Objects.Count)} moved",
+        EventActionKind.DamageObjects => $"{Things(Objects.Count)} damaged {Amount:0}",
+        EventActionKind.PushObjects => $"{Things(Objects.Count)} pushed {Amount:0}",
+        EventActionKind.ShowObjects => $"{Things(Objects.Count)} {(On ? "shown" : "hidden")}",
+        EventActionKind.RestoreObjects => $"{Things(Objects.Count)} brought back",
+        EventActionKind.Shapecutter => $"shapecutter {Amount:0.#} m",
+        EventActionKind.GiveSalvage => $"{Amount:0} salvage",
+        EventActionKind.DropItem => $"item {Name}",
+        EventActionKind.Achievement => $"achievement {Name}",
+        EventActionKind.AudioLog => $"audio log {Name}",
+        EventActionKind.SetFlag => $"flag \"{Name}\" set",
+        EventActionKind.SquadSetting => $"the objective's squads: {SquadSettings.Label(Name)}{(SquadSettings.Once(Name) ? "" : On ? " on" : " off")}",
         _ => Kind.ToString(),
     };
 
@@ -546,6 +851,22 @@ public sealed class EventAction
         EventActionKind.Radio when Name.Trim().Length == 0 && Text.Trim().Length == 0 => "its radio line has no voice line or text",
         EventActionKind.Radio when Name.Trim().Length > 0 && Persona.Trim().Length == 0 => "its radio line has no persona to say it",
         EventActionKind.Conversation when Name.Trim().Length == 0 => "its conversation has no name",
+        _ when Delay < 0 => "its delay is under 0",
+        EventActionKind.Banner when Text.Trim().Length == 0 => "its banner is empty",
+        EventActionKind.Banner or EventActionKind.Fade when Seconds < 0.1f => "it lasts under 0.1 s",
+        EventActionKind.Cutscene when Shots.Count == 0 => "its cutscene has no shots",
+        EventActionKind.Cutscene when Shots.Count > 12 => "at most 12 shots in a cutscene",
+        EventActionKind.Cutscene when Shots.Select(x => x.Problem()).FirstOrDefault(x => x != null) is { } shot => shot,
+        EventActionKind.PlayerSetting when PlayerSettings.All.All(x => x.Key != Name) => "it changes no setting",
+        EventActionKind.SquadSetting when SquadSettings.All.All(x => x.Key != Name) => "it changes no setting",
+        EventActionKind.UnlockWeapon or EventActionKind.MusicSwitch or EventActionKind.MusicEvent or EventActionKind.DropItem
+            or EventActionKind.Achievement or EventActionKind.AudioLog or EventActionKind.SetFlag when Name.Trim().Length == 0 => "it has no name",
+        _ when HasObjects && Objects.Count == 0 => "it names no objects",
+        EventActionKind.Fog when Amount < 0 => "its density is under 0",
+        EventActionKind.Wind or EventActionKind.DamageObjects or EventActionKind.PushObjects when Amount < 0 => "its amount is under 0",
+        EventActionKind.Shapecutter when Amount is < 0.5f or > 50 => "its radius is 0.5 to 50 m",
+        EventActionKind.GiveSalvage when Amount < 1 => "it gives under 1 salvage",
+        _ when Color.Length != 3 || Color.Any(c => c is < 0 or > 10) => "its colour isn't three numbers 0 to 10",
         _ => null,
     };
 }
@@ -592,6 +913,14 @@ public sealed class SquadPlacement
     public bool KnowsPlayer { get; set; }
     /// <summary>The persona they speak with (sf_af_set_voice_persona), or "" for the squad's own.</summary>
     public string Voice { get; set; } = "";
+    /// <summary>A weapon given to them (sf_af_give_weapon), or "".</summary>
+    public string Weapon { get; set; } = "";
+    /// <summary>They never miss the player (sf_af_perfect_aim).</summary>
+    public bool PerfectAim { get; set; }
+    /// <summary>They pay the player no heed (sf_af_ignore_player).</summary>
+    public bool IgnorePlayer { get; set; }
+    /// <summary>They can't be killed while the mission is on (sf_pf_human_set_mission_invulnerable).</summary>
+    public bool Invulnerable { get; set; }
 
     [JsonIgnore] public Vector3 GoalPosition { get => CustomMission.Vec(Goal); set => Goal = CustomMission.Arr(value); }
     [JsonIgnore] public IReadOnlyList<Vector3> PathPoints => Path.Select(CustomMission.Vec).ToList();

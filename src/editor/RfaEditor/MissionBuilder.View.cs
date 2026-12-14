@@ -131,8 +131,30 @@ sealed partial class MissionBuilder
                             });
                         foreach (SquadPlacement q in a.Squads) AddSquad(markers, q, a.Squads, MissionMarkerKind.Squad, chosen, $"Objective {number}: reinforcements", pickEvent);
                         foreach (LevelObject g in a.Objects)
-                            markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, chosen) { Key = (g, "removed"), Label = $"Removed by an event: {g}", Pick = pickEvent });
+                            markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, chosen)
+                            {
+                                Key = (g, "removed"), Label = a.Kind == EventActionKind.RemoveObjects ? $"Removed by an event: {g}" : $"Objective {number}: {a.Summary}: {g}", Pick = pickEvent,
+                            });
+                        // A cutscene's cameras (and where each moving one ends)
+                        for (int k = 0; k < a.Shots.Count; k++)
+                        {
+                            CameraShot shot = a.Shots[k];
+                            markers.Add(new MissionMarker(shot.FromPosition, 0, MissionMarkerKind.EventPlace, chosen)
+                            {
+                                Key = (shot, "from"), Label = $"Objective {number}: cutscene shot {k + 1}", MoveTo = p => shot.FromPosition = p, Pick = pickEvent,
+                            });
+                            if (shot.Moves)
+                                markers.Add(new MissionMarker(shot.ToPosition, 0, MissionMarkerKind.EventPlace, chosen)
+                                {
+                                    Key = (shot, "to"), Label = $"Objective {number}: cutscene shot {k + 1}'s end", MoveTo = p => shot.ToPosition = p, Pick = pickEvent,
+                                });
+                        }
                     }
+                    if (ev.When == EventWhen.LooksAt)
+                        markers.Add(new MissionMarker(ev.AreaPosition, 0, MissionMarkerKind.EventPlace, chosen)
+                        {
+                            Key = (ev, "looked"), Label = $"Objective {number}: an event happens when the player looks here", MoveTo = p => theEvent.AreaPosition = p, Pick = pickEvent,
+                        });
                 }
                 switch (o.Kind)
                 {

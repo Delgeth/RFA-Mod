@@ -128,6 +128,7 @@ sealed partial class MissionBuilder
         into.Children.Add(Labelled("Voice", Choice(q.Voice, PersonaNames(), v => q.Voice = v)));
         into.Children.Add(Note("Voice: the persona they shout and talk with (sf_af_set_voice_persona); empty keeps the squad's own. " +
                                "It's loaded with the mission (added to its personas)."));
+        SquadExtras(into, q, Done);
     }
 
     /// <summary>An objective's spawn waves (Kill squads, Hold out): on or off, and each wave's trigger, points and delays.</summary>

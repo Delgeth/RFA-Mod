@@ -51,6 +51,14 @@ public static class MissionPack
     public static string MissionsFile(string root) => Path.Combine(root, "build", Ours, "custom_missions.json");
 
     /// <summary>
+    /// A mission's thumbnail picture, if it has one (build\dlc07\thumbnails\&lt;mission&gt;.png; the editor makes it from the
+    /// level's view): the editor puts it into the game's interface pictures as <see cref="ThumbnailImage"/>, which the
+    /// mission's row names, and the save and load screens show it beside its saves.
+    /// </summary>
+    public static string ThumbnailFile(string root, string mission) => Path.Combine(root, "build", Ours, "thumbnails", mission + ".png");
+    public static string ThumbnailImage(string mission) => "ui_mission_rfa_" + mission.ToLowerInvariant();
+
+    /// <summary>
     /// The squads a mission can spawn: the game's (squads.xtbl, given as its text) and Path to War's, by name, each once.
     /// </summary>
     public static List<string> SquadNames(string gameFolder, string? baseSquadsTable)
@@ -168,7 +176,7 @@ public static class MissionPack
                 table = key.ToLowerInvariant() switch
                 {
                     "sp_levels" => WithRows(table, rows.Select(SpLevelRow), replace: true),
-                    "missions" => WithRows(table, rows.Select(MissionRow), replace: true),
+                    "missions" => WithRows(table, rows.Select(m => MissionRow(m, File.Exists(ThumbnailFile(root, m.Name)))), replace: true),
                     "rf4_layer_definition" => WithRows(table, rows.Select(m => LayerRow(m, layerFiles.GetValueOrDefault(m.Name) ?? new List<string> { MissionLayer.LayerName(m, layers[m.Name]) })), replace: true),
                     "mission_objectives" => WithRows(table, missions.SelectMany(m => Enumerable.Range(0, m.Objectives.Count).Select(i => ObjectiveRow(m, i))), replace: false),
                     "text" => WithRows(table, strings.Select(s => TextRow(s.Tag)), replace: false),
@@ -280,7 +288,7 @@ public static class MissionPack
     /// checkpoints) and the game's own fields as the mission's settings give them (<see cref="MissionSettings"/>), in the
     /// order the campaign's rows have them; an empty field is left out.
     /// </summary>
-    static string MissionRow(CustomMission m)
+    static string MissionRow(CustomMission m, bool hasThumbnail)
     {
         MissionSettings g = m.Game;
         static string X(string text) => System.Security.SecurityElement.Escape(text.Trim()) ?? "";
@@ -290,7 +298,7 @@ public static class MissionPack
         bool walker = g.StartsInWalker ?? (m.StartVehicle is { Kind: VehicleKind.Vehicle } v && v.Type.Contains("Walker", StringComparison.OrdinalIgnoreCase));
         row.Append("\t<mission>\r\n");
         Field("Name", m.Name);
-        Field("description", MissionLayer.DescriptionId(m));
+        Field("description", MissionLayer.TitleId(m));  // (the load screen's name for its saves: the mission's name)
         Field("reward_salvage", "0");  // (the mission's script gives its salvage: it ends as the mod's missions do)
         Field("crit_area_line", g.CritAreaLine.Trim().Length > 0 ? g.CritAreaLine : "mis_agn_leave_warning_rfc");
         Line("<_Editor>");
@@ -331,7 +339,8 @@ public static class MissionPack
         if (g.CompletionCutscene.Trim().Length > 0)
             Line($"<completion_cutscene>\r\n\t\t\t<Filename>{X(g.CompletionCutscene)}</Filename>\r\n\t\t\t</completion_cutscene>");
         if (g.RestartCheckpoint != 0) Field("Restart_Checkpoint", g.RestartCheckpoint.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        Line($"<Thumbnail>\r\n\t\t\t<Filename>{X(g.Thumbnail.Trim().Length > 0 ? g.Thumbnail : "ui_mission_01dlc.tga")}</Filename>\r\n\t\t\t</Thumbnail>");
+        string thumbnail = hasThumbnail ? ThumbnailImage(m.Name) + ".tga" : g.Thumbnail.Trim().Length > 0 ? g.Thumbnail : "ui_mission_01dlc.tga";
+        Line($"<Thumbnail>\r\n\t\t\t<Filename>{X(thumbnail)}</Filename>\r\n\t\t\t</Thumbnail>");
         Field("Checkpoints", MissionLayer.CheckpointCount(m).ToString(System.Globalization.CultureInfo.InvariantCulture));
         row.Append("\t\t</mission>\r\n\r\n");
         return row.ToString();

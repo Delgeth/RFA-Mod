@@ -61,6 +61,8 @@ public static class MissionLayer
     /// <summary>A mission's objective string IDs, in order (the HUD lines; in the pack's strings and mission_objectives table).</summary>
     public static string ObjectiveId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}";
     public static string DescriptionId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_DESC";
+    /// <summary>The mission's name as the game shows it from its missions row's description (the load and save screens' list).</summary>
+    public static string TitleId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_TITLE";
     /// <summary>The countdown's line for a time limit, and for being out of the mission's area.</summary>
     public static string TimeLimitId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_TIME";
     public static string LeaveAreaId(CustomMission mission) => $"RFA_{mission.Name.ToUpperInvariant()}_LEAVE";
@@ -68,6 +70,11 @@ public static class MissionLayer
     public static string BossId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_BOSS";
     public static string UseId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_USE";
     public static string BriefingId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_BRIEF";
+    /// <summary>An objective's counter's line.</summary>
+    public static string CounterId(CustomMission mission, int index) => $"RFA_{mission.Name.ToUpperInvariant()}_{index + 1}_COUNT";
+    /// <summary>A briefing's or debriefing's title (line -1) and lines.</summary>
+    public static string BriefId(CustomMission mission, int line) => $"RFA_{mission.Name.ToUpperInvariant()}_B{(line < 0 ? "T" : (line + 1).ToString())}";
+    public static string DebriefId(CustomMission mission, int line) => $"RFA_{mission.Name.ToUpperInvariant()}_D{(line < 0 ? "T" : (line + 1).ToString())}";
     /// <summary>A scripted event's message (objective, event, action: each from 0).</summary>
     public static string EventMessageId(CustomMission mission, int objective, int ev, int action) =>
         $"RFA_{mission.Name.ToUpperInvariant()}_{objective + 1}_E{ev + 1}_{action + 1}";
@@ -80,6 +87,7 @@ public static class MissionLayer
     public static IEnumerable<(string Id, string Text)> Strings(CustomMission m)
     {
         yield return (DescriptionId(m), m.Description.Trim().Length > 0 ? m.Description.Trim() : m.MenuName);
+        yield return (TitleId(m), m.MenuName);
         for (int i = 0; i < m.Objectives.Count; i++)
         {
             string text = m.Objectives[i].Text.Trim();
@@ -98,9 +106,19 @@ public static class MissionLayer
         for (int i = 0; i < m.Objectives.Count; i++)
             for (int e = 0; e < m.Objectives[i].Events.Count; e++)
                 for (int a = 0; a < m.Objectives[i].Events[e].Actions.Count; a++)
-                    if (m.Objectives[i].Events[e].Actions[a] is { Kind: EventActionKind.Message or EventActionKind.Radio } message
+                    if (m.Objectives[i].Events[e].Actions[a] is { Kind: EventActionKind.Message or EventActionKind.Radio or EventActionKind.Banner } message
                         && message.Text.Trim().Length > 0)
                         yield return (EventMessageId(m, i, e, a), message.Text.Trim());
+        for (int i = 0; i < m.Objectives.Count; i++)
+            if (m.Objectives[i] is { ShowCounter: true, TakesCounter: true } o)
+                yield return (CounterId(m, i), o.CounterText.Trim().Length > 0 ? o.CounterText.Trim() : o.Text.Trim().Length > 0 ? o.Text.Trim() : o.DefaultText);
+        foreach (var (screen, id) in new (MissionScreen, Func<CustomMission, int, string>)[] { (m.Briefing, BriefId), (m.Debriefing, DebriefId) })
+        {
+            if (!screen.On) continue;
+            if (screen.Title.Trim().Length > 0) yield return (id(m, -1), screen.Title.Trim());
+            for (int k = 0; k < screen.Lines.Count; k++)
+                if (screen.Lines[k].Trim().Length > 0) yield return (id(m, k), screen.Lines[k].Trim());
+        }
     }
 
     /// <summary>
@@ -138,6 +156,7 @@ public static class MissionLayer
         public int AreaCheckpoint;                      // its checkpoint area's index (saved on walking in while it runs), or 0
         public ZoneObject? CheckpointTrigger;           // ...and that area
         public readonly Dictionary<MissionEvent, ZoneObject> EventTriggers = [];             // events on reaching an area
+        public readonly Dictionary<MissionEvent, ZoneObject> EventPlaces = [];               // a dummy an event looks for (LooksAt)
         public readonly Dictionary<EventAction, ZoneObject> ActionPlaces = [];               // a dummy where an action happens
         public readonly Dictionary<EventAction, List<ZoneObject>> ActionNodes = [];          // reinforcements' spawn nodes
         public readonly Dictionary<EventAction, ZoneObject> Conversations = [];              // conversations' object_prepared_audio
@@ -341,6 +360,8 @@ public static class MissionLayer
             foreach (MissionEvent ev in mission.Objectives[i].Events)
             {
                 if (ev.HasArea) parts[i].EventTriggers[ev] = Trigger(zone, NewHandle(), ev.AreaPosition, ev.Radius, ev.Shape);
+                if (ev.When == EventWhen.LooksAt)
+                    parts[i].EventPlaces[ev] = Add(zone, "object_dummy", NewHandle(), ev.AreaPosition, 0.5f, [Text("dummy_type", "None"), Place(ev.AreaPosition, 0)]);
                 foreach (EventAction action in ev.Actions)
                 {
                     if (action.HasPlace)
@@ -363,13 +384,22 @@ public static class MissionLayer
                 }
             }
 
-        // The mission's own objects (placed in the level editor), each a copy with a handle of the layer's, attached to nothing.
+        // The mission's own objects (placed in the level editor), each a copy with a handle of the layer's, attached to nothing;
+        // kept by the handle they had in the editor (0xFFFD....), which events and objectives name them by.
+        var ownObjects = new Dictionary<uint, ZoneObject>();
         foreach (byte[] block in mission.Objects)
         {
             ZoneObject own;
-            try { own = ZoneFile.Copy(ZoneFile.FromBlock(block), NewHandle()); }
+            uint editorHandle;
+            try
+            {
+                ZoneObject kept = ZoneFile.FromBlock(block);
+                editorHandle = kept.Handle;
+                own = ZoneFile.Copy(kept, NewHandle());
+            }
             catch (System.IO.InvalidDataException) { continue; }
             zone.Insert(zone.Objects.Count, own);
+            if ((editorHandle & 0xFFFF0000) == ZoneFile.MissionObjectHandles) ownObjects.TryAdd(editorHandle, own);
         }
 
         // Objects standing in other zones of the world: their handles made those zones' (for their layers, below).
@@ -377,7 +407,7 @@ public static class MissionLayer
 
         // The script, on a dummy at the start
         ZoneObject owner = Add(zone, "object_dummy", NewHandle(), start, 0.5f, [Text("dummy_type", "None"), Place(start, 0)]);
-        LogicScript script = Script(mission, parts, areaTrigger, startVehicle, owner.Handle);
+        LogicScript script = Script(mission, parts, areaTrigger, startVehicle, owner.Handle, ownObjects);
         byte[] buffer = script.Write();
         if (buffer.Length > 0xFFFF) throw new InvalidOperationException($"the mission's script came to {buffer.Length:N0} bytes; a handler holds at most 65,535");
         ZoneObject handler = Add(zone, "object_logic_handler", NewHandle(), Vector3.Zero, 0.5f,
@@ -690,21 +720,82 @@ public static class MissionLayer
     internal static LogicCondition Join(LogicConditionKind kind, IReadOnlyList<LogicCondition> parts) =>
         parts.Count == 1 ? parts[0] : new LogicCondition { Kind = kind, Left = parts[0], Right = Join(kind, parts.Skip(1).ToList()) };
 
-    internal static void Edge(LogicState from, LogicState to, LogicCondition condition, float wait = 0)
+    /// <summary>
+    /// An edge. The game checks a state's edges by priority, 1 first (then in their order), and takes the first that holds:
+    /// ours are 2 (<see cref="Normal"/>), and those that must win over them (failing, being called off, a checkpoint
+    /// restored, the mission ended by an event) <see cref="First"/>.
+    /// </summary>
+    internal static void Edge(LogicState from, LogicState to, LogicCondition condition, float wait = 0, uint priority = Normal)
     {
         LogicEdge edge = LogicObject.NewEdge(from, to);
         edge.Condition = condition;
         edge.MinWait = edge.MaxWait = wait;
+        edge.Priority = priority;
         from.Edges.Add(edge);
     }
+    internal const uint First = 1, Normal = 2;
 
-    static LogicScript Script(CustomMission mission, List<Parts> parts, ZoneObject? areaTrigger, ZoneObject? startVehicle, uint owner)
+    /// <summary>A vector written out (three numbers).</summary>
+    internal static LogicValue Vec(Vector3 v) => new() { Type = LogicValueType.Vector, Form = 0, X = v.X, Y = v.Y, Z = v.Z };
+    internal static LogicValue Vec(float x, float y, float z) => Vec(new Vector3(x, y, z));
+
+    /// <summary>What the script's machines share: its variables made on the way (flags, the cutscene camera's, the end asked for by an event).</summary>
+    sealed class Shared(CustomMission mission, LogicScript script, List<Parts> parts)
+    {
+        public readonly CustomMission Mission = mission;
+        public readonly LogicScript Script = script;
+        public readonly List<Parts> AllParts = parts;
+        /// <summary>The mission's own objects in its layer, by the handle they had in the editor.</summary>
+        public Dictionary<uint, ZoneObject> OwnObjects = [];
+
+        /// <summary>An object of the level, or one of the mission's own (named by its editor handle: its layer's handle then).</summary>
+        public LogicValue Level(uint handle, uint number) =>
+            OwnObjects.TryGetValue(handle, out ZoneObject? own) ? MissionLayer.Obj(own) : MissionLayer.Obj(handle, number);
+        readonly Dictionary<string, int> flags = new(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, int> named = [];
+
+        public int Variable(string name, LogicValueType type, uint form = 0)
+        {
+            if (named.TryGetValue(name, out int known)) return known;
+            int index = Script.Variables.Count;
+            Script.Variables.Add(new LogicValue { Name = name, Type = type, Form = form });
+            named[name] = index;
+            return index;
+        }
+
+        /// <summary>A flag's variable (EventActionKind.SetFlag, EventWhen.FlagSet), by its name.</summary>
+        public int Flag(string name)
+        {
+            name = name.Trim();
+            if (flags.TryGetValue(name, out int known)) return known;
+            return flags[name] = Variable($"Flag{flags.Count + 1}", LogicValueType.Boolean);
+        }
+
+        /// <summary>The mission ended by an event: complete, or failed with a reason (the main machine goes to its end from any state).</summary>
+        public int EndComplete => Variable("EndComplete", LogicValueType.Boolean);
+        public readonly Dictionary<string, int> EndFailed = [];
+        public int EndFailedFor(string reason) =>
+            EndFailed.TryGetValue(reason, out int known) ? known : EndFailed[reason] = Variable($"EndFailed{EndFailed.Count + 1}", LogicValueType.Boolean);
+        public bool EndsByEvent => Mission.Objectives.Any(o => o.Events.Any(e => e.Actions.Any(a => a.Kind == EventActionKind.EndMission)));
+
+        /// <summary>Every place an event's GPS route goes to (a GPS turned off unsets them all).</summary>
+        public IEnumerable<ZoneObject> GpsPlaces => AllParts.SelectMany(p => p.ActionPlaces.Where(x => x.Key.Kind == EventActionKind.Gps).Select(x => x.Value));
+    }
+
+    static LogicScript Script(CustomMission mission, List<Parts> parts, ZoneObject? areaTrigger, ZoneObject? startVehicle, uint owner,
+                              Dictionary<uint, ZoneObject> ownObjects)
     {
         var script = new LogicScript { Owner = owner };
+        var shared = new Shared(mission, script, parts) { OwnObjects = ownObjects };
+        LogicValue Level(uint handle, uint number) => shared.Level(handle, number);
         var eventMachines = new List<LogicObject>();
         var machine = LogicObject.NewStateMachine(MachineName);
         script.Objects.Add(machine);
         LogicState start = machine.States[0];
+        // Side objectives: each in a machine of its own, started by a variable as the mission's flow passes it.
+        var sideMachines = new Dictionary<int, LogicObject>();
+        var sideGo = new Dictionary<int, int>();
+        var sideEntries = new Dictionary<int, LogicState>();
 
         // Each objective's first and last states, made first so the edges can name the next one's; and the states before
         // its first: a wait (for a time, or for the player to reach an area), then its briefing.
@@ -714,12 +805,29 @@ public static class MissionLayer
         for (int i = 0; i < mission.Objectives.Count; i++)
         {
             MissionObjective objective = mission.Objectives[i];
-            LogicState? wait = objective.StartsWhen != ObjectiveStart.Now ? machine.AddState($"O{i + 1}_Wait") : null;
-            LogicState? brief = objective.Briefing.Trim().Length > 0 ? machine.AddState($"O{i + 1}_Brief") : null;
-            begins.Add(machine.AddState($"O{i + 1}"));
-            ends.Add(machine.AddState($"O{i + 1}_Done"));
+            LogicObject om = machine;
+            if (objective.Optional)
+            {
+                om = LogicObject.NewStateMachine($"RFA_Side{i + 1}");
+                om.States[0].Name = new FixedText("Wait");
+                sideMachines[i] = om;
+                sideGo[i] = shared.Variable($"Side{i + 1}", LogicValueType.Boolean);
+            }
+            LogicState? wait = objective.StartsWhen != ObjectiveStart.Now ? om.AddState($"O{i + 1}_Wait") : null;
+            LogicState? brief = objective.Briefing.Trim().Length > 0 ? om.AddState($"O{i + 1}_Brief") : null;
+            begins.Add(om.AddState($"O{i + 1}"));
+            ends.Add(om.AddState($"O{i + 1}_Done"));
             LogicState begin = begins[^1];
-            entries.Add(wait ?? brief ?? begin);
+            if (objective.Optional)
+            {
+                // The flow passes it at once, starting it beside itself.
+                sideEntries[i] = wait ?? brief ?? begin;
+                LogicState pass = machine.AddState($"O{i + 1}_Side");
+                pass.OnEnter.Add(SetVariable(sideGo[i], true));
+                entries.Add(pass);
+                Edge(om.States[0], sideEntries[i], Test("ec_variable_boolean", LogicValue.OfVariable(sideGo[i])));
+            }
+            else entries.Add(wait ?? brief ?? begin);
             if (brief != null)
             {
                 brief.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(BriefingId(mission, i))));
@@ -744,6 +852,9 @@ public static class MissionLayer
         }
         LogicState done = machine.AddState("Done");
         done.OnEnter.Add(Act("sf_of_remove_all_highlights"));
+        // The debriefing screen (if any) before it: where the last objective, a restored checkpoint and an event's
+        // "complete" go.
+        LogicState finish = ScreenStates(machine, mission.Debriefing, "Debrief", DebriefId, mission, done) ?? done;
         string completeReason = CompleteReasonFor(mission);
         if (completeReason == CompleteReason)  // the mission-over screen (or, played from a hub, back to it)
         {
@@ -769,7 +880,8 @@ public static class MissionLayer
         LogicState Failed(string reason = FailedTimeReason)
         {
             if (failures.TryGetValue(reason, out LogicState? known)) return known;
-            LogicState f = machine.AddState(reason == FailedTimeReason ? "Failed" : reason == FailedAllyReason ? "Failed_Ally" : "Failed_Target");
+            LogicState f = machine.AddState(reason == FailedTimeReason ? "Failed" : reason == FailedAllyReason ? "Failed_Ally"
+                                            : reason == FailedTargetReason ? "Failed_Target" : $"Failed_{failures.Count + 1}");
             f.OnEnter.Add(Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), LogicValue.OfText(TimeLimitId(mission))));
             f.OnEnter.Add(Act("sf_of_remove_all_highlights"));
             if (mission.LockInVehicle && startVehicle != null) f.OnEnter.Add(Act("sf_pf_lock_player_in_vehicle", LogicValue.OfBoolean(false)));
@@ -799,15 +911,15 @@ public static class MissionLayer
             {
                 LogicState restored = machine.AddState($"Restore_{parts[i].AreaCheckpoint}");
                 restored.X = 70; restored.Y = 160 + 80 * parts[i].AreaCheckpoint;
-                Edge(start, restored, Test("ec_gem_mission_checkpoint_restore", LogicValue.OfText(mission.Name), LogicValue.OfWhole(parts[i].AreaCheckpoint)));
+                Edge(start, restored, Test("ec_gem_mission_checkpoint_restore", LogicValue.OfText(mission.Name), LogicValue.OfWhole(parts[i].AreaCheckpoint)), priority: First);
                 Edge(restored, entries[i], Test("ec_always_true"), 3);
             }
             if (parts[i].Checkpoint > 0)
             {
                 LogicState restored = machine.AddState($"Restore_{parts[i].Checkpoint}");
                 restored.X = 70; restored.Y = 160 + 80 * parts[i].Checkpoint;
-                Edge(start, restored, Test("ec_gem_mission_checkpoint_restore", LogicValue.OfText(mission.Name), LogicValue.OfWhole(parts[i].Checkpoint)));
-                Edge(restored, i + 1 < entries.Count ? entries[i + 1] : done, Test("ec_always_true"), 3);
+                Edge(start, restored, Test("ec_gem_mission_checkpoint_restore", LogicValue.OfText(mission.Name), LogicValue.OfWhole(parts[i].Checkpoint)), priority: First);
+                Edge(restored, i + 1 < entries.Count ? entries[i + 1] : finish, Test("ec_always_true"), 3);
             }
         }
         // CHECKPOINT REACHED on the HUD for a few seconds whenever one is saved (a machine of its own, told by a variable).
@@ -818,25 +930,38 @@ public static class MissionLayer
             script.Variables.Add(new LogicValue { Name = "CheckpointShown", Type = LogicValueType.Boolean });
             eventMachines.Add(CheckpointMessageMachine(checkpointShown));
         }
-        Edge(start, entries.Count > 0 ? entries[0] : done, Test("ec_always_true"), 3);
+        // The briefing screen (if any), then the first objective.
+        LogicState first = entries.Count > 0 ? entries[0] : finish;
+        Edge(start, ScreenStates(machine, mission.Briefing, "Brief", BriefId, mission, first) ?? first, Test("ec_always_true"), 3);
 
         for (int i = 0; i < mission.Objectives.Count; i++)
         {
             MissionObjective objective = mission.Objectives[i];
             Parts p = parts[i];
             LogicState begin = begins[i], end = ends[i];
-            LogicState next = i + 1 < entries.Count ? entries[i + 1] : done;
+            LogicState next = i + 1 < entries.Count ? entries[i + 1] : finish;
+            LogicObject om = sideMachines.GetValueOrDefault(i) ?? machine;
+            // A side objective: its end and its failure go to its machine's last state; its failure only takes it off the HUD.
+            LogicState? sideOver = null, sideFailed = null;
+            if (objective.Optional)
+            {
+                Edge(entries[i], next, Test("ec_always_true"));
+                sideOver = om.AddState("Over");
+                sideFailed = om.AddState("Failed");
+                Edge(sideFailed, sideOver, Test("ec_always_true"));
+            }
+            LogicState Fail(string reason = FailedTimeReason) => sideFailed ?? Failed(reason);
             LogicValue text = LogicValue.OfText(ObjectiveId(mission, i));
             begin.OnEnter.Add(Act("sf_mf_mission_objective_add", text));
             end.OnEnter.Add(Act("sf_mf_mission_objective_complete", text.Clone(), LogicValue.OfBoolean(true)));
-            Edge(end, next, Test("ec_always_true"), 1.5f);
+            Edge(end, sideOver ?? next, Test("ec_always_true"), 1.5f);
             var states = new List<LogicState> { begin };  // the objective's states, but its last (for a time limit)
 
             // Done: objects of the level taken away (a force field switched off), and its checkpoint.
             foreach (LevelObject gone in objective.RemoveWhenDone)
                 end.OnEnter.Add(gone.Class.Equals("object_force_field", StringComparison.OrdinalIgnoreCase)
-                    ? Act("sf_ff_activate_force_field", Obj(gone.Handle, gone.Number), LogicValue.OfBoolean(false))
-                    : Act("sf_of_delete_object", Obj(gone.Handle, gone.Number)));
+                    ? Act("sf_ff_activate_force_field", Level(gone.Handle, gone.Number), LogicValue.OfBoolean(false))
+                    : Act("sf_of_delete_object", Level(gone.Handle, gone.Number)));
             if (p.Checkpoint > 0)
             {
                 end.OnEnter.Add(Act("sf_mf_checkpoint_save_index", LogicValue.OfWhole(p.Checkpoint)));
@@ -847,7 +972,7 @@ public static class MissionLayer
             // started and that it is done with two of the script's variables (sf_vf_set_boolean into the variable,
             // ec_variable_boolean on it, as the campaign's scripts pass word between their machines).
             // (Its checkpoint area is watched by a machine of its own too, told the same way.)
-            if (objective.Events.Count > 0 || p.AreaCheckpoint > 0)
+            if (objective.Events.Count > 0 || p.AreaCheckpoint > 0 || p.Vehicles.Any(v => v.Vehicle.HasSetup))
             {
                 int started = script.Variables.Count, finished = started + 1;
                 script.Variables.Add(new LogicValue { Name = $"Started{i + 1}", Type = LogicValueType.Boolean });
@@ -855,10 +980,32 @@ public static class MissionLayer
                 begin.OnEnter.Insert(0, SetVariable(started, true));
                 end.OnEnter.Insert(0, SetVariable(finished, true));
                 for (int e = 0; e < objective.Events.Count; e++)
-                    eventMachines.Add(EventMachine(mission, i, e, objective.Events[e], p, started, finished));
+                    eventMachines.Add(EventMachine(shared, i, e, objective.Events[e], p, started, finished));
                 if (p.AreaCheckpoint > 0)
                     eventMachines.Add(CheckpointAreaMachine(i, p, started, finished, checkpointShown));
+                for (int v = 0; v < p.Vehicles.Count; v++)
+                    if (p.Vehicles[v].Vehicle.HasSetup)
+                        eventMachines.Add(VehicleSetupMachine(shared, i, v, p.Vehicles[v].Vehicle, p.Vehicles[v].Node, started));
             }
+
+            // An "x of y" counter on the HUD (the gameplay GUI's widget), its number changed as things are done.
+            // (The widget's ID is the game's handle for it, made by the add when given 0: its kind in the high word, 1 for
+            // an "x of y", and its index; kept in a variable for the change and the remove. An ID of our own is refused, and
+            // so is an icon that isn't one of objective_icon_labels.xtbl's: the add then gives 0.)
+            bool counter = objective.ShowCounter && objective.TakesCounter;
+            int widget = counter ? shared.Variable($"Counter{i + 1}", LogicValueType.Number, 1) : -1;
+            void CounterUp(int of)
+            {
+                if (!counter) return;
+                LogicCall add = Act("sf_gf_add_x_of_y_widget", LogicValue.OfText(CounterId(mission, i)), LogicValue.OfWhole(0), LogicValue.OfWhole(of),
+                                    LogicValue.OfText(objective.Kind == ObjectiveKind.DestroyVehicles ? "destroy_small" : "attack_small"),
+                                    LogicValue.OfWhole(0), LogicValue.OfWhole(0));
+                add.Result = widget;
+                begin.OnEnter.Add(add);
+                end.OnEnter.Insert(0, Act("sf_gf_remove_x_of_y_widget", LogicValue.OfVariable(widget)));
+                sideFailed?.OnEnter.Add(Act("sf_gf_remove_x_of_y_widget", LogicValue.OfVariable(widget)));
+            }
+            LogicCall CounterTo(LogicValue x) => Act("sf_gf_change_x_of_y", LogicValue.OfVariable(widget), x);
 
             LogicCondition Killed() => Join(LogicConditionKind.Or, p.Nodes.Select(n => Test("ec_gem_squad_killed", Obj(n))).ToList());
 
@@ -867,9 +1014,11 @@ public static class MissionLayer
             void CountKills(LogicState from, Func<LogicCondition> noneLeft, string prefix)
             {
                 LogicState counting = from;
+                CounterUp(p.Nodes.Count);
                 for (int k = 1; k < p.Nodes.Count; k++)
                 {
-                    LogicState killed = machine.AddState($"{prefix}{k}");
+                    LogicState killed = om.AddState($"{prefix}{k}");
+                    if (counter) killed.OnEnter.Add(CounterTo(LogicValue.OfWhole(k)));
                     states.Add(killed);
                     Edge(counting, killed, Killed());
                     Edge(counting, end, noneLeft(), counting == begin ? 2 : 1);
@@ -923,7 +1072,7 @@ public static class MissionLayer
             {
                 if (p.Allies.Count == 0) return;
                 foreach (LogicState st in states)
-                    Edge(st, Failed(FailedAllyReason), Join(LogicConditionKind.Or, p.Allies.Select(n => Test("ec_gem_squad_killed", Obj(n))).ToList()));
+                    Edge(st, Fail(FailedAllyReason), Join(LogicConditionKind.Or, p.Allies.Select(n => Test("ec_gem_squad_killed", Obj(n))).ToList()), priority: First);
             }
             void Countdown(string timer)
             {
@@ -954,23 +1103,23 @@ public static class MissionLayer
 
                 case ObjectiveKind.Defend:
                 {
-                    LogicValue target() => Obj(objective.Target, objective.TargetNumber);
+                    LogicValue target() => Level(objective.Target, objective.TargetNumber);
                     begin.OnEnter.Add(Act("sf_of_highlight_objective", target(), LogicValue.OfText("repair")));
                     end.OnEnter.Insert(0, Act("sf_of_remove_highlight", target()));
                     Countdown($"Hold{i + 1}");
                     foreach (LogicState st in states)
-                        Edge(st, Failed(FailedTargetReason), Join(LogicConditionKind.Or,
+                        Edge(st, Fail(FailedTargetReason), Join(LogicConditionKind.Or,
                         [
                             Test("ec_gem_building_destroyed", target()),
                             Test("ec_object_link_percent_destroyed", target(), LogicValue.OfNumber(0.9f)),
-                        ]));
+                        ]), priority: First);
                     break;
                 }
 
                 case ObjectiveKind.UseConsole:
                 {
                     // In its sphere the game's "press X" line shows; pressed there, it's done.
-                    LogicState there = machine.AddState($"O{i + 1}_At");
+                    LogicState there = om.AddState($"O{i + 1}_At");
                     states.Add(there);
                     begin.OnEnter.Add(Act("sf_of_highlight_objective", Obj(p.Marker!), LogicValue.OfText("waypoint")));
                     begin.OnEnter.Add(Act("sf_set_gps_destination_object", Obj(p.Marker!)));
@@ -1020,9 +1169,11 @@ public static class MissionLayer
                     // One state per vehicle destroyed (each one's event moves one on)
                     LogicCondition AnyDestroyed() => Join(LogicConditionKind.Or, p.Vehicles.Select(x => VehicleDestroyed(x.Vehicle, x.Node)).ToList());
                     LogicState counting = begin;
+                    CounterUp(p.Vehicles.Count);
                     for (int k = 1; k < p.Vehicles.Count; k++)
                     {
-                        LogicState gone = machine.AddState($"O{i + 1}_V{k}");
+                        LogicState gone = om.AddState($"O{i + 1}_V{k}");
+                        if (counter) gone.OnEnter.Add(CounterTo(LogicValue.OfWhole(k)));
                         states.Add(gone);
                         gone.EachFrame.AddRange(eachFrame);
                         Edge(counting, gone, AnyDestroyed());
@@ -1036,7 +1187,7 @@ public static class MissionLayer
                 {
                     // Waves: once the last has come (ec_gem_spawn_wave_complete), done when none of its squads are left.
                     StartWaves();
-                    LogicState last = machine.AddState($"O{i + 1}_Last");
+                    LogicState last = om.AddState($"O{i + 1}_Last");
                     states.Add(last);
                     Edge(begin, last, Test("ec_gem_spawn_wave_complete", Obj(p.Wave!)));
                     Edge(last, end, Test("ec_ar_n_squads_left_alive", LogicValue.OfWhole(0), LogicValue.OfText(p.Array!)), 2);
@@ -1056,7 +1207,7 @@ public static class MissionLayer
                     begin.OnEnter.Add(Act("sf_monster_closet_register", Obj(p.Closet!), LogicValue.OfText(p.Array!)));
                     begin.OnEnter.Add(Act("sf_monster_closet_activate", Obj(p.Closet!)));
                     // Once it has spawned, its kills are counted (none left in its array the other way on, as the campaign's).
-                    LogicState spawned = machine.AddState($"O{i + 1}_S");
+                    LogicState spawned = om.AddState($"O{i + 1}_S");
                     states.Add(spawned);
                     Edge(begin, spawned, Test("ec_gem_monster_closet_spawned", Obj(p.Closet!)));
                     CountKills(spawned, () => Test("ec_ar_n_squads_left_alive", LogicValue.OfWhole(0), LogicValue.OfText(p.Array!)), $"O{i + 1}_K");
@@ -1083,9 +1234,28 @@ public static class MissionLayer
                     Edge(begin, end, Test("ec_object_in_trigger", LogicValue.OfPlayer(), Obj(p.Trigger!)));
                     break;
 
+                case ObjectiveKind.CollectSalvage:
+                    Edge(begin, end, Test("ec_player_has_salvage_amount", LogicValue.OfWhole(objective.Count)));
+                    break;
+
+                case ObjectiveKind.KillCount:
+                {
+                    // Its squads' people killed, worked out each frame (see KilledCount); done at its number.
+                    var (reset, eachFrame, killed) = KilledCount(shared, p, $"{i + 1}");
+                    begin.OnEnter.AddRange(reset);
+                    CounterUp(objective.Count);
+                    LogicState counting = om.AddState($"O{i + 1}_Count");
+                    states.Add(counting);
+                    counting.EachFrame.AddRange(eachFrame);
+                    if (counter) counting.EachFrame.Add(CounterTo(LogicValue.OfVariable(killed)));
+                    Edge(begin, counting, Test("ec_always_true"));
+                    Edge(counting, end, Test("ec_variable_number_equal_to_greater_than", LogicValue.OfVariable(killed), LogicValue.OfNumber(objective.Count)), priority: First);
+                    break;
+                }
+
                 case ObjectiveKind.DestroyTarget:
                 {
-                    LogicValue target() => Obj(objective.Target, objective.TargetNumber);
+                    LogicValue target() => Level(objective.Target, objective.TargetNumber);
                     begin.OnEnter.Add(Act("sf_of_highlight_objective", target(), LogicValue.OfText("destroy_large")));
                     end.OnEnter.Insert(0, Act("sf_of_remove_highlight", target()));
                     Edge(begin, end, Join(LogicConditionKind.Or,
@@ -1105,7 +1275,35 @@ public static class MissionLayer
                 begin.OnEnter.Add(Act("sf_lf_start_local_timer", LogicValue.OfText(timer), Ms(objective.TimeLimit)));
                 begin.OnEnter.Add(Act("sf_gf_hud_set_countdown", Ms(objective.TimeLimit), LogicValue.OfText(TimeLimitId(mission))));
                 end.OnEnter.Insert(0, Act("sf_gf_hud_set_countdown", LogicValue.OfWhole(-1), LogicValue.OfText(TimeLimitId(mission))));
-                foreach (LogicState s in states) Edge(s, Failed(), Test("ec_timer_has_expired", LogicValue.OfText(timer)));
+                foreach (LogicState s in states) Edge(s, Fail(), Test("ec_timer_has_expired", LogicValue.OfText(timer)), priority: First);
+            }
+
+            // A side objective failed: off the HUD, with what its end would take away (highlights, the GPS, countdowns, bars).
+            if (sideFailed != null)
+            {
+                sideFailed.OnEnter.InsertRange(0, end.OnEnter.Where(c => c.Function is "sf_of_remove_highlight" or "sf_unset_gps_destination" or "sf_gf_hud_set_countdown"
+                    or "sf_of_remove_squad_highlight" or "sf_of_clear_boss_health" or "sf_spawn_wave_end").Select(Copy));
+                sideFailed.OnEnter.Add(Act("sf_mf_mission_objective_remove", text.Clone()));
+                foreach (LogicCall c in end.OnEnter.Where(c => c.Function == "sf_vf_set_boolean")) sideFailed.OnEnter.Insert(0, Copy(c));
+                int y = 80;
+                foreach (LogicState st in om.States) { st.X = 70 + (y / 80 - 1) % 4 * 180; st.Y = 80 + (y / 80 - 1) / 4 * 90; y += 80; }
+                om.SetFirstState(0);
+                eventMachines.Insert(0, om);
+            }
+        }
+
+        // An event's "end the mission": from any of the main machine's states but its ends, complete or failed.
+        if (shared.EndsByEvent)
+        {
+            var ending = new HashSet<LogicState>(failures.Values) { done, start };
+            foreach (LogicState st in machine.States.ToList())
+            {
+                if (ending.Contains(st) || st.Name.Text.StartsWith("Debrief", StringComparison.Ordinal) || st.Name.Text.StartsWith("Brief", StringComparison.Ordinal)
+                    || st.Name.Text == "Ended") continue;
+                if (mission.Objectives.Any(o => o.Events.Any(e => e.Actions.Any(a => a is { Kind: EventActionKind.EndMission, On: true }))))
+                    Edge(st, finish, Test("ec_variable_boolean", LogicValue.OfVariable(shared.EndComplete)), priority: First);
+                foreach (var (reason, variable) in shared.EndFailed.ToList())
+                    Edge(st, Failed(reason), Test("ec_variable_boolean", LogicValue.OfVariable(variable)), priority: First);
             }
         }
 
@@ -1172,6 +1370,11 @@ public static class MissionLayer
                 else if (!ally) yield return Act("sf_af_orders", Obj(node), LogicValue.OfText("Attack"), LogicValue.OfPlayer());
                 break;
         }
+        // What else they're set up with.
+        if (squad.Weapon.Trim().Length > 0) yield return Act("sf_af_give_weapon", Obj(node), LogicValue.OfText(squad.Weapon.Trim()));
+        if (squad.PerfectAim) yield return Act("sf_af_perfect_aim", Obj(node), LogicValue.OfBoolean(true), LogicValue.OfPlayer());
+        if (squad.IgnorePlayer) yield return Act("sf_af_ignore_player", Obj(node), LogicValue.OfBoolean(true));
+        if (squad.Invulnerable) yield return Act("sf_pf_human_set_mission_invulnerable", Obj(node), LogicValue.OfBoolean(true));
     }
 
     static LogicCall SetVariable(int index, bool value)
@@ -1186,11 +1389,14 @@ public static class MissionLayer
 
     /// <summary>
     /// A scripted event's state machine: waiting for its objective (its "started" variable; "done" for the end), then,
-    /// for a wait or an area, armed until then (called off if the objective is done first), then its actions all at
-    /// once; a message is taken off the HUD after its seconds. Each event happens once.
+    /// for anything but the objective's start and end, armed until what it waits for (called off if the objective is done
+    /// first), then its actions: all at once, but for those with a delay, which wait (in a state each, the edge's wait)
+    /// with the rest after them. Then its cutscene's shots, its radio lines and conversations one after another, and
+    /// what it put on the HUD for some seconds taken off. Each event happens once.
     /// </summary>
-    static LogicObject EventMachine(CustomMission mission, int objective, int index, MissionEvent ev, Parts p, int started, int finished)
+    static LogicObject EventMachine(Shared shared, int objective, int index, MissionEvent ev, Parts p, int started, int finished)
     {
+        CustomMission mission = shared.Mission;
         var machine = LogicObject.NewStateMachine($"RFA_O{objective + 1}_Event{index + 1}");
         LogicState wait = machine.States[0];
         wait.Name = new FixedText("Wait");
@@ -1210,73 +1416,89 @@ public static class MissionLayer
             {
                 LogicState armed = machine.AddState("Armed");
                 Edge(wait, armed, Var(started));
-                if (ev.When == EventWhen.AfterSeconds) Edge(armed, fire, Test("ec_always_true"), ev.Seconds);
-                else
+                Edge(armed, over, Var(finished), priority: First);
+                LogicValue trigger() => Obj(p.EventTriggers[ev]);
+                LogicValue vehicle() => Obj(p.Vehicles[Math.Clamp(ev.Vehicle, 0, p.Vehicles.Count - 1)].Node);
+                switch (ev.When)
                 {
-                    LogicValue trigger() => Obj(p.EventTriggers[ev]);
-                    LogicCondition? set = ev.When switch
+                    case EventWhen.AfterSeconds:
+                        Edge(armed, fire, Test("ec_always_true"), ev.Seconds);
+                        break;
+                    case EventWhen.PlayerKills:
                     {
-                        EventWhen.PlayerLeavesArea => Test("ec_gem_object_exit_trigger", LogicValue.OfPlayer(), trigger()),
-                        EventWhen.EnemyEntersArea => Test("ec_gem_any_human_enter_trigger", trigger()),
-                        EventWhen.AllyReachesArea when p.Allies.Count > 0 =>
-                            Join(LogicConditionKind.Or, p.Allies.Select(n => Test("ec_squad_is_in_trigger", Obj(n), trigger())).ToList()),
-                        EventWhen.AllyReachesArea => null,
-                        _ => Test("ec_object_in_trigger", LogicValue.OfPlayer(), trigger()),
-                    };
-                    if (set != null) Edge(armed, fire, set);
+                        // The objective's squads' people killed, worked out each frame (see KilledCount).
+                        var (reset, eachFrame, killed) = KilledCount(shared, p, $"{objective + 1}_{index + 1}");
+                        armed.OnEnter.AddRange(reset);
+                        LogicState counting = machine.AddState("Counting");
+                        counting.EachFrame.AddRange(eachFrame);
+                        Edge(armed, counting, Test("ec_always_true"));
+                        Edge(counting, over, Var(finished), priority: First);
+                        Edge(counting, fire, Test("ec_variable_number_equal_to_greater_than", LogicValue.OfVariable(killed), LogicValue.OfNumber(ev.Count)));
+                        break;
+                    }
+                    case EventWhen.Chance:
+                    {
+                        // Every so many seconds a roll of the dice: one in Count goes on.
+                        LogicState roll = machine.AddState("Roll");
+                        Edge(armed, roll, Test("ec_always_true"), ev.Seconds);
+                        Edge(roll, over, Var(finished), priority: First);
+                        Edge(roll, fire, Test("ec_dice_roll_sided_dice", LogicValue.OfWhole(ev.Count)));
+                        Edge(roll, armed, Test("ec_always_true"));
+                        break;
+                    }
+                    default:
+                    {
+                        LogicCondition? set = ev.When switch
+                        {
+                            EventWhen.PlayerLeavesArea => Test("ec_gem_object_exit_trigger", LogicValue.OfPlayer(), trigger()),
+                            EventWhen.EnemyEntersArea => Test("ec_gem_any_human_enter_trigger", trigger()),
+                            EventWhen.AllyReachesArea when p.Allies.Count > 0 =>
+                                Join(LogicConditionKind.Or, p.Allies.Select(n => Test("ec_squad_is_in_trigger", Obj(n), trigger())).ToList()),
+                            EventWhen.AllyReachesArea => null,
+                            EventWhen.ButtonPressed => Test("ec_control_button_triggered", LogicValue.OfWhole(ev.Button)),
+                            EventWhen.PlayerUnderAttack => Test("ec_gem_player_under_attack"),
+                            EventWhen.PlayerOutOfCombat => Test("ec_player_out_of_combat"),
+                            EventWhen.WeaponPickedUp => Test("ec_gem_weapon_acquired", LogicValue.OfText(ev.Name.Trim())),
+                            EventWhen.SalvageReached => Test("ec_player_has_salvage_amount", LogicValue.OfWhole(ev.Count)),
+                            EventWhen.VehicleDamaged when p.Vehicles.Count > 0 => Test("ec_gem_vehicle_damaged", vehicle(), LogicValue.OfNumber(ev.Percent / 100)),
+                            EventWhen.VehicleEntered when p.Vehicles.Count > 0 =>
+                                Join(LogicConditionKind.Or, [Test("ec_gem_player_enters_vehicle", vehicle()), Test("ec_player_is_in_specific_vehicle", vehicle())]),
+                            EventWhen.VehicleDamaged or EventWhen.VehicleEntered => null,
+                            EventWhen.LooksAt => Test("ec_camera_looking_at", PositionOf(p.EventPlaces[ev]), LogicValue.OfNumber(0.97f)),
+                            EventWhen.MagnetUsed => Test("ec_gem_magnet_placed", LogicValue.OfObject(0xFFFFFFFF)),
+                            EventWhen.FlagSet => Var(shared.Flag(ev.Name)),
+                            _ => Test("ec_object_in_trigger", LogicValue.OfPlayer(), trigger()),
+                        };
+                        if (set != null) Edge(armed, fire, set);
+                        break;
+                    }
                 }
-                Edge(armed, over, Var(finished));
                 break;
             }
         }
 
-        float messageSeconds = 0;
+        // The actions, in steps: a delayed action starts a step of its own, after the step before by its delay.
+        LogicState step = fire;
+        int steps = 0;
+        float messageSeconds = 0, bannerSeconds = 0;
         for (int a = 0; a < ev.Actions.Count; a++)
         {
             EventAction action = ev.Actions[a];
-            LogicValue name() => LogicValue.OfText(action.Name.Trim());
-            switch (action.Kind)
+            if (action.Delay > 0)
             {
-                case EventActionKind.Explosion:
-                    fire.OnEnter.Add(Act("sf_pf_create_explosion", PositionOf(p.ActionPlaces[action]), name()));
-                    break;
-                case EventActionKind.Effect:
-                    fire.OnEnter.Add(Act("sf_ef_play_effect", name(), PositionOf(p.ActionPlaces[action])));
-                    break;
-                case EventActionKind.Sound:
-                    fire.OnEnter.Add(action.Everywhere
-                        ? Act("sf_audio_play_2D", name())
-                        : Act("sf_audio_play_3D_emitted", name(), PositionOf(p.ActionPlaces[action])));
-                    break;
-                case EventActionKind.CameraShake:
-                    fire.OnEnter.Add(Act("sf_cf_shake_camera", name(), LogicValue.OfNumber(action.Intensity)));
-                    break;
-                case EventActionKind.Reinforcements:
-                    foreach (ZoneObject node in p.ActionNodes[action]) fire.OnEnter.Add(Act("sf_spawn_squad", Obj(node)));
-                    foreach (ZoneObject node in p.ActionNodes[action])
-                        fire.OnEnter.AddRange(OrdersFor(p, node, ally: false));
-                    break;
-                case EventActionKind.Message:
-                    fire.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(EventMessageId(mission, objective, index, a))));
-                    messageSeconds = Math.Max(messageSeconds, action.Seconds);
-                    break;
-                case EventActionKind.GiveWeapon:
-                    fire.OnEnter.Add(Act("sf_pf_give_player_weapon", name(), LogicValue.OfBoolean(true)));
-                    break;
-                case EventActionKind.Teleport:
-                    fire.OnEnter.Add(Act("sf_char_teleport", LogicValue.OfPlayer(), Obj(p.ActionPlaces[action])));
-                    break;
-                case EventActionKind.RemoveObjects:
-                    foreach (LevelObject gone in action.Objects)
-                        fire.OnEnter.Add(gone.Class.Equals("object_force_field", StringComparison.OrdinalIgnoreCase)
-                            ? Act("sf_ff_activate_force_field", Obj(gone.Handle, gone.Number), LogicValue.OfBoolean(false))
-                            : Act("sf_of_delete_object", Obj(gone.Handle, gone.Number)));
-                    break;
-                case EventActionKind.Music:
-                    fire.OnEnter.Add(Act("sf_audio_activate_music_trigger", name()));
-                    break;
+                LogicState later = machine.AddState($"Step{++steps + 1}");
+                Edge(step, later, Test("ec_always_true"), action.Delay);
+                step = later;
             }
+            if (action.Kind == EventActionKind.Message) messageSeconds = Math.Max(messageSeconds, action.Seconds);
+            if (action.Kind == EventActionKind.Banner) bannerSeconds = Math.Max(bannerSeconds, action.Seconds);
+            step.OnEnter.AddRange(ActionCalls(shared, objective, index, a, action, p));
         }
+
+        // Cutscenes: their shots one after another (each its own state, with the camera set each frame).
+        LogicState before = step;
+        foreach (EventAction cut in ev.Actions.Where(x => x.Kind == EventActionKind.Cutscene && x.Shots.Count > 0))
+            before = CutsceneStates(shared, machine, before, cut, $"Cut{objective + 1}_{index + 1}_{ev.Actions.IndexOf(cut) + 1}");
 
         // Radio lines and conversations, one after another: each waits for the one before to be over (its persona
         // quiet, or its conversation finished; a line of text alone, its seconds), or gives up after a while.
@@ -1284,7 +1506,6 @@ public static class MissionLayer
             && (ev.Actions[a].Kind == EventActionKind.Radio || p.Conversations.ContainsKey(ev.Actions[a]))).ToList();
         if (spoken.Count > 0)
         {
-            LogicState before = fire;
             EventAction? last = null;
             for (int k = 0; k < spoken.Count; k++)
             {
@@ -1309,16 +1530,19 @@ public static class MissionLayer
             LeaveSpoken(before, said, last!);
             if (last is { Kind: EventActionKind.Radio } && last.Text.Trim().Length > 0 || messageSeconds > 0)
                 said.OnEnter.Add(Act("sf_hf_remove_help_message"));
-            Edge(said, over, Test("ec_always_true"));
+            before = said;
+            messageSeconds = 0;
         }
-        else if (messageSeconds > 0)
+        // What it put on the HUD, taken off after its seconds.
+        if (messageSeconds > 0 || bannerSeconds > 0)
         {
             LogicState clear = machine.AddState("Clear");
-            clear.OnEnter.Add(Act("sf_hf_remove_help_message"));
-            Edge(fire, clear, Test("ec_always_true"), messageSeconds);
-            Edge(clear, over, Test("ec_always_true"));
+            if (messageSeconds > 0) clear.OnEnter.Add(Act("sf_hf_remove_help_message"));
+            if (bannerSeconds > 0) clear.OnEnter.Add(Act("sf_gf_remove_banner"));
+            Edge(before, clear, Test("ec_always_true"), Math.Max(messageSeconds, bannerSeconds));
+            before = clear;
         }
-        else Edge(fire, over, Test("ec_always_true"));
+        Edge(before, over, Test("ec_always_true"));
         int x = 70;
         foreach (LogicState st in machine.States) { st.X = x; st.Y = 80; x += 170; }
         machine.SetFirstState(0);
@@ -1338,6 +1562,363 @@ public static class MissionLayer
             }
             Edge(at, next, Test("ec_always_true"), Math.Max(1, done.Seconds) + 20);
         }
+    }
+
+    /// <summary>What one of an event's actions calls (but its spoken lines and its cutscene's shots, which have states of their own).</summary>
+    static IEnumerable<LogicCall> ActionCalls(Shared shared, int objective, int index, int a, EventAction action, Parts p)
+    {
+        CustomMission mission = shared.Mission;
+        LogicValue name() => LogicValue.OfText(action.Name.Trim());
+        LogicValue place() => PositionOf(p.ActionPlaces[action]);
+        IEnumerable<LogicValue> objects() => action.Objects.Select(o => shared.Level(o.Handle, o.Number));
+        switch (action.Kind)
+        {
+            case EventActionKind.Explosion:
+                yield return Act("sf_pf_create_explosion", place(), name());
+                break;
+            case EventActionKind.Effect:
+                yield return Act("sf_ef_play_effect", name(), place());
+                break;
+            case EventActionKind.Sound:
+                yield return action.Everywhere ? Act("sf_audio_play_2D", name()) : Act("sf_audio_play_3D_emitted", name(), place());
+                break;
+            case EventActionKind.CameraShake:
+                yield return Act("sf_cf_shake_camera", name(), LogicValue.OfNumber(action.Intensity));
+                break;
+            case EventActionKind.Reinforcements:
+                foreach (ZoneObject node in p.ActionNodes[action]) yield return Act("sf_spawn_squad", Obj(node));
+                foreach (ZoneObject node in p.ActionNodes[action])
+                    foreach (LogicCall c in OrdersFor(p, node, ally: false)) yield return c;
+                break;
+            case EventActionKind.Message:
+                yield return Act(action.Optional ? "sf_hf_add_optional_help_message" : "sf_hf_add_help_message", LogicValue.OfText(EventMessageId(mission, objective, index, a)));
+                break;
+            case EventActionKind.GiveWeapon:
+                yield return Act("sf_pf_give_player_weapon", name(), LogicValue.OfBoolean(true));
+                break;
+            case EventActionKind.Teleport:
+                yield return Act("sf_char_teleport", LogicValue.OfPlayer(), Obj(p.ActionPlaces[action]));
+                break;
+            case EventActionKind.RemoveObjects:
+                foreach (LevelObject gone in action.Objects)
+                    yield return gone.Class.Equals("object_force_field", StringComparison.OrdinalIgnoreCase)
+                        ? Act("sf_ff_activate_force_field", shared.Level(gone.Handle, gone.Number), LogicValue.OfBoolean(false))
+                        : Act("sf_of_delete_object", shared.Level(gone.Handle, gone.Number));
+                break;
+            case EventActionKind.Music:
+                yield return Act("sf_audio_activate_music_trigger", name());
+                break;
+            case EventActionKind.Banner:
+                yield return Act("sf_gf_gui_change_banner", LogicValue.OfText(EventMessageId(mission, objective, index, a)));
+                break;
+            case EventActionKind.Hud:
+                yield return Act(action.On ? "sf_hf_show_hud" : "sf_hf_hide_hud");
+                break;
+            case EventActionKind.Fade:
+                yield return Act(action.On ? "sf_hud_fade_in" : "sf_hud_fade_out", LogicValue.OfNumber(action.Seconds));
+                break;
+            case EventActionKind.MapMarker:
+                foreach (LogicValue o in objects()) yield return Act("sf_minimap_set_critical_blip", o, LogicValue.OfBoolean(action.On));
+                break;
+            case EventActionKind.Gps:
+                if (action.On) yield return Act("sf_set_gps_destination_object", Obj(p.ActionPlaces[action]));
+                else foreach (ZoneObject at in shared.GpsPlaces) yield return Act("sf_unset_gps_destination", Obj(at));
+                break;
+            case EventActionKind.EndMission:
+                yield return SetVariable(action.On ? shared.EndComplete : shared.EndFailedFor(FailReason(action)), true);
+                break;
+            case EventActionKind.PlayerSetting:
+            {
+                LogicValue on = LogicValue.OfBoolean(action.On);
+                string? function = action.Name switch
+                {
+                    "unlimited_ammo" => "sf_pf_set_unlimited_ammo",
+                    "walk_only" => "sf_pf_set_forced_walk",
+                    "jump" => "sf_pf_player_enable_jump",
+                    "flashlight" => "sf_lf_toggle_player_light",
+                    "controls" => "sf_control_enable_player_input",
+                    "salvage_drops" => "sf_gf_enable_salvage",
+                    _ => null,
+                };
+                if (function != null) yield return Act(function, on);
+                break;
+            }
+            case EventActionKind.UnlockWeapon:
+                yield return Act("sf_pf_player_unlock_weapon", name());
+                break;
+            case EventActionKind.Lights:
+                foreach (LogicValue o in objects())
+                {
+                    if (action.SetsColor) yield return Act("sf_lf_change_light_color", o.Clone(), Vec(action.ColorValue));
+                    if (action.SetsAmount) yield return Act("sf_lf_change_light_intensity", o.Clone(), LogicValue.OfNumber(action.Amount));
+                    yield return Act("sf_lf_toggle_light_visibility", o.Clone(), LogicValue.OfBoolean(action.On));
+                }
+                break;
+            case EventActionKind.Fog:
+                yield return Act("sf_ff_tod_set_density", LogicValue.OfNumber(action.Amount));
+                if (action.SetsColor) yield return Act("sf_ff_tod_set_color", Vec(action.ColorValue));
+                break;
+            case EventActionKind.Wind:
+                yield return Act("sf_wf_set_wind_dir", LogicValue.OfNumber(action.Facing));
+                yield return Act("sf_wf_set_wind_speed", LogicValue.OfNumber(action.Amount));
+                break;
+            case EventActionKind.MusicSwitch:
+                yield return Act("sf_audio_set_music_switch", name());
+                break;
+            case EventActionKind.MusicEvent:
+                yield return Act("sf_audio_post_music_event", name());
+                break;
+            case EventActionKind.CombatMusic:
+                yield return Act("sf_audio_set_music_combat_awareness_override", LogicValue.OfBoolean(action.On));
+                break;
+            case EventActionKind.MoveObjects:
+                foreach (LogicValue o in objects()) yield return Act("sf_of_warp_to_position", o, place());
+                break;
+            case EventActionKind.DamageObjects:
+                foreach (LogicValue o in objects()) yield return Act("sf_of_damage_direct", o, LogicValue.OfNumber(action.Amount));
+                break;
+            case EventActionKind.PushObjects:
+            {
+                float yaw = action.Facing * MathF.PI / 180, pitch = action.Pitch * MathF.PI / 180;
+                var way = new Vector3(MathF.Sin(yaw) * MathF.Cos(pitch), MathF.Sin(pitch), MathF.Cos(yaw) * MathF.Cos(pitch));
+                foreach (LogicValue o in objects()) yield return Act("sf_pf_apply_physics_impulse", o, Vec(way), LogicValue.OfNumber(action.Amount));
+                break;
+            }
+            case EventActionKind.ShowObjects:
+                foreach (LogicValue o in objects()) yield return Act(action.On ? "sf_of_show_object" : "sf_of_hide_object", o);
+                break;
+            case EventActionKind.RestoreObjects:
+                foreach (LogicValue o in objects()) yield return Act("sf_of_restore_object", o);
+                break;
+            case EventActionKind.Shapecutter:
+                yield return Act("sf_pf_create_shapecutter", place(), LogicValue.OfNumber(action.Amount));
+                break;
+            case EventActionKind.GiveSalvage:
+                yield return Act("sf_pf_give_salvage", LogicValue.OfWhole((int)MathF.Round(action.Amount)));
+                break;
+            case EventActionKind.DropItem:
+            {
+                float yaw = action.Facing * MathF.PI / 180;
+                yield return Act("sf_item_drop", name(), place(), Vec(MathF.Sin(yaw), 0, MathF.Cos(yaw)));
+                break;
+            }
+            case EventActionKind.Achievement:
+                yield return Act("sf_achievement_unlock", name());
+                break;
+            case EventActionKind.AudioLog:
+                yield return Act("sf_unlock_and_play_audio_log", name(), place());
+                break;
+            case EventActionKind.SetFlag:
+                yield return SetVariable(shared.Flag(action.Name), true);
+                break;
+            case EventActionKind.SquadSetting:
+                foreach (ZoneObject node in p.Nodes.Concat(p.Allies))
+                    yield return action.Name switch
+                    {
+                        "perfect_aim" => Act("sf_af_perfect_aim", Obj(node), LogicValue.OfBoolean(action.On), LogicValue.OfPlayer()),
+                        "ignore_player" => Act("sf_af_ignore_player", Obj(node), LogicValue.OfBoolean(action.On)),
+                        "invulnerable" => Act("sf_pf_human_set_mission_invulnerable", Obj(node), LogicValue.OfBoolean(action.On)),
+                        "kill" => Act("sf_af_kill_squad", Obj(node)),
+                        _ => Act("sf_delete_squad", Obj(node), LogicValue.OfBoolean(true)),
+                    };
+                break;
+        }
+    }
+
+    /// <summary>The squad nodes whose people are counted as killed: the objective's squads and its events' reinforcements.</summary>
+    static List<ZoneObject> KillableNodes(Parts p) => p.Nodes.Concat(p.ActionNodes.Values.SelectMany(n => n)).ToList();
+
+    /// <summary>
+    /// How many of the objective's squads' people have been killed, worked out each frame from how many are alive
+    /// (sf_af_count_squad_members of each node, added up): the most ever alive at once, less those alive now. (The game's
+    /// kill events didn't do: ec_gem_player_kills_human with -1 matches nothing, 0x92C410 looking its node up, and with
+    /// each node it counted none in game.) Returns the calls that set it to 0, the calls for each frame, and its variable.
+    /// </summary>
+    static (List<LogicCall> Reset, List<LogicCall> EachFrame, int Killed) KilledCount(Shared shared, Parts p, string key)
+    {
+        int alive = shared.Variable($"Alive{key}", LogicValueType.Number, 1);
+        int one = shared.Variable($"AliveOne{key}", LogicValueType.Number, 1);
+        int most = shared.Variable($"AliveMost{key}", LogicValueType.Number, 1);
+        int killed = shared.Variable($"Killed{key}", LogicValueType.Number, 1);
+        var each = new List<LogicCall> { SetNumber(alive, 0) };
+        foreach (ZoneObject node in KillableNodes(p))
+        {
+            LogicCall count = Act("sf_af_count_squad_members", Obj(node));
+            count.Result = one;
+            LogicCall add = Act("sf_vf_add_to_number", LogicValue.OfVariable(alive), LogicValue.OfVariable(one));
+            add.Result = alive;
+            each.Add(count);
+            each.Add(add);
+        }
+        LogicCall max = Act("sf_vf_maximize_variable", LogicValue.OfVariable(most), LogicValue.OfVariable(alive));
+        max.Result = most;
+        LogicCall less = Act("sf_vf_subtract_from_number", LogicValue.OfVariable(most), LogicValue.OfVariable(alive));
+        less.Result = killed;
+        each.Add(max);
+        each.Add(less);
+        return ([SetNumber(most, 0), SetNumber(killed, 0)], each, killed);
+    }
+
+    /// <summary>Why the mission fails when an event ends it (the mission-over screen's line): the action's text, or a line of ours.</summary>
+    internal static string FailReason(EventAction action)
+    {
+        string text = action.Text.Trim().ToUpperInvariant();
+        return text.Length > 0 ? (text.Length > MostReason ? text[..MostReason] : text) : FailedEventReason;
+    }
+    public const string FailedEventReason = "RFA_FAILED";
+    /// <summary>The most characters of a reason (the script keeps a string in 32 bytes).</summary>
+    public const int MostReason = 31;
+
+    /// <summary>
+    /// A cutscene's states after <paramref name="before"/>: the player's controls off, then each
+    /// shot for its seconds, the camera set each frame (sf_cf_set_camera holds for a frame): still, or moving from its
+    /// first place to its last, the fraction of the shot left read from a timer (sf_vf_get_timer_ms over its length) and the
+    /// camera's places lerped by it; then the controls back and the camera the player's again. Returns the last state.
+    /// </summary>
+    static LogicState CutsceneStates(Shared shared, LogicObject machine, LogicState before, EventAction cut, string timer)
+    {
+        int left = shared.Variable("CamLeft", LogicValueType.Number, 1);
+        int part = shared.Variable("CamPart", LogicValueType.Number, 1);
+        int eye = shared.Variable("CamEye", LogicValueType.Vector);
+        int at = shared.Variable("CamAt", LogicValueType.Vector);
+        LogicValue up() => Vec(0, 1, 0);
+        int n = machine.States.Count(st => st.Name.Text.StartsWith("Shot", StringComparison.Ordinal));
+        var shots = new List<LogicState>();
+        var timers = new List<string>();
+        foreach (CameraShot shot in cut.Shots)
+        {
+            LogicState st = machine.AddState($"Shot{++n}");
+            shots.Add(st);
+            string shotTimer = $"{timer}_{shots.Count}";
+            timers.Add(shotTimer);
+            st.OnEnter.Add(Act("sf_lf_start_local_timer", LogicValue.OfText(shotTimer), Ms(shot.Seconds)));
+            if (shot.Moves)
+            {
+                LogicCall read = Act("sf_vf_get_timer_ms", LogicValue.OfText(shotTimer));
+                read.Result = left;
+                LogicCall fraction = Act("sf_vf_divide_number", LogicValue.OfVariable(left), LogicValue.OfNumber(shot.Seconds * 1000));
+                fraction.Result = part;
+                LogicCall where = Act("sf_vf_lerp_vector_variable", LogicValue.OfVariable(part), Vec(shot.ToPosition), Vec(shot.FromPosition));
+                where.Result = eye;
+                LogicCall looking = Act("sf_vf_lerp_vector_variable", LogicValue.OfVariable(part), Vec(shot.LookToPosition), Vec(shot.LookFromPosition));
+                looking.Result = at;
+                st.EachFrame.AddRange([read, fraction, where, looking, Act("sf_cf_set_camera", LogicValue.OfVariable(eye), LogicValue.OfVariable(at), up())]);
+            }
+            else st.EachFrame.Add(Act("sf_cf_set_camera", Vec(shot.FromPosition), Vec(shot.LookFromPosition), up()));
+        }
+        // (Not sf_cf_start_cutscene: it pushes interface screen 19, the game's cutscene screen, which outside a real
+        // cutscene is black over everything. The player's controls are taken instead.)
+        shots[0].OnEnter.Insert(0, Act("sf_control_enable_player_input", LogicValue.OfBoolean(false)));
+        LogicState end = machine.AddState($"CutEnd{n}");
+        end.OnEnter.Add(Act("sf_control_enable_player_input", LogicValue.OfBoolean(true)));
+        end.OnEnter.Add(Act("sf_cf_attach_camera_to_player"));
+        // Into the first at once; each shot on to the next when its timer runs out. (Not an edge's wait: while an edge
+        // waits, the state's each-frame calls don't run, and the camera was set for one frame only: no shot showed.)
+        Edge(before, shots[0], Test("ec_always_true"));
+        for (int k = 0; k < shots.Count; k++)
+            Edge(shots[k], k + 1 < shots.Count ? shots[k + 1] : end, Test("ec_timer_has_expired", LogicValue.OfText(timers[k])));
+        return end;
+    }
+
+    static LogicCall SetNumber(int index, float value)
+    {
+        LogicCall call = Act("sf_vf_set_number", LogicValue.OfNumber(value));
+        call.Result = index;
+        return call;
+    }
+
+    /// <summary>A copy of a call (its arguments copied too).</summary>
+    static LogicCall Copy(LogicCall c)
+    {
+        LogicCall copy = c.IsTest ? LogicCall.NewTest(c.Function) : LogicCall.NewAction(c.Function);
+        copy.Result = c.Result;
+        copy.Unknown = c.Unknown;
+        copy.Arguments.AddRange(c.Arguments.Select(a => a.Clone()));
+        return copy;
+    }
+
+    /// <summary>
+    /// A briefing or debriefing screen's states, ahead of <paramref name="then"/> (null when it has none): the player's
+    /// controls off, its title in the gameplay GUI's banner and its lines
+    /// in the message box one after another, each held until a button is pressed (after a moment, so a press already down
+    /// isn't taken) or for its share of the seconds; then all of it put back. Returns the first state.
+    /// </summary>
+    static LogicState? ScreenStates(LogicObject machine, MissionScreen screen, string name, Func<CustomMission, int, string> lineId, CustomMission mission, LogicState then)
+    {
+        if (!screen.On) return null;
+        var lines = screen.Lines.Select((l, k) => (Text: l.Trim(), k)).Where(x => x.Text.Length > 0).ToList();
+        LogicState first = machine.AddState(name);
+        first.OnEnter.Add(Act("sf_control_enable_player_input", LogicValue.OfBoolean(false)));
+        if (screen.Title.Trim().Length > 0) first.OnEnter.Add(Act("sf_gf_gui_change_banner", LogicValue.OfText(lineId(mission, -1))));
+        LogicState end = machine.AddState($"{name}End");
+        end.OnEnter.Add(Act("sf_hf_remove_help_message"));
+        end.OnEnter.Add(Act("sf_gf_remove_banner"));
+        end.OnEnter.Add(Act("sf_control_enable_player_input", LogicValue.OfBoolean(true)));
+        Edge(end, then, Test("ec_always_true"));
+        float each = lines.Count > 0 ? screen.Seconds / lines.Count : screen.Seconds;
+        LogicState at = first;
+        if (lines.Count == 0) Hold(first, end);
+        for (int k = 0; k < lines.Count; k++)
+        {
+            LogicState line = k == 0 ? first : machine.AddState($"{name}{k + 1}");
+            if (k > 0) Hold(at, line);
+            // (The help box queues what it's given: each line takes the one before off first, or the lines clicked through
+            // pile up and then flash by one after another.)
+            if (k > 0) line.OnEnter.Add(Act("sf_hf_remove_help_message"));
+            line.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(lineId(mission, lines[k].k))));
+            at = line;
+        }
+        if (lines.Count > 0) Hold(at, end);
+        return first;
+
+        void Hold(LogicState from, LogicState to)
+        {
+            if (!screen.WaitForButton) { Edge(from, to, Test("ec_always_true"), Math.Max(0.5f, each)); return; }
+            // A press, from no button held: a moment first, then every button let go, then one pressed. ("Any triggered"
+            // alone took one click for several lines in game: lines went by a second apart once one was taken.) A line
+            // that waits too long (a button the game holds down, the controls off) goes on by itself after 20 s.
+            string stem = from.Name.Text[..Math.Min(from.Name.Text.Length, 12)];
+            LogicState up = machine.AddState($"{stem}_U");
+            LogicState ready = machine.AddState($"{stem}_R");
+            // (The 20 s is a timer, not an edge's wait: an edge whose condition holds is taken, its wait then only delays it,
+            // and no other edge of the state is looked at meanwhile.)
+            Edge(from, up, Test("ec_always_true"), 0.75f);
+            up.OnEnter.Add(Act("sf_lf_start_local_timer", LogicValue.OfText(name + "Hold"), Ms(20)));
+            LogicCondition Late() => Test("ec_timer_has_expired", LogicValue.OfText(name + "Hold"));
+            Edge(up, ready, Not(Test("ec_control_any_pressed")));
+            Edge(up, to, Late());
+            Edge(ready, to, Test("ec_control_any_pressed"), priority: First);
+            Edge(ready, to, Late());
+        }
+    }
+
+    /// <summary>
+    /// A vehicle's set-up once it's there: after its objective has started and the vehicle has spawned, its handle read from
+    /// its node (sf_vf_get_vehicle_from_node), and what the mission asks of it done to it.
+    /// </summary>
+    static LogicObject VehicleSetupMachine(Shared shared, int objective, int index, VehiclePlacement v, ZoneObject node, int started)
+    {
+        var machine = LogicObject.NewStateMachine($"RFA_O{objective + 1}_Vehicle{index + 1}");
+        LogicState wait = machine.States[0];
+        wait.Name = new FixedText("Wait");
+        LogicState armed = machine.AddState("Armed");
+        LogicState setup = machine.AddState("Setup");
+        int handle = shared.Variable($"Vehicle{objective + 1}_{index + 1}", LogicValueType.Object);
+        LogicCall read = Act("sf_vf_get_vehicle_from_node", Obj(node));
+        read.Result = handle;
+        setup.OnEnter.Add(read);
+        LogicValue it() => LogicValue.OfVariable(handle);
+        if (v.NeverDies) setup.OnEnter.Add(Act("sf_vehicle_never_die", it(), LogicValue.OfBoolean(true)));
+        if (v.Health < 100) setup.OnEnter.Add(Act("sf_vehicle_set_health", it(), LogicValue.OfNumber(v.Health / 100)));
+        if (v.Locked) setup.OnEnter.Add(Act("sf_of_vehicle_lock_position", it(), LogicValue.OfBoolean(true)));
+        if (v.NoPlayer) setup.OnEnter.Add(Act("sf_of_vehicle_player_enable", it(), LogicValue.OfBoolean(false)));
+        if (v.Immovable) setup.OnEnter.Add(Act("sf_of_vehicle_set_infinite_mass", it(), LogicValue.OfBoolean(true)));
+        if (v.Headlights.Length > 0) setup.OnEnter.Add(Act("sf_vehicle_set_headlights_manual", Obj(node), LogicValue.OfBoolean(v.Headlights == "on")));
+        Edge(wait, armed, Test("ec_variable_boolean", LogicValue.OfVariable(started)));
+        Edge(armed, setup, Test("ec_vehicle_has_spawned", Obj(node)), 0.5f);
+        wait.X = 70; wait.Y = 80; armed.X = 240; armed.Y = 80; setup.X = 410; setup.Y = 80;
+        machine.SetFirstState(0);
+        return machine;
     }
 
     /// <summary>

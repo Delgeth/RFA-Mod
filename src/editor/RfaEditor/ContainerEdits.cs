@@ -37,9 +37,13 @@ static class ContainerEdits
         var replacing = new Dictionary<string, byte[]>(files, StringComparer.OrdinalIgnoreCase);
         Packfile current = workspace.Container(archive, container);
         Packfile original = Packfile.FromBytes(container, workspace.ReadOriginal(archive, container));
+        // (Every file the game's own, and none added: a file put in that the game's container hasn't, as a new level's zone
+        // in its ns_base, keeps the container ours. Going back then dropped the zone, and the level never loaded.)
         bool allOriginal = original.Entries.All(e =>
             (replacing.TryGetValue(e.Name, out byte[]? replacement) ? replacement : current.Read(current.Find(e.Name)!))
-            .AsSpan().SequenceEqual(original.Read(e)));
+            .AsSpan().SequenceEqual(original.Read(e)))
+            && current.Entries.All(e => original.Find(e.Name) != null)
+            && replacing.Keys.All(name => original.Find(name) != null);
         if (!allOriginal) return Replace(workspace, archive, container, replacing);
         return !workspace.IsChanged(archive, container) ? $"{container} is the game's own." : Restore(workspace, archive, container);
     }

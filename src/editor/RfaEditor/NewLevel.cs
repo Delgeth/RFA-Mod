@@ -945,7 +945,7 @@ sealed class NewLevel
     }
 
     /// <summary>A picture file (PNG, JPG, BMP...) scaled to fill <paramref name="width"/> × <paramref name="height"/>, its middle kept.</summary>
-    static RgbaImage LoadPicture(string path, int width, int height)
+    internal static RgbaImage LoadPicture(string path, int width, int height)
     {
         BitmapDecoder decoder = BitmapDecoder.Create(new Uri(path), BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         BitmapSource frame = decoder.Frames[0];

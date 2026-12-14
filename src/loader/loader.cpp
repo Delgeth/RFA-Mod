@@ -1318,6 +1318,7 @@ constexpr FailedReason kFailedReasons[] = {
     {"RFA_FAILED_AREA", "YOU LEFT THE MISSION AREA"},
     {"RFA_FAILED_ALLY", "AN ALLY WAS KILLED"},
     {"RFA_FAILED_TARGET", "THE TARGET WAS DESTROYED"},
+    {"RFA_FAILED", ""},  // an event's "end the mission: failed" with no line of its own
 };
 using MissionFailureFn = void(__cdecl*)(void* call, void* owner, void* args);
 MissionFailureFn g_missionFailure;

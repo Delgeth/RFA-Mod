@@ -145,6 +145,7 @@ sealed partial class MissionBuilder
         part.Children.Add(Note("The hints shown while it loads (Loading_Screens), the one marked First first."));
         part.Children.Add(Labelled("Thumbnail", Choice(g.Thumbnail, CampaignValues(@"<Thumbnail>\s*<Filename>([^<]+)</Filename>"), v => g.Thumbnail = v)));
         part.Children.Add(Note("The picture for save games (a .tga the game has: ui_mission_04.tga)."));
+        ThumbnailPicture(part, m);
 
         part.Children.Add(Heading("Progress", "Game progress"));
         var nextChoices = GameNames("missions.xtbl", "mission").Concat(list.Missions.Select(x => x.Name)).Where(n => !n.Equals(m.Name, StringComparison.OrdinalIgnoreCase))
@@ -195,5 +196,73 @@ sealed partial class MissionBuilder
         part.Children.Add(Labelled("Voice line", Choice(g.CritAreaLine, MissionSettings.CritAreaLines, v => g.CritAreaLine = v)));
         part.Children.Add(Labelled("Text", Choice(g.CritAreaText, ["MISS_RETURN_TO_AREA"], v => g.CritAreaText = v)));
         part.Children.Add(Note("What the game says when the player leaves its critical area (crit_area_line, crit_area_text)."));
+    }
+
+    /// <summary>
+    /// The mission's own thumbnail: a picture of the level (taken from the view, or a picture file) kept as
+    /// build\dlc07\thumbnails\&lt;mission&gt;.png. Build pack puts it into the game's interface pictures and the mission's row
+    /// names it, in place of the Thumbnail above: the save and load screens show it beside the mission's saves.
+    /// </summary>
+    void ThumbnailPicture(StackPanel part, CustomMission m)
+    {
+        string file = MissionPack.ThumbnailFile(root, m.Name);
+        var preview = new System.Windows.Controls.Image { MaxWidth = 260, MaxHeight = 150, Stretch = System.Windows.Media.Stretch.Uniform,
+                                                          HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 4) };
+        var note = Note("");
+        void Show()
+        {
+            preview.Source = null;
+            if (System.IO.File.Exists(file))
+            {
+                try
+                {
+                    var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+                    bitmap.BeginInit();
+                    bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;  // (the file isn't kept open)
+                    bitmap.CreateOptions = System.Windows.Media.Imaging.BitmapCreateOptions.IgnoreImageCache;
+                    bitmap.UriSource = new Uri(file);
+                    bitmap.EndInit();
+                    preview.Source = bitmap;
+                }
+                catch (Exception ex) when (ex is System.IO.IOException or NotSupportedException or InvalidOperationException) { }
+            }
+            note.Text = System.IO.File.Exists(file)
+                ? "The save and load screens show this picture beside the mission's saves (Build pack puts it in the game), with the mission's name."
+                : "No picture of its own: the save and load screens show the Thumbnail above. Point the view at the level and take one.";
+        }
+        void Keep(System.Windows.Media.Imaging.BitmapSource picture)
+        {
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file)!);
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(picture));
+            using (var stream = System.IO.File.Create(file)) encoder.Save(stream);
+            Show();
+            status.Text = $"The thumbnail is kept in {file}; Build pack puts it in the game.";
+        }
+        part.Children.Add(Labelled("Its picture", preview));
+        part.Children.Add(Buttons(
+            MakeButton("Take it from the view", (_, _) =>
+            {
+                if (level.MissionViewPicture() is { } picture) Keep(picture);
+            }),
+            MakeButton("A picture file...", (_, _) =>
+            {
+                var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "Pictures|*.png;*.jpg;*.jpeg;*.bmp|All files|*.*", Title = "A thumbnail for " + m.Name };
+                if (dialog.ShowDialog() != true) return;
+                try
+                {
+                    var decoder = System.Windows.Media.Imaging.BitmapDecoder.Create(new Uri(dialog.FileName), System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                                                                                    System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                    Keep(decoder.Frames[0]);
+                }
+                catch (Exception ex) when (ex is System.IO.IOException or NotSupportedException or System.IO.FileFormatException) { status.Text = "That picture couldn't be read: " + ex.Message; }
+            }),
+            MakeButton("Remove it", (_, _) =>
+            {
+                if (System.IO.File.Exists(file)) System.IO.File.Delete(file);
+                Show();
+            })));
+        part.Children.Add(note);
+        Show();
     }
 }

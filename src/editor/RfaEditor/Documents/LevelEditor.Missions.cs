@@ -53,10 +53,25 @@ public partial class LevelEditor : IMissionLevel
 
     Vector3 IMissionLevel.MissionAimPoint() => PointAhead();
 
+    Vector3 IMissionLevel.MissionEyePoint() => new((float)camera.Position.X, (float)camera.Position.Y, (float)-camera.Position.Z);
+
+    void IMissionLevel.MissionViewFrom(Vector3 eye, Vector3 at)
+    {
+        var way = new Vector3D(at.X - eye.X, at.Y - eye.Y, -(at.Z - eye.Z));
+        if (way.Length < 0.01) return;
+        way.Normalize();
+        if (FollowGameBox.IsChecked == true) FollowGameBox.IsChecked = false;
+        camera.Position = new Point3D(eye.X, eye.Y, -eye.Z);
+        camera.Pitch = Math.Asin(Math.Clamp(way.Y, -1, 1));
+        camera.Yaw = Math.Atan2(way.X, way.Z);
+        UpdateCamera();
+    }
+
     (uint Handle, uint Number, string Label, Vector3 Position, string Class)? IMissionLevel.MissionPickedObject()
     {
-        if (selected == null || !zone.Objects.Contains(selected) || (selected.Handle & 0xFFFF0000) is ZoneFile.EditorOnlyHandles or ZoneFile.MissionObjectHandles) return null;
-        string label = Label(selected);
+        // (A mission's own object may be picked too: the pack's build names it by its handle in the mission's layer.)
+        if (selected == null || !zone.Objects.Contains(selected) || (selected.Handle & 0xFFFF0000) is ZoneFile.EditorOnlyHandles) return null;
+        string label = Label(selected) + (IsMissionObject(selected) ? " [mission]" : "");
         return (selected.Handle, selected.Number, $"{names.Class(selected.ClassHash)} {(label.StartsWith('#') ? "" : label)}".Trim(), selected.Placement.Position, names.Class(selected.ClassHash));
     }
 
@@ -76,6 +91,28 @@ public partial class LevelEditor : IMissionLevel
 
     string? IMissionLevel.MissionGameTable(string fileName) =>
         context.Workspace.ReadAsGameSeesIt(fileName) is { } data ? Encoding.Latin1.GetString(data) : null;
+
+    System.Windows.Media.Imaging.BitmapSource? IMissionLevel.MissionViewPicture()
+    {
+        try
+        {
+            if (gpuView != null && GpuViewBox.IsChecked == true) return gpuView.ReadPixels();
+            int width = (int)Math.Max(1, SceneViewport.ActualWidth), height = (int)Math.Max(1, SceneViewport.ActualHeight);
+            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            var back = new DrawingVisual();
+            using (DrawingContext dc = back.RenderOpen()) dc.DrawRectangle(Theme.Brush("ViewportBrush"), null, new Rect(0, 0, width, height));
+            bitmap.Render(back);
+            bitmap.Render(SceneViewport);
+            return bitmap;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException)
+        {
+            context.Log("The view couldn't be taken as a picture: " + ex.Message);
+            return null;
+        }
+    }
+
+    string IMissionLevel.MissionMakeThumbnail(string image, string pictureFile) => MissionPictures.Make(context.Workspace, image, pictureFile);
 
     string? IMissionLevel.MissionOpenFile(string fileName)
     {
@@ -110,7 +147,15 @@ public partial class LevelEditor : IMissionLevel
         foreach (byte[] block in blocks)
         {
             ZoneObject obj;
-            try { obj = ZoneFile.Copy(ZoneFile.FromBlock(block), NextMissionHandle()); }
+            // Its own handle kept when it is free (events name a mission's objects by it), else a new one.
+            try
+            {
+                ZoneObject kept = ZoneFile.FromBlock(block);
+                uint own = kept.Handle;
+                bool free = (own & 0xFFFF0000) == ZoneFile.MissionObjectHandles && (own & 0xFFFF) is > 0 and < 0xFFFF
+                            && zone.Objects.All(o => o.Handle != own);
+                obj = ZoneFile.Copy(kept, free ? own : NextMissionHandle());
+            }
             catch (Exception ex) when (ex is System.IO.InvalidDataException or InvalidOperationException or ArgumentException)
             {
                 context.Log($"Missions: an object of a mission couldn't be read ({ex.Message}); left out.");

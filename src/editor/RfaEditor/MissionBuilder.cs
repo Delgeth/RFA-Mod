@@ -23,6 +23,12 @@ interface IMissionLevel
     /// <summary>Where the middle of the view points.</summary>
     Vector3 MissionAimPoint();
 
+    /// <summary>Where the view's camera is (a cutscene shot's place).</summary>
+    Vector3 MissionEyePoint();
+
+    /// <summary>Puts the view's camera at a place looking at another (to see a cutscene shot).</summary>
+    void MissionViewFrom(Vector3 eye, Vector3 at);
+
     /// <summary>The picked object, if it is one of the level's own: its handle, number, a name for it and where it is.</summary>
     (uint Handle, uint Number, string Label, Vector3 Position, string Class)? MissionPickedObject();
 
@@ -50,6 +56,12 @@ interface IMissionLevel
 
     /// <summary>Opens a file of the game's (a zone or layer as a level, a table in the table editor); why not, or null.</summary>
     string? MissionOpenFile(string fileName);
+
+    /// <summary>The level's view as it is drawn now (for a mission's thumbnail); null if it can't be had.</summary>
+    System.Windows.Media.Imaging.BitmapSource? MissionViewPicture();
+
+    /// <summary>Puts a picture file into the game's interface pictures as <paramref name="image"/> (MissionPictures). Returns a line for the log.</summary>
+    string MissionMakeThumbnail(string image, string pictureFile);
 
     /// <summary>A file of the game's as the game sees it, or null.</summary>
     byte[]? MissionReadFile(string fileName);
@@ -410,6 +422,15 @@ sealed partial class MissionBuilder : UserControl
             try { said = await Task.Run(() => MissionPack.Build(gameFolder, root, list, squads, vehicleGroups)); }
             finally { level.MissionPackWritten(); }  // (even half written, the old directories no longer fit the files)
             foreach (string line in said) level.MissionLog("Missions: " + line);
+            // The missions' own thumbnails, into the game's interface pictures (their rows name them).
+            foreach (CustomMission withPicture in list.Missions.Where(x => System.IO.File.Exists(MissionPack.ThumbnailFile(root, x.Name))))
+            {
+                try { level.MissionLog("Missions: thumbnail " + level.MissionMakeThumbnail(MissionPack.ThumbnailImage(withPicture.Name), MissionPack.ThumbnailFile(root, withPicture.Name))); }
+                catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException or InvalidOperationException or UnauthorizedAccessException)
+                {
+                    level.MissionLog($"Missions: {withPicture.Name}'s thumbnail couldn't be put in the game: {ex.Message}");
+                }
+            }
             status.Text = said.Count > 0 ? said[^1] : "Built.";
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException)
@@ -427,7 +448,7 @@ sealed partial class MissionBuilder : UserControl
         new() { Text = text, FontWeight = FontWeights.SemiBold, FontSize = 14, Margin = new Thickness(0, 12, 0, 4), Tag = "heading:" + (key ?? text) };
 
     /// <summary>The sections folded away (by key), kept while the window is open; these start folded.</summary>
-    readonly HashSet<string> folded = ["Flow", "Scripted events", "Vehicles, exos and turrets", "Dialog"];
+    readonly HashSet<string> folded = ["Flow", "Scripted events", "Vehicles, exos and turrets", "Dialog", "Briefing"];
 
     /// <summary>
     /// Makes each heading in the panel (not in what it holds) a fold: an expander titled by it, holding what follows up
@@ -713,7 +734,8 @@ sealed partial class MissionBuilder : UserControl
         Group("Go somewhere", ("Reach an area", ObjectiveKind.ReachArea), ("Escort allies", ObjectiveKind.Escort),
               ("Get in a vehicle", ObjectiveKind.EnterVehicle));
         Group("Defend", ("Protect allies", ObjectiveKind.Protect), ("Defend a target", ObjectiveKind.Defend));
-        Group("Do something", ("Destroy a target", ObjectiveKind.DestroyTarget), ("Use something", ObjectiveKind.UseConsole));
+        Group("Do something", ("Destroy a target", ObjectiveKind.DestroyTarget), ("Use something", ObjectiveKind.UseConsole),
+              ("Collect salvage", ObjectiveKind.CollectSalvage), ("Kill a number", ObjectiveKind.KillCount));
         add.ContextMenu = addMenu;
         add.Click += (_, _) => { addMenu.PlacementTarget = add; addMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom; addMenu.IsOpen = true; };
         var listSide = new StackPanel { Width = 250 };
@@ -749,6 +771,7 @@ sealed partial class MissionBuilder : UserControl
 
         var gamePanel = new StackPanel();
         GameSettingsEditor(gamePanel, m);
+        ScreensEditor(missionPanel, m);
         Sectioned(missionPanel);
         Sectioned(playerPanel);
         Sectioned(gamePanel);
@@ -866,6 +889,8 @@ sealed partial class MissionBuilder : UserControl
         ObjectiveKind.UseConsole => "Use something",
         ObjectiveKind.EnterVehicle => "Get in a vehicle",
         ObjectiveKind.DestroyVehicles => "Destroy vehicles",
+        ObjectiveKind.CollectSalvage => "Collect salvage",
+        ObjectiveKind.KillCount => "Kill a number",
         _ => kind.ToString(),
     };
 
@@ -974,6 +999,8 @@ sealed partial class MissionBuilder : UserControl
                 break;
             }
         }
+
+        ObjectiveExtras(part, o, refreshList);
 
         if (o.TakesAttackers)
         {
@@ -1264,6 +1291,7 @@ sealed partial class MissionBuilder : UserControl
         var automatic = new CheckBox { Content = "Automatic turret (fires by itself)", IsChecked = v.Automatic, Margin = new Thickness(0, 3, 0, 3) };
         automatic.Click += (_, _) => { v.Automatic = automatic.IsChecked == true; Changed(); changed(); };
         into.Children.Add(automatic);
+        VehicleExtras(into, v, changed);
     }
 
     /// <summary>The objective's vehicles, exos and turrets.</summary>
@@ -1373,7 +1401,7 @@ sealed partial class MissionBuilder : UserControl
         EventActionKind.Music => "Music",
         EventActionKind.Radio => "Radio line",
         EventActionKind.Conversation => "Conversation",
-        _ => kind.ToString(),
+        _ => MoreActionName(kind) ?? kind.ToString(),
     };
 
     /// <summary>The function and parameter an action's name goes to, for the names to choose from.</summary>
@@ -1447,8 +1475,7 @@ sealed partial class MissionBuilder : UserControl
 
         // When
         var when = new ComboBox { Width = 300, HorizontalAlignment = HorizontalAlignment.Left };
-        foreach (string w in new[] { "When the objective starts", "A while after it starts", "When the player reaches an area", "When the objective is done",
-                                     "When the player leaves an area", "When an enemy gets into an area", "When an ally gets to an area" }) when.Items.Add(w);
+        foreach (string w in WhenNames) when.Items.Add(w);
         when.SelectedIndex = (int)ev.When;
         part.Children.Add(Labelled("When", when));
         var whenPart = new StackPanel();
@@ -1474,13 +1501,14 @@ sealed partial class MissionBuilder : UserControl
                     _ => "Happens when the player gets into the area.",
                 }));
             }
+            else WhenExtras(whenPart, ev, refreshEvents);
         }
         when.SelectionChanged += (_, _) =>
         {
             var chosen = (EventWhen)Math.Max(0, when.SelectedIndex);
             if (chosen == ev.When) return;
             ev.When = chosen;
-            if (ev.HasArea && ev.AreaPosition == Vector3.Zero) ev.AreaPosition = level.MissionAimPoint();
+            if (ev.HasPlace && ev.AreaPosition == Vector3.Zero) ev.AreaPosition = level.MissionAimPoint();
             Changed(); refreshEvents(); ShowWhen(); UpdateMarkers();
         };
         ShowWhen();
@@ -1515,6 +1543,7 @@ sealed partial class MissionBuilder : UserControl
         {
             var a = new EventAction { Kind = (EventActionKind)Math.Max(0, kind.SelectedIndex), AtPosition = level.MissionAimPoint() };
             if (a.Kind == EventActionKind.CameraShake) a.Name = "jump_land";
+            NewActionDefaults(a);
             ev.Actions.Add(a);
             pickedAction = a;
             Changed(); FillActions(); refreshEvents();
@@ -1592,6 +1621,7 @@ sealed partial class MissionBuilder : UserControl
                 text.LostFocus += (_, _) => { if (text.Text != a.Text) { a.Text = text.Text; Changed(); refresh(); } };
                 part.Children.Add(Labelled("Text", text));
                 part.Children.Add(Labelled("Shows (s)", NumberBox(a.Seconds, t => { if (t < 1) return false; a.Seconds = t; return true; })));
+                part.Children.Add(Check("A hint (the player can turn hints off in the options)", a.Optional, v => a.Optional = v));
                 break;
             }
             case EventActionKind.GiveWeapon:
@@ -1632,6 +1662,7 @@ sealed partial class MissionBuilder : UserControl
                 ConversationEditor(part, a, refresh);
                 break;
         }
+        ActionExtras(part, a, refresh);
     }
 
     // ---- Hubs -----------------------------------------------------------------------------------------
