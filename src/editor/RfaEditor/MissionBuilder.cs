@@ -1064,6 +1064,28 @@ sealed partial class MissionBuilder : UserControl
         checkpointPart.Children.Add(Note("Dying after this objective starts the player again here, at the next objective (the last objective has none: the mission is over)."));
         part.Children.Add(checkpointPart);
 
+        // A checkpoint area: saved when the player walks into it while the objective runs
+        var areaCheckpoint = new CheckBox { Content = "Checkpoint area (saved on walking in)", IsChecked = o.CheckpointArea, Margin = new Thickness(0, 6, 0, 3) };
+        var areaCheckpointPart = new StackPanel { IsEnabled = o.CheckpointArea };
+        areaCheckpoint.Click += (_, _) =>
+        {
+            o.CheckpointArea = areaCheckpoint.IsChecked == true;
+            if (o.CheckpointArea && o.CheckpointAreaPosition == Vector3.Zero) o.CheckpointAreaPosition = level.MissionAimPoint();
+            areaCheckpointPart.IsEnabled = o.CheckpointArea;
+            Changed(); refreshList();
+        };
+        part.Children.Add(areaCheckpoint);
+        var areaWhere = new TextBlock { Text = Where(o.CheckpointAreaPosition), VerticalAlignment = VerticalAlignment.Center };
+        areaCheckpointPart.Children.Add(Labelled("Area's middle", areaWhere));
+        ShapeEditor(areaCheckpointPart, o.CheckpointAreaShape, () => o.CheckpointAreaRadius, r => o.CheckpointAreaRadius = r, 1, () => { refreshList(); UpdateMarkers(); });
+        areaCheckpointPart.Children.Add(Labelled("Facing (degrees)", NumberBox(o.CheckpointAreaFacing, f => { o.CheckpointAreaFacing = f; return true; })));
+        areaCheckpointPart.Children.Add(Buttons(
+            MakeButton("Where the view points", (_, _) => { o.CheckpointAreaPosition = level.MissionAimPoint(); areaWhere.Text = Where(o.CheckpointAreaPosition); Changed(); }),
+            MakeButton("At the picked object", (_, _) => { if (Picked() is { } p) { o.CheckpointAreaPosition = p.Position; areaWhere.Text = Where(o.CheckpointAreaPosition); Changed(); } })));
+        areaCheckpointPart.Children.Add(Note("While this objective runs, walking into the area saves a checkpoint (CHECKPOINT REACHED shows). Dying after it, " +
+                                             "or LOAD CHECKPOINT in the pause menu, starts this objective again with the player in the area's middle."));
+        part.Children.Add(areaCheckpointPart);
+
         // What is taken away when it is done
         var gone = new ListBox { MinHeight = 40, MaxHeight = 110 };
         void FillGone()

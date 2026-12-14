@@ -1112,6 +1112,7 @@ bool g_customMissionsReady = false;
 inline const auto FindPack = rfa::game::At<int(__cdecl*)(int pack)>(0x518D60);       // its place in the list, or -1
 inline const auto PackHasSpLevels = rfa::game::At<bool(__cdecl*)(int place)>(0x518DE0);  // record +2: dlcNN_sp_levels.xtbl
 inline const auto SelectPack = rfa::game::At<void(__cdecl*)(int pack)>(0x5196D0);
+inline const auto CurrentPack = rfa::game::At<int(__cdecl*)()>(0x5196E0);  // [0x10F86D4]: the pack being played, -1 the campaign
 inline const auto MenuStartPack = rfa::game::At<void(__cdecl*)()>(0x5919A0);       // the main menu's action 7
 inline const auto MissionPreset = rfa::game::At<void(__cdecl*)(DWORD)>(0x501C00);
 inline const auto MissionNameKey = rfa::game::At<DWORD(__cdecl*)(const char*)>(0xC9B2A0);
@@ -1240,8 +1241,10 @@ char g_customMissionName[32] = {};
 inline const auto SavedMission = rfa::game::At<int(__cdecl*)()>(0x504D70);
 inline const auto MissionIndex = rfa::game::At<int(__cdecl*)(const char* name)>(0x504930);
 bool IsHubName(const char* name);
+void ResumeOurSavedMission(int saved);
 int __cdecl MissionForLevelLoad() {
     const int saved = SavedMission();
+    if (saved != -1 && CurrentPack() == kRfaPack) ResumeOurSavedMission(saved);
     if (saved != -1 || !g_customMissionKey || *kMissionPresetKey != g_customMissionKey || !g_customMissionName[0]) return saved;
     if (g_missionEndedInPlace) {  // complete and played on (MissionEnd.Stay): the level again with none on
         rfa::Log("Custom missions: %s is over; the level loads with no mission", g_customMissionName);
@@ -1534,6 +1537,32 @@ void ShowPendingSector() {
     rfa::Log("Custom missions: SECTOR LIBERATED shows for %s", sector->name.c_str());
 }
 
+// A world opened again from a save (LOAD CHECKPOINT, a death's respawn, a save slot) while our pack is played: its
+// mission (the save's, 0x504D70) is one of ours, and ours again as LoadSpLevel would make it, so our hooks take it
+// for ours (OursPlaying: the game's preset [0x12DF308] its key) and its end, sectors and screens work as they did.
+void ResumeOurSavedMission(int saved) {
+    for (int i = 0, n = SpLevelCount(); i < n; ++i) {
+        const SpLevel* level = SpLevelAt(i);
+        if (!level || level->pack != kRfaPack || MissionIndex(level->mission) != saved) continue;
+        const DWORD key = MissionNameKey(level->mission);
+        const bool already = g_customMissionKey == key && *kMissionPresetKey == key;
+        g_customMissionKey = key;
+        MissionPreset(key);
+        if (_stricmp(g_customMissionName, level->mission) != 0) {
+            strncpy_s(g_customMissionName, level->mission, _TRUNCATE);
+            g_customMissionWon.clear();
+            g_customMissionFailed = false;
+            g_customMissionFailLine.clear();
+            ReadSectors();
+            ReadProgress();
+        }
+        g_missionEndedInPlace = false;
+        g_endInPlaceStage = 0;
+        if (!already) rfa::Log("Custom missions: %s goes on from a save or checkpoint (mission index %d)", level->mission, saved);
+        return;
+    }
+}
+
 void ShowOffer();
 void __cdecl MissionUpdateHook() {
     if (!g_offerToShow.empty()) ShowOffer();
@@ -1735,11 +1764,22 @@ bool IsSingleArchiveLevel(const char* level) {
 // or multiplayer ([0x2685118]), whatever the single flag says, so a custom mission on a level of its own archive asked
 // for ruin01_l0.vpp_pc ("Could not find territory ruin01.rfgzone_pc"). While one of ours loads with the single flag
 // (loader +0x2514 bit 6, set by LoadSpLevel), its archive is asked for as Ruin's are: not streamed, from no pack.
+// A world opened again from a save (LOAD CHECKPOINT; a save slot) doesn't come through LoadSpLevel: the open
+// (0x6C91F0) reads the level's name from the save and asks for its archives streamed, with the single flag clear, so
+// a custom mission's level of its own archive wasn't found ("asked for build\pc\cache\ruin01_l0.vpp_pc"; the load
+// failed, back to the main menu). While our pack is the one being played (0x5196E0, [0x10F86D4]), a level that is
+// one archive is mounted as one, and the single flag is set as LoadSpLevel's load sets it: the open then also skips
+// the world's territory set-up (0x6C9843), as it does for one loaded from the menu.
 inline const auto MountLevelArchives = rfa::game::At<char(__cdecl*)(const char* level, int streamed, int pack)>(0x6B40D0);
 char __cdecl MountLevelArchivesHook(const char* level, int streamed, int pack) {
-    const BYTE flags = *(static_cast<const BYTE*>(kLevelLoader) + 0x2514);
+    BYTE& flags = *(static_cast<BYTE*>(kLevelLoader) + 0x2514);
     if (streamed && g_customMissionKey && (flags & 0x40)) {
         rfa::Log("Custom missions: %s mounted as a level of its own archive (not a streamed world)", level ? level : "?");
+        streamed = 0;
+        pack = -1;
+    } else if (streamed && CurrentPack() == kRfaPack && IsSingleArchiveLevel(level)) {
+        rfa::Log("Custom missions: %s opened again (a checkpoint or a save): mounted as a level of its own archive", level ? level : "?");
+        flags |= 0x40;
         streamed = 0;
         pack = -1;
     }

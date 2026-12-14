@@ -113,6 +113,8 @@ public sealed class CustomMission
         if (Game.Problem() is { } settings) return $"its game settings: {settings}";
         for (int i = 0; i < Objectives.Count; i++)
             if (Objectives[i].Problem() is { } problem) return $"objective {i + 1}: {problem}";
+        // The game keeps a mission's checkpoint as 0 to 11 (sf_mf_checkpoint_save_index takes up to 11; its start is 0).
+        if (MissionLayer.CheckpointCount(this) > 12) return $"{MissionLayer.CheckpointCount(this) - 1} checkpoints: the game takes at most 11 in a mission";
         int patrols = Objectives.SelectMany(o => o.Squads.Concat(o.Allies).Concat(o.Events.SelectMany(e => e.Actions.SelectMany(a => a.Squads))))
                                 .Count(q => q.Orders == SquadOrders.Patrol);
         if (patrols > SquadPlacement.MostPatrols) return $"{patrols} patrolling squads: the game holds at most {SquadPlacement.MostPatrols} patrols at once";
@@ -252,6 +254,17 @@ public sealed class MissionObjective
     public float[] Respawn { get; set; } = [0, 0, 0];
     public float RespawnFacing { get; set; }
 
+    /// <summary>
+    /// A checkpoint the player saves by walking into an area while the objective runs (shown as CHECKPOINT REACHED): dying
+    /// after it, or LOAD CHECKPOINT, starts the objective again, with the player in the area's middle facing
+    /// <see cref="CheckpointAreaFacing"/>.
+    /// </summary>
+    public bool CheckpointArea { get; set; }
+    public float[] CheckpointAreaAt { get; set; } = [0, 0, 0];
+    public float CheckpointAreaRadius { get; set; } = 6;
+    public RegionShape CheckpointAreaShape { get; set; } = new();
+    public float CheckpointAreaFacing { get; set; }
+
     /// <summary>Objects of the level taken away when it is done (a barricade, a door; a force field is switched off).</summary>
     public List<LevelObject> RemoveWhenDone { get; set; } = [];
 
@@ -276,6 +289,7 @@ public sealed class MissionObjective
 
     [JsonIgnore] public Vector3 StartAreaPosition { get => CustomMission.Vec(StartArea); set => StartArea = CustomMission.Arr(value); }
     [JsonIgnore] public Vector3 RespawnPosition { get => CustomMission.Vec(Respawn); set => Respawn = CustomMission.Arr(value); }
+    [JsonIgnore] public Vector3 CheckpointAreaPosition { get => CustomMission.Vec(CheckpointAreaAt); set => CheckpointAreaAt = CustomMission.Arr(value); }
 
     // Destroy a target: an object of the level, by its handle and number there
     public uint Target { get; set; } = 0xFFFFFFFF;
@@ -303,7 +317,7 @@ public sealed class MissionObjective
         _ => Kind.ToString(),
     } + (TimeLimit > 0 && !Timed ? $" (in {TimeLimit:0} s)" : "") + (Text.Length > 0 ? $": \"{Text}\"" : "")
       + (StartsWhen == ObjectiveStart.AfterDelay ? $"  [after {StartDelay:0.#} s]" : StartsWhen == ObjectiveStart.WhenPlayerReaches ? "  [on reaching an area]" : "")
-      + (Checkpoint ? "  [checkpoint]" : "");
+      + (Checkpoint ? "  [checkpoint]" : "") + (CheckpointArea ? "  [checkpoint area]" : "");
 
     /// <summary>Whether its squads are what it is about (killed, or holding out against them).</summary>
     [JsonIgnore] public bool HasSquads => Kind is ObjectiveKind.KillSquads or ObjectiveKind.MonsterCloset or ObjectiveKind.Survive;
@@ -370,6 +384,9 @@ public sealed class MissionObjective
         _ when StartsWhen == ObjectiveStart.WhenPlayerReaches && StartShape.Problem() is { } startShape => $"the area that starts it: {startShape}",
         _ when Briefing.Trim().Length > 0 && BriefingSeconds < 1 => "its briefing shows under a second",
         _ when Checkpoint && RespawnPosition == Vector3.Zero => "its checkpoint has no place to start again",
+        _ when CheckpointArea && CheckpointAreaPosition == Vector3.Zero => "its checkpoint area has no place",
+        _ when CheckpointArea && !CheckpointAreaShape.Box && CheckpointAreaRadius < 1 => "its checkpoint area is under 1 m",
+        _ when CheckpointArea && CheckpointAreaShape.Problem() is { } checkpointShape => $"its checkpoint area: {checkpointShape}",
         _ when Events.Select((e, i) => (e.Problem(), i)).FirstOrDefault(x => x.Item1 != null) is ({ } problem, int at) => $"event {at + 1}: {problem}",
         _ when Events.Any(e => e.When == EventWhen.AllyReachesArea) && !(HasAllies && Allies.Count > 0) => "an event waits for an ally to get somewhere, but the objective has no allies",
         _ => null,

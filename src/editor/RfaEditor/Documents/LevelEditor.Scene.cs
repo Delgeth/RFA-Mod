@@ -106,7 +106,7 @@ public partial class LevelEditor
             });
             eyes.Add(eye);
             objectEyes[obj] = eye;
-            TreeViewItem row = Leaf(kind.Icon, Theme.Brush("DimTextBrush"), Label(obj), null, null, eye);
+            TreeViewItem row = Leaf(kind.Icon, Theme.Brush("DimTextBrush"), Label(obj) + (IsLocked(obj) ? "  (locked)" : ""), null, null, eye);
             row.Tag = obj;
             treeItems[obj] = row;
             item.Items.Add(row);

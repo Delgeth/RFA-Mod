@@ -146,6 +146,12 @@ public partial class LevelEditor : IDocumentParts
         Line("F", "look at the picked object. Esc: pick nothing.");
         Line("Ctrl+D", "duplicate the picked object. Del: delete it. Edit > Add adds an object.");
         Line("Ctrl+Z / Ctrl+Y", "undo / redo. Ctrl+S: save.");
+        Line("Ctrl+click", "add an object to the picked ones, or take it away (in the view or the outliner). Shift + left drag: pick every object in the box (with Ctrl: add them). Ctrl+A: pick every drawn object.");
+        Line("Many picked", "the handles move and turn them all; Ctrl+D, Del and undo take them all. Edit > Save the picked as a group keeps them to place in any level.");
+        Line("End", "drop the picked to the ground. Arrange lines them up or spaces them evenly.");
+        Line("H / I / Shift+H", "hide the picked; show only them (again: back); show every hidden object.");
+        Line("L / Shift+L", "lock the picked (not picked in the view, moved or changed); unlock every one.");
+        Line("Ctrl+1 to 9", "keep where the camera is; 1 to 9 go back there.");
         Line("Sculpting", "hold the left button; Shift does the opposite; [ and ] change the brush's size.");
         text.Inlines.Add(new Run("With an Xbox controller, the log lists its buttons when it connects; the editor guide has them all."));
         try

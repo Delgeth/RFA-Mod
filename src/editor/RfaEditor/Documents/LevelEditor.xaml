@@ -186,6 +186,8 @@
                         <Viewport3D x:Name="SceneViewport" />
                         <!-- The gizmo, in a view of its own on top, so walls never hide it -->
                         <Viewport3D x:Name="GizmoViewport" />
+                        <!-- Shift + drag: the box that picks every object in it (drawn by LevelEditor.Selection.cs) -->
+                        <Canvas x:Name="BoxCanvas" IsHitTestVisible="False" />
                         <!-- Which way the axes point, bottom left (drawn by the code) -->
                         <Canvas x:Name="AxisWidget" Width="64" Height="64" HorizontalAlignment="Left" VerticalAlignment="Bottom"
                                 Margin="10" IsHitTestVisible="False" />
@@ -368,6 +370,45 @@
                           ToolTip="Every chunk, every piece of level geometry, or every object of the picked one's class, in one step to undo">
                     <MenuItem Header="..." />
                 </MenuItem>
+                <Separator />
+                <MenuItem Header="Pick all _drawn" InputGestureText="Ctrl+A" Click="OnPickAllDrawn"
+                          ToolTip="Pick every object of this zone that is drawn now (hide kinds first to narrow it down)" />
+                <MenuItem Header="Pick all of this _class" Click="OnPickAllOfClass"
+                          ToolTip="Pick every drawn object of the picked one's class" />
+                <Separator />
+                <MenuItem Header="Save the picked as a _group..." Click="OnSaveGroup"
+                          ToolTip="Keep the picked objects (and what is attached to them) as a group, to place in any level" />
+                <MenuItem x:Name="PlaceGroupMenu" Header="Place a _group" SubmenuOpened="OnPlaceGroupMenuOpened"
+                          ToolTip="Place a group you saved, where the middle of the view points">
+                    <MenuItem Header="..." />
+                </MenuItem>
+            </MenuItem>
+            <MenuItem Header="_Arrange">
+                <MenuItem Header="_Drop to the ground" InputGestureText="End" Click="OnDropToGround"
+                          ToolTip="Set the picked objects down on the ground or level geometry under them" />
+                <Separator />
+                <MenuItem Header="Line up on _X (east-west)" Tag="X" Click="OnAlign"
+                          ToolTip="Give the picked objects the X of the first one picked" />
+                <MenuItem Header="Line up on _Y (height)" Tag="Y" Click="OnAlign"
+                          ToolTip="Give the picked objects the height of the first one picked" />
+                <MenuItem Header="Line up on _Z (north-south)" Tag="Z" Click="OnAlign"
+                          ToolTip="Give the picked objects the Z of the first one picked" />
+                <Separator />
+                <MenuItem Header="Space evenly along X" Tag="X" Click="OnDistribute"
+                          ToolTip="Space the picked objects evenly between the two furthest apart on X" />
+                <MenuItem Header="Space evenly along Z" Tag="Z" Click="OnDistribute"
+                          ToolTip="Space the picked objects evenly between the two furthest apart on Z" />
+                <MenuItem Header="Space evenly along the _line" Tag="Line" Click="OnDistribute"
+                          ToolTip="Space the picked objects evenly on the line between the two furthest apart" />
+                <Separator />
+                <MenuItem Header="_Hide the picked" InputGestureText="H" Click="OnHidePicked" />
+                <MenuItem Header="Show only the picked (_isolate)" InputGestureText="I" Click="OnIsolatePicked"
+                          ToolTip="Hide every other object of the zone; again to show them" />
+                <MenuItem Header="_Show every hidden object" InputGestureText="Shift+H" Click="OnShowAllHidden" />
+                <Separator />
+                <MenuItem Header="_Lock the picked" InputGestureText="L" Click="OnLockPicked"
+                          ToolTip="Locked objects can't be picked in the view, moved or changed (kept for this level)" />
+                <MenuItem Header="_Unlock every object" InputGestureText="Shift+L" Click="OnUnlockAll" />
             </MenuItem>
             <MenuItem Header="_View">
                 <MenuItem Header="_Helpers" IsCheckable="True" IsChecked="{Binding IsChecked, ElementName=ShowHelpersBox, Mode=TwoWay}" />
@@ -378,6 +419,11 @@
                 <Separator />
                 <MenuItem Header="_Look at the picked object" InputGestureText="F" Click="OnFocusClicked" />
                 <MenuItem Header="_Show the whole zone" Click="OnShowEverything" />
+                <Separator />
+                <MenuItem x:Name="ViewsMenu" Header="Saved _views" SubmenuOpened="OnViewsMenuOpened"
+                          ToolTip="Ctrl+1 to Ctrl+9 keep where the camera is; 1 to 9 go back there (kept for this level)">
+                    <MenuItem Header="..." />
+                </MenuItem>
             </MenuItem>
             <MenuItem Header="_Tools">
                 <MenuItem Header="_Select" InputGestureText="Q" Tag="Select" Click="OnToolMenu" IsChecked="{Binding IsChecked, ElementName=SelectTool, Mode=OneWay}" />

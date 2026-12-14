@@ -265,7 +265,7 @@ sealed class NewLevel
         zoneGroup.Primitives.Add(zonePrimitive);
 
         // ns_base: every file of the level's, its zone too (but its persistent zone, loose beside it).
-        var baseFiles = files.Select(f => (f.Key, f.Value)).Append((name + ".rfgzone_pc", zone)).ToList();
+        var baseFiles = files.Select(f => (f.Key, f.Value)).Append((Key: name + ".rfgzone_pc", Value: zone)).ToList();
         byte[] baseBytes = Packfile.CreateContainer(baseFiles);
         var container = Packfile.FromBytes("ns_base.str2_pc", baseBytes);
         AsmContainer baseEntry = asm.Containers.FirstOrDefault(IsNsBase) ?? new AsmContainer { Name = "ns_base", Type = 17, Flags = 0x80 };

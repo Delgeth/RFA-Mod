@@ -73,7 +73,8 @@ public static class MissionLayer
         $"RFA_{mission.Name.ToUpperInvariant()}_{objective + 1}_E{ev + 1}_{action + 1}";
 
     /// <summary>How many checkpoints the mission has (its start counts as one): its missions row's Checkpoints.</summary>
-    public static int CheckpointCount(CustomMission m) => 1 + m.Objectives.Take(Math.Max(0, m.Objectives.Count - 1)).Count(o => o.Checkpoint);
+    public static int CheckpointCount(CustomMission m) =>
+        1 + m.Objectives.Take(Math.Max(0, m.Objectives.Count - 1)).Count(o => o.Checkpoint) + m.Objectives.Count(o => o.CheckpointArea);
 
     /// <summary>Every string the mission's script names, with its text (for the pack's strings).</summary>
     public static IEnumerable<(string Id, string Text)> Strings(CustomMission m)
@@ -122,7 +123,9 @@ public static class MissionLayer
 
     /// <summary>The lines shown when a mission played from a hub is over (the hub comes back after it).</summary>
     public const string HubCompleteId = "RFA_HUB_MISSION_COMPLETE", HubFailedId = "RFA_HUB_MISSION_FAILED";
-    public static readonly (string Id, string Text)[] HubStrings = [(HubCompleteId, "Mission complete"), (HubFailedId, "Mission failed")];
+    public const string CheckpointReachedId = "RFA_CHECKPOINT_REACHED";
+    public static readonly (string Id, string Text)[] HubStrings =
+        [(HubCompleteId, "Mission complete"), (HubFailedId, "Mission failed"), (CheckpointReachedId, "CHECKPOINT REACHED")];
 
     /// <summary>What the layer holds for one objective.</summary>
     sealed class Parts
@@ -132,6 +135,8 @@ public static class MissionLayer
         public ZoneObject? StartTrigger, StartMarker;  // the area that starts it
         public string? Array;
         public int Checkpoint;                          // its checkpoint's index once done (1, 2, ...), or 0
+        public int AreaCheckpoint;                      // its checkpoint area's index (saved on walking in while it runs), or 0
+        public ZoneObject? CheckpointTrigger;           // ...and that area
         public readonly Dictionary<MissionEvent, ZoneObject> EventTriggers = [];             // events on reaching an area
         public readonly Dictionary<EventAction, ZoneObject> ActionPlaces = [];               // a dummy where an action happens
         public readonly Dictionary<EventAction, List<ZoneObject>> ActionNodes = [];          // reinforcements' spawn nodes
@@ -294,16 +299,13 @@ public static class MissionLayer
         // A player start for each checkpoint, where the player starts again at it (checkpoint_index; the mission's own
         // start is 0), as Path to War's missions have them.
         int checkpoints = 0;
-        for (int i = 0; i < mission.Objectives.Count; i++)
+        ZoneObject Respawn(Vector3 at, float facing, int index)
         {
-            MissionObjective objective = mission.Objectives[i];
-            if (!objective.Checkpoint || i + 1 >= mission.Objectives.Count) continue;  // (after the last, the mission is over)
-            parts[i].Checkpoint = ++checkpoints;
-            ZoneObject respawn = Add(zone, "player_start", NewHandle(), objective.RespawnPosition, 0.5f,
+            ZoneObject start = Add(zone, "player_start", NewHandle(), at, 0.5f,
             [
                 Text("mp_team", "Neutral"),
-                Place(objective.RespawnPosition, objective.RespawnFacing),
-                Value("checkpoint_index", BitConverter.GetBytes(checkpoints)),
+                Place(at, facing),
+                Value("checkpoint_index", BitConverter.GetBytes(index)),
                 Value("Respawn", [1]),
                 Text("mission_info", mission.Name),
                 Value("hub_respawn", [0]),
@@ -311,7 +313,23 @@ public static class MissionLayer
                 Value("initial_spawn", [0]),
                 Value("indoor", [0]),
             ]);
-            respawn.Flags = 1;
+            start.Flags = 1;
+            return start;
+        }
+        for (int i = 0; i < mission.Objectives.Count; i++)
+        {
+            MissionObjective objective = mission.Objectives[i];
+            // A checkpoint area first (it is reached while the objective runs, before it is done): its trigger, and a
+            // player start in its middle, a little above the ground.
+            if (objective.CheckpointArea)
+            {
+                parts[i].AreaCheckpoint = ++checkpoints;
+                parts[i].CheckpointTrigger = Trigger(zone, NewHandle(), objective.CheckpointAreaPosition, objective.CheckpointAreaRadius, objective.CheckpointAreaShape);
+                Respawn(objective.CheckpointAreaPosition + new Vector3(0, 0.5f, 0), objective.CheckpointAreaFacing, checkpoints);
+            }
+            if (!objective.Checkpoint || i + 1 >= mission.Objectives.Count) continue;  // (after the last, the mission is over)
+            parts[i].Checkpoint = ++checkpoints;
+            Respawn(objective.RespawnPosition, objective.RespawnFacing, checkpoints);
         }
         ZoneObject? areaTrigger = mission.AreaOn ? Trigger(zone, NewHandle(), mission.AreaPosition, mission.AreaRadius, mission.AreaShape) : null;
         ZoneObject? startVehicle = mission.StartVehicle is { } sv ? VehicleNode(zone, NewHandle(), sv) : null;
@@ -775,6 +793,15 @@ public static class MissionLayer
         // mission's spawn resource (its people) to stream in (a squad asked for before then isn't made), the first.
         // (The event is caught at once, then the same few seconds' wait in a state of its own.)
         for (int i = 0; i < mission.Objectives.Count; i++)
+        {
+            // A checkpoint area: the objective again, from its start.
+            if (parts[i].AreaCheckpoint > 0)
+            {
+                LogicState restored = machine.AddState($"Restore_{parts[i].AreaCheckpoint}");
+                restored.X = 70; restored.Y = 160 + 80 * parts[i].AreaCheckpoint;
+                Edge(start, restored, Test("ec_gem_mission_checkpoint_restore", LogicValue.OfText(mission.Name), LogicValue.OfWhole(parts[i].AreaCheckpoint)));
+                Edge(restored, entries[i], Test("ec_always_true"), 3);
+            }
             if (parts[i].Checkpoint > 0)
             {
                 LogicState restored = machine.AddState($"Restore_{parts[i].Checkpoint}");
@@ -782,6 +809,15 @@ public static class MissionLayer
                 Edge(start, restored, Test("ec_gem_mission_checkpoint_restore", LogicValue.OfText(mission.Name), LogicValue.OfWhole(parts[i].Checkpoint)));
                 Edge(restored, i + 1 < entries.Count ? entries[i + 1] : done, Test("ec_always_true"), 3);
             }
+        }
+        // CHECKPOINT REACHED on the HUD for a few seconds whenever one is saved (a machine of its own, told by a variable).
+        int checkpointShown = -1;
+        if (parts.Any(p => p.Checkpoint > 0 || p.AreaCheckpoint > 0))
+        {
+            checkpointShown = script.Variables.Count;
+            script.Variables.Add(new LogicValue { Name = "CheckpointShown", Type = LogicValueType.Boolean });
+            eventMachines.Add(CheckpointMessageMachine(checkpointShown));
+        }
         Edge(start, entries.Count > 0 ? entries[0] : done, Test("ec_always_true"), 3);
 
         for (int i = 0; i < mission.Objectives.Count; i++)
@@ -801,12 +837,17 @@ public static class MissionLayer
                 end.OnEnter.Add(gone.Class.Equals("object_force_field", StringComparison.OrdinalIgnoreCase)
                     ? Act("sf_ff_activate_force_field", Obj(gone.Handle, gone.Number), LogicValue.OfBoolean(false))
                     : Act("sf_of_delete_object", Obj(gone.Handle, gone.Number)));
-            if (p.Checkpoint > 0) end.OnEnter.Add(Act("sf_mf_checkpoint_save_index", LogicValue.OfWhole(p.Checkpoint)));
+            if (p.Checkpoint > 0)
+            {
+                end.OnEnter.Add(Act("sf_mf_checkpoint_save_index", LogicValue.OfWhole(p.Checkpoint)));
+                end.OnEnter.Add(SetVariable(checkpointShown, true));
+            }
 
             // Its scripted events, each a state machine of its own beside the mission's: the objective tells them it has
             // started and that it is done with two of the script's variables (sf_vf_set_boolean into the variable,
             // ec_variable_boolean on it, as the campaign's scripts pass word between their machines).
-            if (objective.Events.Count > 0)
+            // (Its checkpoint area is watched by a machine of its own too, told the same way.)
+            if (objective.Events.Count > 0 || p.AreaCheckpoint > 0)
             {
                 int started = script.Variables.Count, finished = started + 1;
                 script.Variables.Add(new LogicValue { Name = $"Started{i + 1}", Type = LogicValueType.Boolean });
@@ -815,6 +856,8 @@ public static class MissionLayer
                 end.OnEnter.Insert(0, SetVariable(finished, true));
                 for (int e = 0; e < objective.Events.Count; e++)
                     eventMachines.Add(EventMachine(mission, i, e, objective.Events[e], p, started, finished));
+                if (p.AreaCheckpoint > 0)
+                    eventMachines.Add(CheckpointAreaMachine(i, p, started, finished, checkpointShown));
             }
 
             LogicCondition Killed() => Join(LogicConditionKind.Or, p.Nodes.Select(n => Test("ec_gem_squad_killed", Obj(n))).ToList());
@@ -1319,6 +1362,50 @@ public static class MissionLayer
         Edge(spawn, board, ride.Kind == VehicleKind.Exo ? Test("ec_always_true") : Test("ec_vehicle_has_spawned", Obj(node)), 1);
         Edge(board, aboard, Test("ec_always_true"), 0.5f);
         spawn.X = 70; spawn.Y = 80; board.X = 240; board.Y = 80; aboard.X = 410; aboard.Y = 80;
+        machine.SetFirstState(0);
+        return machine;
+    }
+
+    /// <summary>
+    /// An objective's checkpoint area: once the objective has started (its "started" variable), the player walking into the
+    /// area saves the checkpoint (sf_mf_checkpoint_save_index) and has CHECKPOINT REACHED shown; once, and not after the
+    /// objective is done. A mission started again from it (ec_gem_mission_checkpoint_restore) goes into the objective
+    /// again, which arms the area again; standing in it then saves the same checkpoint again, which keeps it as it is.
+    /// </summary>
+    static LogicObject CheckpointAreaMachine(int objective, Parts p, int started, int finished, int shown)
+    {
+        var machine = LogicObject.NewStateMachine($"RFA_O{objective + 1}_Checkpoint");
+        LogicState wait = machine.States[0];
+        wait.Name = new FixedText("Wait");
+        LogicState armed = machine.AddState("Armed");
+        LogicState saved = machine.AddState("Saved");
+        LogicState over = machine.AddState("Over");
+        LogicCondition Var(int v) => Test("ec_variable_boolean", LogicValue.OfVariable(v));
+        saved.OnEnter.Add(Act("sf_mf_checkpoint_save_index", LogicValue.OfWhole(p.AreaCheckpoint)));
+        if (shown >= 0) saved.OnEnter.Add(SetVariable(shown, true));
+        Edge(wait, armed, Var(started));
+        Edge(armed, saved, Test("ec_object_in_trigger", LogicValue.OfPlayer(), Obj(p.CheckpointTrigger!)));
+        Edge(armed, over, Var(finished));
+        wait.X = 70; wait.Y = 80; armed.X = 240; armed.Y = 80; saved.X = 410; saved.Y = 80; over.X = 410; over.Y = 200;
+        machine.SetFirstState(0);
+        return machine;
+    }
+
+    /// <summary>CHECKPOINT REACHED in the HUD's message box for 3 seconds, each time the "shown" variable is set.</summary>
+    static LogicObject CheckpointMessageMachine(int shown)
+    {
+        var machine = LogicObject.NewStateMachine("RFA_Checkpoint_Message");
+        LogicState wait = machine.States[0];
+        wait.Name = new FixedText("Wait");
+        LogicState show = machine.AddState("Show");
+        LogicState hide = machine.AddState("Hide");
+        show.OnEnter.Add(SetVariable(shown, false));
+        show.OnEnter.Add(Act("sf_hf_add_help_message", LogicValue.OfText(CheckpointReachedId)));
+        hide.OnEnter.Add(Act("sf_hf_remove_help_message"));
+        Edge(wait, show, Test("ec_variable_boolean", LogicValue.OfVariable(shown)));
+        Edge(show, hide, Test("ec_always_true"), 3);
+        Edge(hide, wait, Test("ec_always_true"));
+        wait.X = 70; wait.Y = 80; show.X = 240; show.Y = 80; hide.X = 410; hide.Y = 80;
         machine.SetFirstState(0);
         return machine;
     }

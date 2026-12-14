@@ -38,6 +38,7 @@ namespace RfaEditor;
 ///   Q / W / E           select / move / rotate tool      F  look at the picked object
 ///   Ctrl+D              duplicate the picked object       Del  delete it
 ///   Ctrl+Z / Ctrl+Y     undo / redo                       Ctrl+S  save
+///   Ctrl+click / Shift+drag   pick many (see LevelEditor.Selection.cs: groups, arranging, hiding, locks, saved views)
 /// </summary>
 public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
 {
@@ -105,7 +106,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     }
 
     // What the mouse is doing in the 3D view
-    enum Drag { None, Look, Slide, Circle, Handle, Sculpt, NavMesh, Grab }
+    enum Drag { None, Look, Slide, Circle, Handle, Sculpt, NavMesh, Grab, Box }
     Drag drag;
     Point dragFrom;
     Point? pressedAt;
@@ -141,6 +142,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { context.Log($"{zoneName}: its asset list couldn't be mended: {ex.Message}"); }
         }
         gameLink = new GameLink(Workspace.ModFolder);
+        SetUpSelection();  // Ctrl+click in the outliner, locks and saved views (LevelEditor.Selection.cs)
         ViewArea.SizeChanged += (_, _) => UpdateCamera();  // the field of view depends on the view's shape while following the game
 
         // The level and the selection box in one view; the gizmo in another on top of it.
@@ -303,6 +305,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         else if (e.Key == Key.OemCloseBrackets && tool == LevelTool.Sculpt) ResizeBrush(1.25);
         else if (e.Key == Key.F) FocusOnSelected();
         else if (e.Key == Key.Escape) Select(null, focus: false);
+        else if (SelectionKey(e.Key, control, shift)) { }  // multi-pick, hide, lock, views, align (LevelEditor.Selection.cs)
         else return;
         e.Handled = true;
     }
@@ -358,6 +361,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     {
         CommitEdit();
         selected = obj;
+        if (!keepingOthers) alsoPicked.Clear();  // (picking one object picks only it: see LevelEditor.Selection.cs)
         bool hadPlace = missionPicked != null;
         missionPicked = null;  // (a mission place picked in the view: see LevelEditor.Missions.cs)
         if (hadPlace) missionBuilder?.PlaceMoving();  // (its beam taken away)
@@ -365,6 +369,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         hotAxis = null;
         ShowSelection();
         ShowProperties();
+        TintPickedRows();
         if (focus) FocusOnSelected();
     }
 
@@ -384,7 +389,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         UpdatePasteButton();
         ShowInGameButton.IsEnabled = selected != null;
         ElsewhereNote.Visibility = elsewhere != null ? Visibility.Visible : Visibility.Collapsed;
-        TransformHost.IsEnabled = PropertyPanel.IsEnabled = elsewhere == null;  // another file's objects are changed in its own tab
+        TransformHost.IsEnabled = PropertyPanel.IsEnabled = elsewhere == null && (selected == null || !IsLocked(selected));  // another file's objects are changed in its own tab; a locked one isn't changed
         if (selected == null)
         {
             ObjectTitle.Text = "Nothing picked";
@@ -433,6 +438,8 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         ObjectTitle.Text = Label(selected);
         ObjectInfo.Text = $"{names.Class(selected.ClassHash)} · handle {selected.Handle:X8}" +
                           (selected.Parent != ZoneObject.None ? $" · attached to {selected.Parent:X8}" : "") +
+                          (IsLocked(selected) ? " · locked (L unlocks it)" : "") +
+                          (alsoPicked.Count > 0 ? $"\n+ {alsoPicked.Count} more picked: moving or turning this one moves and turns them with it. Ctrl+click adds or takes one away." : "") +
                           (CloePosition(selected.Placement.Position) is Vector3 cloe
                               ? $"\nCLOE position {cloe.X:0.0}, {cloe.Y:0.0}, {cloe.Z:0.0} (from the zone's middle, as the game's slew-mode panel shows)"
                               : "");
@@ -494,6 +501,12 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         editStart = editable ? selected!.Snapshot() : null;
         turnStart = null;
         carried = editable ? zone.WithAttached(selected!).Skip(1).Select(o => new Carried(o)).ToList() : [];
+        if (!editable) return;
+        // The other picked objects (and what is attached to them) go with it too, as one group.
+        var going = new HashSet<ZoneObject>(carried.Select(c => c.Object)) { selected! };
+        foreach (ZoneObject other in alsoPicked)
+            foreach (ZoneObject o in zone.WithAttached(other))
+                if (going.Add(o)) carried.Add(new Carried(o));
     }
 
     /// <param name="fromInspector">True when the inspector's numbers did it: they already show the new values.</param>
@@ -881,7 +894,8 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     /// <summary>Adds a copy of the picked object (with what makes one breakable object with it) beside it, and picks the copy.</summary>
     void DuplicateSelected()
     {
-        if (selected != null && Editable(selected)) AddCopy(selected, at: null, "Duplicate");
+        if (alsoPicked.Count > 0) DuplicatePicked();
+        else if (selected != null && Editable(selected)) AddCopy(selected, at: null, "Duplicate");
     }
 
     /// <summary>
@@ -956,7 +970,9 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     /// </summary>
     void DeleteSelected()
     {
+        if (alsoPicked.Count > 0) { DeletePicked(); return; }
         if (selected == null || !Editable(selected)) return;
+        if (IsLocked(selected)) { context.Log($"{Label(selected)} is locked: L unlocks it."); return; }
         CommitEdit();
         ZoneObject obj = selected;
         IReadOnlyList<ZoneObject> going = zone.WithAttached(obj);
@@ -2057,7 +2073,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
 
     void ShowSelection()
     {
-        selectionBox.Content = selected == null ? null : LevelScene.SelectionBox(selected);
+        selectionBox.Content = PickedBoxes();
         ShowPickedLinks();
         ShowGizmo();
     }
@@ -2164,7 +2180,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     void ShowGizmo()
     {
         if (ShowMissionGizmo()) return;
-        LevelTool shown = selected == null || !Editable(selected) || tool == LevelTool.Sculpt || (tool == LevelTool.Rotate && !selected.CanTurn) ? LevelTool.Select : tool;
+        LevelTool shown = selected == null || !Movable(selected) || tool == LevelTool.Sculpt || (tool == LevelTool.Rotate && !selected.CanTurn) ? LevelTool.Select : tool;
         if (shown == LevelTool.Select)
         {
             gizmo.Hide();
@@ -2367,7 +2383,8 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         else if (e.ChangedButton == MouseButton.Left)
         {
             if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) drag = Drag.Circle;
-            else if (selected != null && Editable(selected) && gizmo.HandleAt(GizmoViewport, point) is Axis axis) BeginHandleDrag(axis, point);
+            else if (selected != null && Movable(selected) && gizmo.HandleAt(GizmoViewport, point) is Axis axis) BeginHandleDrag(axis, point);
+            else if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && tool is LevelTool.Select or LevelTool.Move or LevelTool.Rotate) BeginBox(point);
             else if (MissionHandlesShown && gizmo.HandleAt(GizmoViewport, point) is Axis placeAxis && BeginMissionDrag(placeAxis, point)) { }
             else
             {
@@ -2409,6 +2426,9 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
             case Drag.Grab:
                 if (pressedAt is Point down && (point - down).Length >= 4) GrabMissionPlace(point);
                 break;
+            case Drag.Box:
+                DragBox(point);
+                break;
             case Drag.Sculpt:
             case Drag.NavMesh:
                 brushAt = point;
@@ -2426,7 +2446,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
                     ShowNavMeshBrush();
                     break;
                 }
-                Axis? hot = (selected != null && Editable(selected)) || MissionHandlesShown ? gizmo.HandleAt(GizmoViewport, point) : null;
+                Axis? hot = (selected != null && Movable(selected)) || MissionHandlesShown ? gizmo.HandleAt(GizmoViewport, point) : null;
                 if (hot != hotAxis)
                 {
                     hotAxis = hot;
@@ -2444,6 +2464,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         else if (drag == Drag.Handle) EndHandleDrag();
         else if (drag == Drag.Sculpt) EndStroke();
         else if (drag == Drag.NavMesh) EndNavMeshStroke();
+        else if (drag == Drag.Box) EndBox(e.GetPosition(ViewArea));
         else if (e.ChangedButton == MouseButton.Left && pressedAt is Point down && (e.GetPosition(ViewArea) - down).Length < 4) PickAt(down);
         missionGrab = null;
         if (drag == Drag.Look) CompositionTarget.Rendering -= Fly;
@@ -2494,10 +2515,17 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
             if (hit.VisualHit == geometryContent || hit.VisualHit == terrainContent) { nearest = hit.DistanceToRayOrigin; break; }  // level geometry or ground in front: nothing behind it is picked
             if (ObjectOf(hit) is ZoneObject found)
             {
+                if (IsLocked(found)) continue;  // a locked object can't be picked in the view: what is behind it is
                 obj = found;
                 nearest = hit.DistanceToRayOrigin;
                 break;
             }
+        }
+        // Ctrl+click: adds the object to the picked ones, or takes it away (LevelEditor.Selection.cs).
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        {
+            if (obj != null) TogglePicked(obj);
+            return;
         }
         // A mission's place (LevelEditor.Missions.cs) in front of what was hit: that is picked.
         if (MissionPlaceAt(point) is { } place && place.Distance <= nearest + 0.5)

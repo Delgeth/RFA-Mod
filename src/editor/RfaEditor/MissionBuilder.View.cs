@@ -103,6 +103,12 @@ sealed partial class MissionBuilder
                         LookName = PlayerCharacter, Facing = o.RespawnFacing, MoveTo = p => it.RespawnPosition = p, TurnTo = f => it.RespawnFacing = f, Pick = pick,
                         Remove = () => it.Checkpoint = false,
                     });
+                if (o.CheckpointArea)
+                    markers.Add(new MissionMarker(o.CheckpointAreaPosition, o.CheckpointAreaRadius, MissionMarkerKind.Respawn, picked)
+                    {
+                        Key = (o, "checkpointArea"), Label = $"Objective {number}'s checkpoint area: walking in saves a checkpoint; the player starts again in its middle",
+                        MoveTo = p => it.CheckpointAreaPosition = p, Pick = pick, Remove = () => it.CheckpointArea = false,
+                    } with { Shape = o.CheckpointAreaShape, Facing = Turnable(o.CheckpointAreaShape), TurnTo = TurnBox(o.CheckpointAreaShape) });
                 foreach (LevelObject g in o.RemoveWhenDone)
                     markers.Add(new MissionMarker(CustomMission.Vec(g.Position), 0, MissionMarkerKind.Removed, picked) { Key = (g, "removed"), Label = $"Removed after objective {number}: {g}", Pick = pick });
                 foreach (MissionEvent ev in o.Events)
@@ -342,6 +348,7 @@ sealed partial class MissionBuilder
                 break;
         }
         Item("Its checkpoint (where the player starts again)", () => { o.Checkpoint = true; o.RespawnPosition = standing; });
+        Item("Its checkpoint area (saved on walking in)", () => { o.CheckpointArea = true; o.CheckpointAreaPosition = at; });
         Item("Starts when the player gets here", () => { o.StartsWhen = ObjectiveStart.WhenPlayerReaches; o.StartAreaPosition = at; });
         if (pickedEvent is { } ev && o.Events.Contains(ev) && ev.HasArea)
             Item("The picked event's area", () => ev.AreaPosition = at);
