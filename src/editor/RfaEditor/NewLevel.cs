@@ -256,8 +256,16 @@ sealed class NewLevel
             if (precached) precache.Primitives.Add(Entry(file));
         }
 
-        // ns_base: every file of the level's (but its persistent zone, loose beside it).
-        var baseFiles = files.Select(f => (f.Key, f.Value)).ToList();
+        // Its zone, named in the zone group at its size (3/0/2/0, as every Ruin and Infestation map names its own) and put
+        // in ns_base: the zone is loaded once its group is, and the group once every file it names is found. The Ruin maps'
+        // zones are loose in dlc01_precache.vpp_pc, where the game streams them from; loose in the level's own archive
+        // only, it was never found ("start_zone->state == WZS_LOADED"). (Not its persistent zone: the game's maps don't
+        // name theirs.) It's loose beside it as well, as the game's maps have it.
+        var zonePrimitive = new AsmPrimitive { Name = name + ".rfgzone_pc", Type = 3, Allocator = 0, Flags = 2, SplitIndex = 0, HeaderSize = zone.Length, DataSize = 0 };
+        zoneGroup.Primitives.Add(zonePrimitive);
+
+        // ns_base: every file of the level's, its zone too (but its persistent zone, loose beside it).
+        var baseFiles = files.Select(f => (f.Key, f.Value)).Append((name + ".rfgzone_pc", zone)).ToList();
         byte[] baseBytes = Packfile.CreateContainer(baseFiles);
         var container = Packfile.FromBytes("ns_base.str2_pc", baseBytes);
         AsmContainer baseEntry = asm.Containers.FirstOrDefault(IsNsBase) ?? new AsmContainer { Name = "ns_base", Type = 17, Flags = 0x80 };
@@ -267,7 +275,8 @@ sealed class NewLevel
         baseEntry.Sizes.Clear();
         baseEntry.Sizes.AddRange(container.Entries.Select(e => (int)e.Size));
         baseEntry.Primitives.Clear();
-        foreach (var (file, _) in baseFiles.Where(f => !IsDataFile(f.Key))) baseEntry.Primitives.Add(Entry(file));
+        foreach (var (file, _) in baseFiles.Where(f => !IsDataFile(f.Key) && f.Key != zonePrimitive.Name)) baseEntry.Primitives.Add(Entry(file));
+        baseEntry.Primitives.Add(new AsmPrimitive { Name = zonePrimitive.Name, Type = 3, Allocator = 0, Flags = 2, SplitIndex = 0, HeaderSize = zone.Length, DataSize = 0 });
 
         // ns_precache: its own container, as the game reads it (the sky's effect and textures in it,
         // so the sky is there when the game loads the level). Its files go in as the game keeps them:

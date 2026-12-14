@@ -187,6 +187,47 @@ static class ContainerEdits
         return changed;
     }
 
+    /// <summary>
+    /// A level of its own archive (build\pc\cache\&lt;level&gt;.vpp_pc) has its zone loaded through its zone group (1_c0807,
+    /// zone +0x88): the zone is "loaded" (state 2, 0x6DD75D) once that group's container is, and that's once every file it
+    /// names is in memory. The Ruin maps' group names the zone (ruin01.rfgzone_pc 3/0/2/0 at the file's size), which the
+    /// game streams from dlc01_precache.vpp_pc, where it's loose. A level of ours has its files in its ns_base container
+    /// instead, and the zone has to be there too: loose in the level's own archive only, the game never found it (the
+    /// group waited for it for ever, "start_zone->state == WZS_LOADED", the player at 0,0,0). The editor's new levels
+    /// before this fix had neither. Both are put right here. Returns what was done, or null when nothing was needed.
+    /// </summary>
+    public static string? ListLooseZone(Workspace workspace, string archive, string zoneFile, byte[] zone)
+    {
+        if (zoneFile.StartsWith("p_", StringComparison.OrdinalIgnoreCase) || !zoneFile.EndsWith(".rfgzone_pc", StringComparison.OrdinalIgnoreCase)) return null;
+        string level = Path.GetFileNameWithoutExtension(archive), list = level + ".asm_pc";
+        const string baseContainer = "ns_base.str2_pc";
+        AsmFile asm;
+        Packfile nsBase;
+        try
+        {
+            asm = AsmFile.Read(workspace.Read(archive, list));
+            nsBase = workspace.Container(archive, baseContainer);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException) { return null; }
+        var done = new List<string>();
+        var primitive = new AsmPrimitive { Name = zoneFile, Type = 3, Allocator = 0, Flags = 2, SplitIndex = 0, HeaderSize = zone.Length, DataSize = 0 };
+        using IDisposable batch = workspace.Batch();
+        // Named in the zone group (the group's the one naming the level's terrain).
+        bool IsGroup(AsmContainer c) => c.Type == 17 && c.Sizes.Count == 0 && !c.Name.StartsWith("ns_", StringComparison.OrdinalIgnoreCase);
+        AsmContainer? group = asm.Containers.FirstOrDefault(c => IsGroup(c) && c.Primitives.Any(p => p.Name.Equals(level + ".cterrain_pc", StringComparison.OrdinalIgnoreCase)))
+                              ?? asm.Containers.FirstOrDefault(c => IsGroup(c) && c.Name.StartsWith("1_", StringComparison.OrdinalIgnoreCase));
+        if (group != null && !group.Primitives.Any(p => p.Name.Equals(zoneFile, StringComparison.OrdinalIgnoreCase)))
+        {
+            group.Primitives.Add(primitive);
+            workspace.WriteOverride(archive, list, asm.ToBytes());
+            done.Add($"named in {list}'s zone group {group.Name}");
+        }
+        // In ns_base, with its primitive there (sizes follow, as AddFiles keeps them).
+        if (nsBase.Find(zoneFile) == null)
+            done.Add(AddFiles(workspace, archive, baseContainer, [(zoneFile, zone)], [primitive], []));
+        return done.Count > 0 ? string.Join("; ", done) : null;
+    }
+
     static bool NamedWithOtherSize(Workspace workspace, string fileName, int size)
     {
         foreach ((string archive, string list) in workspace.AssetLists())

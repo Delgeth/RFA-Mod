@@ -1125,6 +1125,20 @@ inline const char* const kZoneExtension = rfa::game::At<const char*>(0xF83B1C); 
 
 std::wstring RfaPackFolder() { return rfa::RootDir() + L"\\build\\dlc07\\pc\\cache"; }
 
+// The pack as the game found it when it started: its archives are mounted then, and the game reads its tables from
+// them by the places it noted. Rebuilt while the game runs (the editor's Build pack, or New level's Custom mission),
+// they no longer fit: a new mission is "in" the menu but not the game's tables ("ERROR-LEVEL: <level> has an invalid
+// mission info hash", and the level never finishes loading). So the pack's start refuses until the game is restarted.
+FILETIME g_packWrittenAtStart = {};
+FILETIME PackWritten() {
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    FILETIME latest = {};
+    for (const wchar_t* file : {L"\\dlcp07_misc.vpp_pc", L"\\dlcp07_missions.vpp_pc"})
+        if (GetFileAttributesExW((RfaPackFolder() + file).c_str(), GetFileExInfoStandard, &data) && CompareFileTime(&data.ftLastWriteTime, &latest) > 0)
+            latest = data.ftLastWriteTime;
+    return latest;
+}
+
 // SteamApps()->BIsDlcInstalled(appId), as the pack scan calls it (this in ECX, the app id on the stack).
 bool __fastcall PackInstalled(void* steamApps, void*, DWORD appId) {
     if (appId == 0 && GetFileAttributesW((RfaPackFolder() + L"\\dlcp07_misc.vpp_pc").c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -1865,6 +1879,7 @@ void InstallCustomMissions() {
         return;
     }
     g_customMissionsReady = true;
+    g_packWrittenAtStart = PackWritten();
     const bool there = GetFileAttributesW(RfaPackFolder().c_str()) != INVALID_FILE_ATTRIBUTES;
     rfa::Log("Custom missions: on (pack %d, build\\dlc07\\pc\\cache%s)", kRfaPack, there ? "" : " isn't there yet: no missions to play");
 }
@@ -1878,6 +1893,12 @@ int __cdecl LuaCustomMissionsStart(lua_State* L) {
     if (!why && place < 0)
         why = "No custom missions are installed: the game found no build\\dlc07\\pc\\cache when it started (restart it after adding one).";
     if (!why && !PackHasSpLevels(place)) why = "The custom missions pack has no dlc07_sp_levels.xtbl (its first level and mission).";
+    if (!why) {
+        const FILETIME now = PackWritten();
+        if (CompareFileTime(&now, &g_packWrittenAtStart) != 0)
+            why = "The custom missions were built again since the game started (the editor's Build pack, or a new Custom mission level). "
+                  "Restart the game to play them: it reads them only as it starts.";
+    }
     if (why) {
         rfa::Log("Custom missions: not started: %s", why);
         rfa::game::lua_pushboolean(L, false);

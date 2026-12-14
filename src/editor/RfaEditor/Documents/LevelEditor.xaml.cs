@@ -129,6 +129,17 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
                                             () => context.Assets.LogicFunctions, ScriptObjectName, h => EditScript(h), AddLogicHandler);
         zone = ZoneFile.Read(ReadZone());
         NotePlacements();
+        // A new level made before its zone was in its zone group and ns_base never finished loading in the game: put
+        // right on opening (before the zone's copies are looked for, so ns_base's is one of them).
+        if (container == null && Workspace.IsNewArchive(archive))
+        {
+            try
+            {
+                if (ContainerEdits.ListLooseZone(Workspace, archive, zoneName, Workspace.Read(archive, zoneName)) is string done)
+                    context.Log($"{zoneName}: {done} (the game waited for the zone for ever, \"start_zone->state == WZS_LOADED\")");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { context.Log($"{zoneName}: its asset list couldn't be mended: {ex.Message}"); }
+        }
         gameLink = new GameLink(Workspace.ModFolder);
         ViewArea.SizeChanged += (_, _) => UpdateCamera();  // the field of view depends on the view's shape while following the game
 
@@ -2599,7 +2610,9 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
                 if (copies.Contains((archive, entry.Name))) continue;
                 try
                 {
-                    if (Original(archive, entry.Name).AsSpan().SequenceEqual(mine)) copies.Add((archive, entry.Name));
+                    // (Any copy there is the level's: one put in since it was built, the editor's ns_base copy of an older
+                    // level, counts though the archive as built hasn't it.)
+                    if (Workspace.Container(archive, entry.Name).Find(zoneName) != null) copies.Add((archive, entry.Name));
                 }
                 catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException) { }
             }
