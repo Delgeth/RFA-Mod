@@ -13,7 +13,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Version v0.1.0-beta
 #       a release: the zip is named after the version, and version.txt says which commit it is
 #   powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Runtime    RFA-Mod Runtime, for players of custom
-#       levels: the launcher, the loader, the game launcher's msimg32.dll, the menus and RfaLevels.exe, no mods or
+#       levels: the launcher, the loader, the menus and RfaLevels.exe, no mods or
 #       editor (dist\RFA-Mod-Runtime\)
 param([switch]$Build, [switch]$NoEditor, [switch]$Runtime, [string]$Version)
 $ErrorActionPreference = 'Stop'
@@ -29,8 +29,6 @@ if ($Build) {
 $parts = @(
     @{ From = 'bin\RFAModLauncher.exe'; To = 'RFAModLauncher.exe' },
     @{ From = 'bin\rfa_loader.dll';     To = 'rfa_loader.dll' },
-    # RFA-Mod in the game's own launcher (rf4_launcher.exe, which Steam's Play starts), beside which it goes.
-    @{ From = 'bin\msimg32.dll';        To = 'msimg32.dll' },
     @{ From = 'config\rfa_mods.ini';    To = 'rfa_mods.ini' },
     @{ From = 'config\console.ini';     To = 'console.ini' },
     # The same templates again, which an update replaces while the player keeps their own two files:
@@ -55,7 +53,7 @@ $parts = @(
 # whose own folders are gone.
 if ($Runtime) {
     # The Runtime: what custom levels and missions need (all in the loader), no mods and no editor; RfaLevels.exe
-    # (with its libraries) beside the launcher, where the game launcher's Custom levels... looks first.
+    # (with its libraries) beside the launcher, where its CUSTOM LEVELS page looks first.
     $NoEditor = $true
     $parts = @($parts | Where-Object { $_.From -notlike 'docs\*' -and $_.From -ne 'README.md' })
     $parts += @{ From = 'docs\runtime-readme.md'; To = 'README.md' }

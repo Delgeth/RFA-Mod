@@ -20,8 +20,10 @@ static class Program
 {
     static int Main(string[] args)
     {
+        // Read by another program (RFAModLauncher.exe): UTF-8, whatever the console's code page.
+        if (Console.IsOutputRedirected) Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         // Started by dropping files on it (or double-clicking a package): the window closes at the end, so it waits.
-        // (--pause: wait anyway, as the game launcher's Install a level... asks.)
+        // (--pause: wait anyway.)
         bool pause = args.Any(a => a.Equals("--pause", StringComparison.OrdinalIgnoreCase)) ||
                      args.Length > 0 && args.All(a => a.EndsWith(LevelPackage.Extension, StringComparison.OrdinalIgnoreCase));
         args = [.. args.Where(a => !a.Equals("--pause", StringComparison.OrdinalIgnoreCase))];
@@ -55,7 +57,7 @@ static class Program
         if (!File.Exists(Path.Combine(root, "rfa_loader.dll")))
             Warn($"{root} has no rfa_loader.dll: installed levels need RFA-Mod or its Runtime there to be played");
 
-        if (args.Count == 0) return Menu(game, root);  // started on its own (or by the game launcher's Custom levels...)
+        if (args.Count == 0) return Menu(game, root);  // started on its own
         string command = args[0].ToLowerInvariant();
         if (command.EndsWith(LevelPackage.Extension)) { command = "install"; args.Insert(0, command); }
         switch (command)
@@ -79,7 +81,8 @@ static class Program
                 Say(LevelPackage.PutFirst(args[1], game, root));
                 return 0;
             case "list":
-                List(root);
+                if (args.Contains("--plain", StringComparer.OrdinalIgnoreCase)) ListPlain(root);
+                else List(root);
                 return 0;
             case "register":
                 Register();
@@ -185,6 +188,24 @@ static class Program
             using (var open = type.CreateSubKey(@"shell\open\command")) open.SetValue("", $"\"{exe}\" \"%1\"");
         }
         Console.WriteLine($"Double-clicking a {LevelPackage.Extension} file now installs it with {exe}.");
+    }
+
+    /// <summary>
+    /// The installed packages for a program to read (RFAModLauncher.exe's CUSTOM LEVELS page), a line each:
+    /// PKG, id, name, version, author, and how many of its missions and hubs the game plays of how many ("2/3"),
+    /// separated by tabs.
+    /// </summary>
+    static void ListPlain(string root)
+    {
+        CustomMissionList list = CustomMissionList.Load(MissionPack.MissionsFile(root));
+        var playable = list.Hubs.Select(h => h.Name).Concat(list.Missions.Select(m => m.Name)).Take(LevelPackage.MissionsThatFit)
+                           .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        static string Clean(string text) => text.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+        foreach (InstalledPackage p in LevelPackage.Installed(root))
+        {
+            var rows = p.Hubs.Concat(p.Missions).ToList();
+            Console.WriteLine($"PKG\t{Clean(p.Id)}\t{Clean(p.Name)}\t{Clean(p.Version)}\t{Clean(p.Author)}\t{rows.Count(playable.Contains)}/{rows.Count}");
+        }
     }
 
     static void List(string root)

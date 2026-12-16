@@ -111,7 +111,6 @@ if exist "%STALE%" del "%STALE%"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tools\stale.ps1" -List "%STALE%" %ALL% ^
     "imgui|%IMGUILIB%|%IMGUI%|%ROOT%build.cmd" ^
     "launcher|%OUT%\RFAModLauncher.exe|%ROOT%src\launcher|%C%" ^
-    "rf4hook|%OUT%\msimg32.dll|%ROOT%src\rf4hook|%C%" ^
     "loader|%OUT%\rfa_loader.dll|%ROOT%src\loader|%IMGUI%\backends|%IMGUILIB%|%C%" ^
     "rfa_qol|%OUT%\mods\rfa_qol.dll|%M%\rfa_qol|%IMGUILIB%|%C%" ^
     "live_analysis_mcp|%OUT%\live_analysis_mcp.exe|%M%\rfa_qol\live_analysis_mcp.cpp|%C%" ^
@@ -125,7 +124,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tools\stale.ps1" -Lis
     "guerrilla_voices|%OUT%\mods\guerrilla_voices.dll|%M%\guerrilla_voices|%C%" ^
     "guerrilla_gear|%OUT%\mods\guerrilla_gear.dll|%M%\guerrilla_gear|%IMGUILIB%|%C%" >> "%LOG%" 2>&1
 rem If PowerShell couldn't tell, everything is built.
-if not exist "%STALE%" (echo imgui& echo launcher& echo rf4hook& echo loader& echo rfa_qol& echo live_analysis_mcp& echo guerrilla_world& echo guerrilla_hud& echo guerrilla_vehicles& echo guerrilla_people& echo guerrilla_save& echo guerrilla_campaign& echo guerrilla_kiosks& echo guerrilla_voices& echo guerrilla_gear) > "%STALE%"
 set "BUILT=0"
 for /f "usebackq delims=" %%t in ("%STALE%") do if not "%%t"=="" set /a BUILT+=1
 if "%BUILT%"=="0" (echo The launcher, loader and mods are up to date.) else (echo Building the launcher, loader and mods: %BUILT% to build ...)
@@ -135,9 +133,7 @@ findstr /x /i /c:"imgui" "%STALE%" >nul 2>&1 && (
     cl %CFLAGS% /DNDEBUG /c "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp" /Fo"%OBJ%\imgui\\" >> "%LOG%" 2>&1 || goto :fail
     lib /nologo /out:"%IMGUILIB%" "%OBJ%\imgui\imgui.obj" "%OBJ%\imgui\imgui_draw.obj" "%OBJ%\imgui\imgui_tables.obj" "%OBJ%\imgui\imgui_widgets.obj" >> "%LOG%" 2>&1 || goto :fail
 )
-findstr /x /i /c:"launcher" "%STALE%" >nul 2>&1 && (cl %CFLAGS% "%ROOT%src\launcher\launcher.cpp" /Fe"%OUT%\RFAModLauncher.exe" /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib advapi32.lib >> "%LOG%" 2>&1 || goto :fail)
-rem msimg32.dll: RFA-Mod in the game's own launcher (rf4_launcher.exe, beside which it must be: copy it to the game's folder if bin\ isn't it)
-findstr /x /i /c:"rf4hook" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /LD "%ROOT%src\rf4hook\rf4hook.cpp" /Fe"%OUT%\msimg32.dll" /link /DEF:"%ROOT%src\rf4hook\rf4hook.def" /IMPLIB:rf4hook.lib user32.lib gdi32.lib advapi32.lib comdlg32.lib shell32.lib >> "%LOG%" 2>&1 || goto :fail)
+findstr /x /i /c:"launcher" "%STALE%" >nul 2>&1 && (cl %CFLAGS% "%ROOT%src\launcher\launcher.cpp" /Fe"%OUT%\RFAModLauncher.exe" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib msimg32.lib shell32.lib ole32.lib comdlg32.lib advapi32.lib >> "%LOG%" 2>&1 || goto :fail)
 findstr /x /i /c:"loader" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\loader\loader.cpp" "%ROOT%src\loader\menus.cpp" "%IMGUI%\backends\imgui_impl_dx11.cpp" "%IMGUI%\backends\imgui_impl_win32.cpp" "%IMGUILIB%" /Fe"%OUT%\rfa_loader.dll" /link /IMPLIB:rfa_loader.lib user32.lib >> "%LOG%" 2>&1 || goto :fail)
 rem rfa_qol.dll: the quality-of-life mods (borderless, console, fov, video_settings, spawner), one
 rem source file each, in one DLL. The loader skips their old DLLs if an older build left them in bin\mods.

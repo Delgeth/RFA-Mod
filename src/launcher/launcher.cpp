@@ -1,5 +1,10 @@
 // RFAModLauncher: starts Red Faction: Armageddon with the mod loader injected.
 //
+// It opens a window in the look of the game's own launcher (launcher_window.h): PLAY, PLAY WITHOUT MODS,
+// DIRECTX 9, CUSTOM LEVELS, MODS, the editor and the Guerrilla builder, SETTINGS. With Steam's launch options
+// "<launcher> %command%" it takes the game launcher's place. -play starts the game with the mods straight away,
+// without the window.
+//
 // Nothing in the game folder is modified. The game is started suspended and parked at its
 // entry point while rfa_loader.dll is loaded into it, then released. All patches live in memory.
 //
@@ -68,12 +73,6 @@ std::wstring ErrorText(DWORD code) {
     LocalFree(msg);
     while (!text.empty() && (text.back() == L'\n' || text.back() == L'\r')) text.pop_back();
     return text;
-}
-
-int Fail(const std::wstring& message) {
-    rfa::Log("ERROR: %ls", message.c_str());
-    MessageBoxW(nullptr, message.c_str(), L"RFA Mod Launcher", MB_ICONERROR | MB_OK);
-    return 1;
 }
 
 // The Guerrilla world's format this RFA-Mod's mods need: the world builder's GuerrillaWorld.Format
@@ -314,62 +313,51 @@ bool InjectLoader(const PROCESS_INFORMATION& pi, const std::wstring& loaderPath,
     return true;
 }
 
-}  // namespace
+// Where the game is and how it's started, worked out once (and again when the game folder is changed).
+struct Game {
+    std::wstring dir;          // the game's folder; empty if not known
+    std::wstring exeName;      // RedFactionArmageddon_DX11.exe, or GameExe from the ini
+    std::wstring passthrough;  // arguments for the game given to us (after Steam's game path, if any)
+    std::wstring commandLineDir;
+};
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    // Keep the previous session's log around for comparison.
-    CreateDirectoryW((rfa::RootDir() + L"\\logs").c_str(), nullptr);
-    MoveFileExW(rfa::LogPath().c_str(), (rfa::RootDir() + L"\\logs\\rfa_mods.prev.log").c_str(),
-                MOVEFILE_REPLACE_EXISTING);
-    rfa::Log("RFA mod launcher starting from %ls", rfa::RootDir().c_str());
+// The game's folder: GameDir from the ini, else our own folder (mod installed into the game folder), else the
+// folder Steam passed on the command line.
+void FindGameDir(Game& game) {
+    game.exeName = rfa::IniString(L"Launcher", L"GameExe", kDefaultExe);
+    game.dir = TrimSlashes(rfa::IniString(L"Launcher", L"GameDir"));
+    if (game.dir.empty() && FileExists(rfa::RootDir() + L"\\" + game.exeName)) game.dir = rfa::RootDir();
+    if (game.dir.empty()) game.dir = game.commandLineDir;
+}
 
-    // An update keeps your own settings files: give them the settings it brings, keeping your values.
-    settings::Update(rfa::RootDir(), L"rfa_mods.ini");
-    settings::Update(rfa::RootDir(), L"console.ini");
+enum class StartMode { WithMods, WithoutMods, DirectX9 };
 
-    // Where RFA-Mod is, for the game's own launcher (rf4_launcher.exe) to find it when RFA-Mod isn't in the game's
-    // folder: its msimg32.dll (src\rf4hook) starts the game through us.
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\RFA-Mod", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
-        const std::wstring& root = rfa::RootDir();
-        RegSetValueExW(key, L"Root", 0, REG_SZ, reinterpret_cast<const BYTE*>(root.c_str()), static_cast<DWORD>((root.size() + 1) * sizeof(wchar_t)));
-        RegCloseKey(key);
-    }
+int Fail(HWND owner, const std::wstring& message) {
+    rfa::Log("ERROR: %ls", message.c_str());
+    MessageBoxW(owner, message.c_str(), L"RFA Mod Launcher", MB_ICONERROR | MB_OK);
+    return 1;
+}
 
-    // When Steam launches us via "%command%", argv[1] is the game's own launcher exe.
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring commandLineDir, passthrough;
-    int firstArg = 1;
-    if (argc > 1 && EndsWithNoCase(argv[1], L".exe") && FileExists(argv[1])) {
-        commandLineDir = ParentDir(argv[1]);
-        firstArg = 2;
-        rfa::Log("Started with game path %ls", argv[1]);
-    }
-    for (int i = firstArg; i < argc; ++i) passthrough += L" " + QuoteArg(argv[i]);
-    LocalFree(argv);
-
-    // Game folder: GameDir from the ini, else our own folder (mod installed into the game
-    // folder), else the folder Steam passed on the command line.
-    const std::wstring exeName = rfa::IniString(L"Launcher", L"GameExe", kDefaultExe);
-    std::wstring gameDir = TrimSlashes(rfa::IniString(L"Launcher", L"GameDir"));
-    if (gameDir.empty() && FileExists(rfa::RootDir() + L"\\" + exeName)) gameDir = rfa::RootDir();
-    if (gameDir.empty()) gameDir = commandLineDir;
-    if (gameDir.empty())
-        return Fail(L"Don't know where the game is installed.\n\nSet GameDir in " + rfa::IniPath() +
-                    L"\nto your Red Faction: Armageddon folder, or copy the mod files into the game folder.");
-
-    const std::wstring exe = gameDir + L"\\" + exeName;
+// Starts the game: with the mod loader injected, or as the game's own launcher does (DirectX 10 & 11, or
+// DirectX 9). Hides `window` (the launcher's) once the game runs and, with WaitForExit, waits for it to end, as
+// Steam counts the game as running while we do. -1: it didn't start (said why), the launcher stays.
+int StartGame(const Game& game, StartMode mode, HWND window) {
+    if (game.dir.empty())
+        return Fail(window, L"Don't know where the game is installed.\n\nChoose it in SETTINGS (GAME FOLDER), or copy the "
+                            L"mod files into the game folder."), -1;
+    const std::wstring exeName = mode == StartMode::DirectX9 ? L"RedFactionArmageddon.exe" : game.exeName;
+    const std::wstring exe = game.dir + L"\\" + exeName;
     if (!FileExists(exe))
-        return Fail(L"Could not find the game executable:\n" + exe + L"\n\nCheck GameDir and GameExe in " +
-                    rfa::IniPath());
+        return Fail(window, L"Could not find the game executable:\n" + exe + L"\n\nCheck the game folder in SETTINGS (GameDir "
+                            L"and GameExe in " + rfa::IniPath() + L")."), -1;
+    const bool mods = mode == StartMode::WithMods;
     const std::wstring loader = rfa::RootDir() + L"\\rfa_loader.dll";
-    if (!FileExists(loader)) return Fail(L"Missing " + loader);
-    if (!CheckGuerrillaWorld()) return 0;
+    if (mods && !FileExists(loader)) return Fail(window, L"Missing " + loader), -1;
+    if (mods && !CheckGuerrillaWorld()) return -1;
 
-    std::wstring args = rfa::IniString(L"Launcher", L"GameArgs", kDefaultArgs);
-    std::wstring cmdLine = QuoteArg(exe) + (args.empty() ? L"" : L" " + args) + passthrough;
-    rfa::Log("Starting %ls", cmdLine.c_str());
+    std::wstring args = mods ? rfa::IniString(L"Launcher", L"GameArgs", kDefaultArgs) : std::wstring(kDefaultArgs);
+    std::wstring cmdLine = QuoteArg(exe) + (args.empty() ? L"" : L" " + args) + game.passthrough;
+    rfa::Log("Starting %ls (%s)", cmdLine.c_str(), mods ? "with mods" : mode == StartMode::DirectX9 ? "DirectX 9, no mods" : "no mods");
 
     // Without an app id the game asks Steam to restart it, which would drop our mods.
     if (!GetEnvironmentVariableW(L"SteamAppId", nullptr, 0)) SetEnvironmentVariableW(L"SteamAppId", kSteamAppId);
@@ -378,9 +366,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // The program to start: the game's own, or its large-address-aware copy. Started from the copy,
     // the game is told the installed exe's path (rfa::game::kInstalledExeVariable) and finds its DLLs
     // (steam_api.dll, binkw32.dll) in the game folder, which leads its PATH as well as being its
-    // current folder.
+    // current folder. (Only with the mods: the loader is what tells the game where it really is.)
     std::wstring program = exe;
-    if (rfa::IniInt(L"Launcher", L"LargeAddressAware", 1)) {
+    if (mods && rfa::IniInt(L"Launcher", L"LargeAddressAware", 1)) {
         std::wstring copyErr;
         program = LargeAddressCopy(exe, exeName, copyErr);
         if (program.empty()) {
@@ -393,29 +381,32 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         const DWORD pathLength = GetEnvironmentVariableW(L"PATH", nullptr, 0);
         std::wstring path(pathLength, L'\0');
         if (pathLength) path.resize(GetEnvironmentVariableW(L"PATH", path.data(), pathLength));
-        SetEnvironmentVariableW(L"PATH", (gameDir + (path.empty() ? L"" : L";" + path)).c_str());
+        SetEnvironmentVariableW(L"PATH", (game.dir + (path.empty() ? L"" : L";" + path)).c_str());
     }
 
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
-    if (!CreateProcessW(program.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, gameDir.c_str(),
-                        &si, &pi))
-        return Fail(L"Could not start the game, " + ErrorText(GetLastError()));
+    if (!CreateProcessW(program.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, mods ? CREATE_SUSPENDED : 0, nullptr,
+                        game.dir.c_str(), &si, &pi))
+        return Fail(window, L"Could not start the game, " + ErrorText(GetLastError())), -1;
 
     // Hand our right to take the foreground to the game; without it the game starts behind
     // other windows and immediately runs its "alt-tabbed away" code.
     AllowSetForegroundWindow(pi.dwProcessId);
 
-    std::wstring err;
-    if (!InjectLoader(pi, loader, err)) {
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return Fail(L"Could not load mods into the game:\n" + err);
+    if (mods) {
+        std::wstring err;
+        if (!InjectLoader(pi, loader, err)) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return Fail(window, L"Could not load mods into the game:\n" + err), -1;
+        }
     }
     rfa::Log("Game running (pid %lu)", pi.dwProcessId);
+    if (window) ShowWindow(window, SW_HIDE);
 
     DWORD exitCode = 0;
     if (rfa::IniInt(L"Launcher", L"WaitForExit", 1)) {
@@ -426,4 +417,46 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return static_cast<int>(exitCode);
+}
+
+}  // namespace
+
+#include "launcher_window.h"
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    // Keep the previous session's log around for comparison.
+    CreateDirectoryW((rfa::RootDir() + L"\\logs").c_str(), nullptr);
+    MoveFileExW(rfa::LogPath().c_str(), (rfa::RootDir() + L"\\logs\\rfa_mods.prev.log").c_str(),
+                MOVEFILE_REPLACE_EXISTING);
+    rfa::Log("RFA mod launcher starting from %ls", rfa::RootDir().c_str());
+
+    // An update keeps your own settings files: give them the settings it brings, keeping your values.
+    settings::Update(rfa::RootDir(), L"rfa_mods.ini");
+    settings::Update(rfa::RootDir(), L"console.ini");
+
+    // When Steam launches us via "%command%", argv[1] is the game's own launcher exe (rf4_launcher.exe): this
+    // launcher's window takes its place. -play starts the game with the mods straight away, without the window
+    // (as the launcher did before it had one).
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    Game game;
+    bool play = false;
+    int firstArg = 1;
+    if (argc > 1 && EndsWithNoCase(argv[1], L".exe") && FileExists(argv[1])) {
+        game.commandLineDir = ParentDir(argv[1]);
+        firstArg = 2;
+        rfa::Log("Started with game path %ls", argv[1]);
+    }
+    for (int i = firstArg; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"-play") == 0) play = true;
+        else game.passthrough += L" " + QuoteArg(argv[i]);
+    }
+    LocalFree(argv);
+    FindGameDir(game);
+
+    if (play) {
+        int code = StartGame(game, StartMode::WithMods, nullptr);
+        return code < 0 ? 1 : code;
+    }
+    return window::Run(instance, game);
 }
