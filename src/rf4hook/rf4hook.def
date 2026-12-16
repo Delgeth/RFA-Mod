@@ -1,5 +1,0 @@
-LIBRARY msimg32
-EXPORTS
-    AlphaBlend=Proxy_AlphaBlend
-    TransparentBlt=Proxy_TransparentBlt
-    GradientFill=Proxy_GradientFill
