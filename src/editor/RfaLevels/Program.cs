@@ -87,6 +87,14 @@ static class Program
             case "register":
                 Register();
                 return 0;
+            case "rings":
+                if (args.Count < 2) throw new InvalidOperationException("rings into which file?");
+                Rings(game, root, args[1]);
+                return 0;
+            case "names":
+                if (args.Count < 2) throw new InvalidOperationException("names of which table? (names vehicles.xtbl [VehicleClass=Flyer])");
+                Names(game, root, args[1], args.Count > 2 ? args[2] : null);
+                return 0;
             case "info":
                 if (args.Count < 2) throw new InvalidOperationException("info on what? (a .rfalevel file)");
                 Show(LevelPackage.Open(Path.GetFullPath(args[1])).Manifest);
@@ -172,6 +180,97 @@ static class Program
         Show(LevelPackage.Open(Path.GetFullPath(file)).Manifest);
         Say(LevelPackage.Install(Path.GetFullPath(file), game, root));
         Console.WriteLine("Restart the game if it is running. The missions are under CUSTOM MISSIONS in the main menu.");
+    }
+
+    /// <summary>
+    /// The entries of one of the game's tables as the game reads it (an override in overrides\ if there is one), for a
+    /// program to read (RFAModLauncher.exe's lists of choices for a setting), a line each: NAME, the entry's name, its
+    /// Display_Name if it has one, separated by tabs. With "Element=Value", only the entries whose Element is that value
+    /// (VehicleClass=Flyer).
+    /// </summary>
+    static void Names(string game, string root, string table, string? filter)
+    {
+        string text = LevelPackage.GameTable(game, root, table) ?? throw new InvalidOperationException($"the game has no {table}");
+        int start = text.IndexOf("<Table>", StringComparison.Ordinal), end = text.IndexOf("</Table>", StringComparison.Ordinal);
+        if (start < 0 || end < start) throw new InvalidDataException($"{table} has no <Table>");
+        string body = text[(start + 7)..end];
+        string? whereElement = null, whereValue = null;
+        if (filter != null && filter.IndexOf('=') is > 0 and var eq)
+        {
+            whereElement = filter[..eq].Trim();
+            whereValue = filter[(eq + 1)..].Trim();
+        }
+        // Each entry: an element of <Table>, its opening tag one tab in, up to the next such tag (closing tags are
+        // indented as their children are, so they mark nothing).
+        body = body.Replace("\r", "");
+        var starts = System.Text.RegularExpressions.Regex.Matches(body, @"\n\t<\w+>").Select(m => m.Index).ToList();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < starts.Count; i++)
+        {
+            string inner = body[starts[i]..(i + 1 < starts.Count ? starts[i + 1] : body.Length)];
+            string? Child(string element)
+            {
+                var c = System.Text.RegularExpressions.Regex.Match(inner, $@"<{element}>([^<]*)</{element}>");
+                return c.Success ? System.Net.WebUtility.HtmlDecode(c.Groups[1].Value).Trim() : null;
+            }
+            string? name = Child("Name");
+            if (string.IsNullOrEmpty(name) || !seen.Add(name)) continue;
+            if (whereElement != null && !string.Equals(Child(whereElement), whereValue, StringComparison.OrdinalIgnoreCase)) continue;
+            string display = Child("Display_Name") ?? "";
+            Console.WriteLine($"NAME\t{name.Replace('\t', ' ')}\t{display.Replace('\t', ' ')}");
+        }
+    }
+
+    /// <summary>
+    /// The game's loading animation's five rings (nano_circle_1 to _5, which its loading screen turns at their own speeds)
+    /// cut from the interface's picture sheet (bitmap_sheets.xtbl says where each is, in which texture of
+    /// interface-backend.cpeg_pc), for RFAModLauncher.exe to turn the same way while it works: into one file, "RFAR",
+    /// their count, then each one's width and height (u32) and its pixels, blue, green, red, alpha, row by row.
+    /// RFA-Mod ships no picture of the game's: it is made from the player's own copy.
+    /// </summary>
+    static void Rings(string game, string root, string file)
+    {
+        string sheets = LevelPackage.GameTable(game, root, "bitmap_sheets.xtbl") ?? throw new InvalidOperationException("the game has no bitmap_sheets.xtbl");
+        byte[] header = LevelPackage.GameFile(game, root, "interface-backend.cpeg_pc") ?? throw new InvalidOperationException("the game has no interface-backend.cpeg_pc");
+        byte[] data = LevelPackage.GameFile(game, root, "interface-backend.gpeg_pc") ?? throw new InvalidOperationException("the game has no interface-backend.gpeg_pc");
+        var peg = RfaFormats.Textures.PegFile.Read(header, data);
+        var decoded = new Dictionary<string, RfaFormats.Textures.RgbaImage>(StringComparer.OrdinalIgnoreCase);
+        using var output = new MemoryStream();
+        using var writer = new BinaryWriter(output);
+        writer.Write("RFAR"u8.ToArray());
+        writer.Write(5u);
+        for (int ring = 1; ring <= 5; ring++)
+        {
+            string name = $"nano_circle_{ring}";
+            int at = sheets.IndexOf($"<Name>{name}</Name>", StringComparison.Ordinal);
+            if (at < 0) throw new InvalidDataException($"bitmap_sheets.xtbl has no {name}");
+            int sheetAt = sheets.LastIndexOf("<BitmapSheets>", at, StringComparison.Ordinal);
+            string sheet = System.Text.RegularExpressions.Regex.Match(sheets[sheetAt..], @"<Name>([^<]*)</Name>").Groups[1].Value;
+            int Number(string element) => int.Parse(System.Text.RegularExpressions.Regex.Match(sheets[at..], $@"<{element}>(\d+)</{element}>").Groups[1].Value);
+            int x = Number("StartX"), y = Number("StartY"), w = Number("ImageWidth"), h = Number("ImageHeight");
+            if (!decoded.TryGetValue(sheet, out var image))
+            {
+                var texture = peg.Textures.FirstOrDefault(t => Path.GetFileNameWithoutExtension(t.Name).Equals(sheet, StringComparison.OrdinalIgnoreCase))
+                              ?? throw new InvalidDataException($"interface-backend.cpeg_pc has no {sheet}");
+                decoded[sheet] = image = peg.Decode(texture);
+            }
+            if (x + w > image.Width || y + h > image.Height) throw new InvalidDataException($"{name} is outside {sheet}");
+            writer.Write((uint)w);
+            writer.Write((uint)h);
+            for (int row = 0; row < h; row++)
+                for (int col = 0; col < w; col++)
+                {
+                    int p = ((y + row) * image.Width + x + col) * 4;
+                    writer.Write(image.Pixels[p + 2]);
+                    writer.Write(image.Pixels[p + 1]);
+                    writer.Write(image.Pixels[p]);
+                    writer.Write(image.Pixels[p + 3]);
+                }
+        }
+        writer.Flush();
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file))!);
+        File.WriteAllBytes(file, output.ToArray());
+        Console.WriteLine($"RINGS\t{file}");
     }
 
     /// <summary>Double-clicking a .rfalevel file installs it with this program (for this Windows user).</summary>

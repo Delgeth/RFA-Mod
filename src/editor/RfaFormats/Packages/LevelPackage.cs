@@ -304,7 +304,11 @@ public static class LevelPackage
     /// A table of the game's as the game reads it (as the editor's Workspace.ReadAsGameSeesIt does): from the first of the
     /// game's archives holding it, the override in overrides\ (overrides\&lt;archive&gt;\&lt;file&gt;) if there is one. Null if none has it.
     /// </summary>
-    public static string? GameTable(string gameFolder, string root, string fileName)
+    public static string? GameTable(string gameFolder, string root, string fileName) =>
+        GameFile(gameFolder, root, fileName) is { } bytes ? Encoding.Latin1.GetString(bytes) : null;
+
+    /// <summary>Any file of the game's as the game reads it, as <see cref="GameTable"/> finds it. Null if no archive has it.</summary>
+    public static byte[]? GameFile(string gameFolder, string root, string fileName)
     {
         foreach (string archive in GameFolder.Archives(gameFolder))
         {
@@ -313,7 +317,7 @@ public static class LevelPackage
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { continue; }
             if (pack.Find(fileName) is not { } entry) continue;
             string loose = Path.Combine(root, "overrides", archive, fileName);
-            return Encoding.Latin1.GetString(File.Exists(loose) ? File.ReadAllBytes(loose) : pack.Read(entry));
+            return File.Exists(loose) ? File.ReadAllBytes(loose) : pack.Read(entry);
         }
         return null;
     }

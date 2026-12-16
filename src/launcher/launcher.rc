@@ -1,0 +1,3 @@
+// RFAModLauncher.exe's resources: its own icon (res\rfa_launcher.ico: an M in a broken ring on orange, made for
+// RFA-Mod), for its window, the taskbar and Explorer.
+1 ICON "res\\rfa_launcher.ico"

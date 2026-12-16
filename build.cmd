@@ -133,7 +133,8 @@ findstr /x /i /c:"imgui" "%STALE%" >nul 2>&1 && (
     cl %CFLAGS% /DNDEBUG /c "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp" /Fo"%OBJ%\imgui\\" >> "%LOG%" 2>&1 || goto :fail
     lib /nologo /out:"%IMGUILIB%" "%OBJ%\imgui\imgui.obj" "%OBJ%\imgui\imgui_draw.obj" "%OBJ%\imgui\imgui_tables.obj" "%OBJ%\imgui\imgui_widgets.obj" >> "%LOG%" 2>&1 || goto :fail
 )
-findstr /x /i /c:"launcher" "%STALE%" >nul 2>&1 && (cl %CFLAGS% "%ROOT%src\launcher\launcher.cpp" /Fe"%OUT%\RFAModLauncher.exe" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib msimg32.lib shell32.lib ole32.lib comdlg32.lib advapi32.lib >> "%LOG%" 2>&1 || goto :fail)
+findstr /x /i /c:"launcher" "%STALE%" >nul 2>&1 && (rc /nologo /i "%ROOT%src\launcher" /fo launcher.res "%ROOT%src\launcher\launcher.rc" >> "%LOG%" 2>&1 || goto :fail)
+findstr /x /i /c:"launcher" "%STALE%" >nul 2>&1 && (cl %CFLAGS% "%ROOT%src\launcher\launcher.cpp" launcher.res /Fe"%OUT%\RFAModLauncher.exe" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib msimg32.lib shell32.lib ole32.lib comdlg32.lib advapi32.lib winhttp.lib >> "%LOG%" 2>&1 || goto :fail)
 findstr /x /i /c:"loader" "%STALE%" >nul 2>&1 && (cl %CFLAGS% /DNDEBUG /I"%IMGUI%" /LD "%ROOT%src\loader\loader.cpp" "%ROOT%src\loader\menus.cpp" "%IMGUI%\backends\imgui_impl_dx11.cpp" "%IMGUI%\backends\imgui_impl_win32.cpp" "%IMGUILIB%" /Fe"%OUT%\rfa_loader.dll" /link /IMPLIB:rfa_loader.lib user32.lib >> "%LOG%" 2>&1 || goto :fail)
 rem rfa_qol.dll: the quality-of-life mods (borderless, console, fov, video_settings, spawner), one
 rem source file each, in one DLL. The loader skips their old DLLs if an older build left them in bin\mods.
