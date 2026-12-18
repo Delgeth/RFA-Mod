@@ -74,6 +74,10 @@ interface IMissionLevel
 
     /// <summary>The level's own archive with the editor's changes folded in, to share (Export level); null for one of the game's levels.</summary>
     (string FileName, byte[] Data)? MissionLevelArchive();
+    /// <summary>What lists the level in its game mode's map list (its Ruin or Infestation rows, names, pictures), or null.</summary>
+    RfaFormats.Packages.LevelMenu? MissionLevelMenu(CustomMissionList content);
+    /// <summary>The overrides folder (for the replacements a level's export can carry).</summary>
+    string MissionOverridesFolder { get; }
 
     /// <summary>
     /// The nearest point of the level's nav mesh (where the game puts people) to a point and how far it is (infinite if
@@ -251,7 +255,7 @@ sealed partial class MissionBuilder : UserControl
         build.ToolTip = "Save, then write the custom missions pack (build\\dlc07\\pc\\cache) with every mission, for the game's CUSTOM MISSIONS menu. Restart the game to play them.";
         bottomButtons.Children.Add(build);
         var export = MakeButton("Export level...", OnExport);
-        export.ToolTip = "Save, then put this level's missions, hubs and sectors (and the level itself, when it is one you made) in a .rfalevel file to share. Players install it with RfaLevels.exe, with RFA-Mod or its Runtime.";
+        export.ToolTip = "Save, then make a file of this level and its missions to share. Players add it with the launcher's CUSTOM LEVELS > ADD.";
         bottomButtons.Children.Add(export);
         DockPanel.SetDock(bottomButtons, Dock.Right);
         bottom.Children.Add(bottomButtons);
@@ -431,7 +435,18 @@ sealed partial class MissionBuilder : UserControl
             string? squads = baseSquads();
             string? vehicleGroups = level.MissionGameTable("spawn_group_vehicle.xtbl");
             List<string> said;
-            try { said = await Task.Run(() => MissionPack.Build(gameFolder, root, list, squads, vehicleGroups)); }
+            try
+            {
+                said = await Task.Run(() =>
+                {
+                    var lines = MissionPack.Build(gameFolder, root, list, squads, vehicleGroups);
+                    // The levels in user_maps have missions too: the pack is built again with theirs (the mount step,
+                    // as the launcher runs it before the game starts), so it stays whole.
+                    if (RfaFormats.Packages.UserMaps.Scan(gameFolder, root).Any(l => l.Active && (l.Content.Missions.Count > 0 || l.Content.Hubs.Count > 0)))
+                        lines.AddRange(RfaFormats.Packages.UserMaps.Mount(gameFolder, root, out _).Select(x => "user_maps: " + x));
+                    return lines;
+                });
+            }
             finally { level.MissionPackWritten(); }  // (even half written, the old directories no longer fit the files)
             foreach (string line in said) level.MissionLog("Missions: " + line);
             // The missions' own thumbnails, into the game's interface pictures (their rows name them).

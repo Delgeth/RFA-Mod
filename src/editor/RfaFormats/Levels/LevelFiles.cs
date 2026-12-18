@@ -51,24 +51,6 @@ public static class LevelFiles
         return copy;
     }
 
-    /// <summary>Every text and list value of a zone's objects naming <paramref name="from"/> (any case) named <paramref name="to"/> instead (upper case where it was). Returns how many changed.</summary>
-    public static int RenameInZone(ZoneFile zone, string from, string to)
-    {
-        int changed = 0;
-        var pattern = new Regex(Regex.Escape(from), RegexOptions.IgnoreCase);
-        foreach (ZoneObject o in zone.Objects)
-            foreach (ZoneProperty p in o.Properties.ToList())
-            {
-                if (p.Type is not (ZoneProperty.TextType or ZoneProperty.ListType)) continue;
-                string text = Encoding.Latin1.GetString(p.Value);
-                if (!pattern.IsMatch(text)) continue;
-                string renamed = pattern.Replace(text, m => m.Value == m.Value.ToUpperInvariant() && m.Value != m.Value.ToLowerInvariant() ? to.ToUpperInvariant() : to);
-                p.SetValue(Encoding.Latin1.GetBytes(renamed));
-                changed++;
-            }
-        return changed;
-    }
-
     /// <summary>
     /// A strings file (.le_strings: see GuerrillaHud.ReadStrings) with these strings added at its end
     /// (each tag's hash, the lower case tag's, and its text), or their text changed if it has them.

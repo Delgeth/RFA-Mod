@@ -385,11 +385,11 @@ public static class MissionPack
     /// last mission's, at most <see cref="MostCharacters"/>; and that mission's player look. Also those left out.
     /// </summary>
     /// <summary>Every squad a mission spawns: its objectives' (attackers, closets), allies, and events' reinforcements.</summary>
-    static IEnumerable<SquadPlacement> SquadsOf(CustomMission m) =>
+    public static IEnumerable<SquadPlacement> SquadsOf(CustomMission m) =>
         m.Objectives.SelectMany(o => o.Squads.Concat(o.Allies).Concat(o.Events.SelectMany(e => e.Actions).SelectMany(x => x.Squads)));
 
     /// <summary>Every vehicle and exo a mission spawns, its squads' rides included (turrets aren't in a spawn resource).</summary>
-    static IEnumerable<(VehicleKind Kind, string Type)> RidesOf(CustomMission m) =>
+    public static IEnumerable<(VehicleKind Kind, string Type)> RidesOf(CustomMission m) =>
         m.Objectives.SelectMany(o => o.Vehicles).Concat(m.StartVehicle is { } sv ? new[] { sv } : Array.Empty<VehiclePlacement>()).Select(v => (Kind: v.Kind, Type: v.Type.Trim()))
             .Concat(SquadsOf(m).Where(q => q.Riding != null && q.RideType.Trim().Length > 0).Select(q => (Kind: q.Riding!.Value, Type: q.RideType.Trim())))
             .Where(r => r.Kind != VehicleKind.Turret && r.Type.Length > 0);

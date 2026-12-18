@@ -214,62 +214,6 @@ public sealed class RoadData
     public uint NextHandle { get; set; } = 0xFFFFFFFF;
 
     /// <summary>
-    /// Reads road data from an object_path_road zone object's properties.
-    /// </summary>
-    public static RoadData? FromZoneObject(ZoneObject obj)
-    {
-        if (obj.ClassHash != NameHashes.ClassHash("object_path_road")) return null;
-
-        var data = new RoadData();
-
-        if (obj.Properties.FirstOrDefault(p => p.NameHash == NameHashes.PropertyHash("path_road_struct")) is { } structProp)
-        {
-            data.SplineData = RoadSplineData.Read(structProp.Value);
-        }
-        if (obj.Properties.FirstOrDefault(p => p.NameHash == NameHashes.PropertyHash("path_road_data")) is { } dataProp)
-        {
-            // Parse points and connections from path_road_data
-            var bytes = dataProp.Value;
-            int pointOffset = data.SplineData.NumPoints > 0 ? 0 : 0; // would come from struct offsets
-            int connOffset = data.SplineData.NumPoints * 28; // each point is 28 bytes
-
-            data.SplineData.Points = new RoadSplinePoint[data.SplineData.NumPoints];
-            for (int i = 0; i < data.SplineData.NumPoints && pointOffset + 28 <= bytes.Length; i++, pointOffset += 28)
-            {
-                data.SplineData.Points[i] = RoadSplinePoint.Read(bytes, pointOffset);
-            }
-
-            data.SplineData.Connections = new RoadSplineConnection[data.SplineData.NumConnections];
-            for (int i = 0; i < data.SplineData.NumConnections && connOffset + 8 <= bytes.Length; i++, connOffset += 8)
-            {
-                data.SplineData.Connections[i] = RoadSplineConnection.Read(bytes, connOffset);
-            }
-        }
-        if (obj.Properties.FirstOrDefault(p => p.NameHash == NameHashes.PropertyHash("path_road_flags")) is { } flagsProp && flagsProp.Value.Length >= 4)
-        {
-            data.Flags = (RoadFlags)BitConverter.ToUInt32(flagsProp.Value, 0);
-        }
-        if (obj.Properties.FirstOrDefault(p => p.NameHash == NameHashes.PropertyHash("Outer_Radius")) is { } radiusProp && radiusProp.Value.Length >= 4)
-        {
-            data.OuterRadius = BitConverter.ToSingle(radiusProp.Value, 0);
-        }
-        if (obj.Properties.FirstOrDefault(p => p.NameHash == NameHashes.PropertyHash("speed_limit")) is { } speedProp && speedProp.Value.Length >= 4)
-        {
-            data.SpeedLimit = BitConverter.ToSingle(speedProp.Value, 0);
-        }
-        if (obj.Properties.FirstOrDefault(p => p.NameHash == NameHashes.PropertyHash("prev")) is { } prevProp && prevProp.Value.Length >= 4)
-        {
-            data.PrevHandle = BitConverter.ToUInt32(prevProp.Value, 0);
-        }
-        if (obj.Properties.FirstOrDefault(p => p.NameHash == NameHashes.PropertyHash("NEXT")) is { } nextProp && nextProp.Value.Length >= 4)
-        {
-            data.NextHandle = BitConverter.ToUInt32(nextProp.Value, 0);
-        }
-
-        return data;
-    }
-
-    /// <summary>
     /// Creates a new default road data for editing.
     /// </summary>
     public static RoadData New()

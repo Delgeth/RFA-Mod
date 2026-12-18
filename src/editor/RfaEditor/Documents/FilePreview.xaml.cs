@@ -8,6 +8,7 @@ using System.Windows.Media.Media3D;
 using Microsoft.Win32;
 using RfaFormats;
 using RfaFormats.Meshes;
+using RfaFormats.Packages;
 using RfaFormats.Tables;
 using RfaFormats.Textures;
 
@@ -89,6 +90,7 @@ public partial class FilePreview : UserControl, IEditorDocument
         EmptyHint.Visibility = Visibility.Visible;
         EmptyHintText.Text = "Pick a file in the explorer, or search for one by name, to see it here.";
         TexturePanel.Visibility = Visibility.Collapsed;
+        TextureTools.Visibility = Visibility.Visible;
         ModelPanel.Visibility = Visibility.Collapsed;
         texturesAt = null;
         modelAt = null;
@@ -177,6 +179,174 @@ public partial class FilePreview : UserControl, IEditorDocument
             else
                 PreviewText.Text = Preview.Of(ReadAsGameSeesIt(file));
         });
+    }
+
+    // ---- Custom levels (user_maps) -------------------------------------------------------------
+
+    internal void ShowUserMaps(UserMapsNode node)
+    {
+        ShowNothing();
+        ShowKind(FileKind.Folder);
+        SetTitle("Preview: Custom levels");
+        TitleText.Text = "Custom levels";
+        EmptyHintText.Text = "Expand it in the explorer to see the installed levels. Right-click to install one, or drop a .vpp_pc here.";
+        int on = node.Levels.Count(l => l.Active);
+        DetailsText.Text = $"The levels installed in {UserMaps.Folder(node.Root)}: {node.Levels.Count}, {on} on.\n\n" +
+                           "ruin\\ and infestation\\ hold those modes' maps, single\\ missions, projects\\ levels being tested. " +
+                           "The game loads them when it starts.";
+    }
+
+    internal void ShowLevelPlace(LevelPlaceNode node)
+    {
+        ShowNothing();
+        ShowKind(FileKind.Folder);
+        TitleText.Text = node.Place;
+        EmptyHintText.Text = "Expand it in the explorer to see its levels.";
+        DetailsText.Text = $"{UserMaps.PlaceFolder(node.Root, node.Place)}\n{node.Children.Count} level(s).";
+    }
+
+    /// <summary>An installed level: its details, what it carries, and its picture.</summary>
+    internal void ShowLevel(LevelNode node)
+    {
+        ShowNothing();
+        Try(() =>
+        {
+            UserMaps.MapLevel level = node.Level;
+            SetTitle("Preview: " + node.Label);
+            ShowKind(FileKind.Archive);
+            TitleText.Text = level.Title;
+            LevelFile.Opened? opened = null;
+            string? problem = level.Problem;
+            try { opened = LevelFile.Read(level.Path, withPictures: true); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException) { problem ??= ex.Message; }
+            LevelInfo? info = opened?.Info;
+
+            var details = new List<string> { $"{Path.GetRelativePath(node.Root, level.Path)}  ({new FileInfo(level.Path).Length / 1024:N0} KB)" };
+            details.Add(level.State switch
+            {
+                "off" => "Off: installed, but the game doesn't load it.",
+                "refused" => "Refused: " + problem,
+                "replaced" => $"Not used: {Path.GetRelativePath(node.Root, level.LostTo ?? level.Path)} has the same name and loads after it.",
+                _ => node.ReplacesOverride != null
+                    ? $"On. The game plays it in place of your own copy, {Path.GetRelativePath(node.Root, node.ReplacesOverride)}: switch it off to test yours."
+                    : "On.",
+            });
+            DetailsText.Text = string.Join("\n\n", details);
+
+            var report = new List<string>();
+            if (info == null)
+                report.Add(problem != null ? "It can't be read: " + problem : "A plain level packfile (no info file): loaded as it is, with no missions or menu of its own.");
+            else
+            {
+                report.Add($"{info.Title.Best()}  {info.Version}");
+                report.Add($"Id: {info.Id}");
+                if (info.Authors.Count > 0) report.Add("By: " + string.Join(", ", info.Authors.Select(a => a.Name)));
+                report.Add($"Mode: {info.Mode}" + (info.Zone != null ? $"   Level: {info.Zone}" : "   (missions on the game's levels)"));
+                if (info.Description?.Best() is { Length: > 0 } description) report.Add("\n" + description);
+                if (info.MadeWith != null) report.Add($"Made with: {info.MadeWith}");
+                var needs = info.RequiredFeatures.ToList();
+                if (needs.Count > 0) report.Add("Needs: " + string.Join(", ", needs));
+                if (info.Uses is { Count: > 0 } uses) report.Add("Uses: " + string.Join(", ", uses));
+                if (opened!.Ignored.Count > 0) report.Add("This RFA-Mod plays it without: " + string.Join(", ", opened.Ignored));
+                RfaFormats.Missions.CustomMissionList c = opened.Content;
+                report.Add("");
+                report.Add($"Missions ({c.Missions.Count}): " + (c.Missions.Count == 0 ? "none" : string.Join(", ", c.Missions.Select(m => m.Name))));
+                if (c.Hubs.Count > 0) report.Add($"Hubs ({c.Hubs.Count}): " + string.Join(", ", c.Hubs.Select(h => h.Name)));
+                if (c.Sectors.Count > 0) report.Add($"Sectors ({c.Sectors.Count}): " + string.Join(", ", c.Sectors.Select(x => x.Name)));
+                if (opened.Menu is { } menu)
+                    report.Add("Map list: " + (menu.Mode ?? "its own rows") + (menu.Rows.Count > 0 ? $" ({string.Join(", ", menu.Rows.Keys)})" : ""));
+                if (opened.Replacements.Count > 0) report.Add($"Its own copies of game files ({opened.Replacements.Count}), used while it is loaded: " +
+                                                              string.Join(", ", opened.Replacements.Keys));
+                if (opened.Settings is { } settings)
+                {
+                    report.Add("");
+                    report.Add("Settings, as the game applies them when the level loads:");
+                    foreach (string line in settings.LoaderLines()) report.Add("  " + line);
+                    if (settings.Problem() is { } wrong) report.Add("  Left out: " + wrong);
+                }
+                report.Add("");
+                report.Add($"Files ({info.Files.Count} of its own, each checked against its size and checksum: all match):");
+                foreach (LevelFileEntry f in info.Files) report.Add($"  {f.Name}  ({f.Role}{(f.Of != null ? ", " + f.Of : "")}, {f.Size:N0} bytes)");
+            }
+            if (level.Notes.Count > 0) report.Add("\nWhen installed: " + string.Join("; ", level.Notes));
+
+            byte[]? picture = opened?.Preview ?? (opened == null ? null
+                : opened.Content.Hubs.Select(h => h.Name).Concat(opened.Content.Missions.Select(m => m.Name))
+                        .Select(n => opened.Thumbnails.GetValueOrDefault(n)).FirstOrDefault(p => p != null));
+            ShowReport(string.Join("\n", report), picture);
+        });
+    }
+
+    /// <summary>A file inside an installed level: JSON and tables as text (settings checked), pictures as pictures.</summary>
+    internal void ShowLevelFile(LevelFileNode node)
+    {
+        ShowNothing();
+        Try(() =>
+        {
+            SetTitle("Preview: " + node.Entry.Name);
+            ShowKind(FileKind.Of(node.Entry.Name));
+            TitleText.Text = node.Entry.Name;
+            byte[] data = node.Read();
+            var details = new List<string> { $"In {Path.GetRelativePath(node.Owner.Root, node.Owner.Level.Path)}", $"{data.Length:N0} bytes." };
+            if (node.Listed is { } listed)
+            {
+                details.Add($"One of the level's own files ({listed.Role}{(listed.Of != null ? ": " + listed.Of : "")}).");
+                bool matches = data.Length == listed.Size &&
+                               Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).Equals(listed.Sha256, StringComparison.OrdinalIgnoreCase);
+                details.Add(matches ? "Its size and checksum match the info file." : "Its size or checksum doesn't match the info file: the level is damaged.");
+            }
+            DetailsText.Text = string.Join("\n", details);
+            if (node.Entry.Name.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            {
+                ShowReport("", data);
+                return;
+            }
+            string text = Preview.Of(data);
+            if (node.Listed?.Role == LevelFile.RoleSettings)
+            {
+                try
+                {
+                    LevelSettings settings = LevelSettings.Parse(data);
+                    var lines = new List<string> { "As the game applies them when the level loads:" };
+                    lines.AddRange(settings.LoaderLines().Select(l => "  " + l));
+                    if (settings.Problem() is { } wrong) lines.Add("  Left out: " + wrong);
+                    text = string.Join("\n", lines) + "\n\n" + text;
+                }
+                catch (System.Text.Json.JsonException ex) { text = "It isn't readable JSON: " + ex.Message + "\n\n" + text; }
+            }
+            ShowReport(text, null);
+        });
+    }
+
+    /// <summary>Text in the preview, with a picture under it if there is one.</summary>
+    void ShowReport(string text, byte[]? picture)
+    {
+        EmptyHint.Visibility = Visibility.Collapsed;
+        BitmapImage? image = null;
+        if (picture != null)
+        {
+            try
+            {
+                image = new BitmapImage();
+                image.BeginInit();
+                image.CacheOption = BitmapCacheOption.OnLoad;
+                image.StreamSource = new MemoryStream(picture);
+                image.EndInit();
+                image.Freeze();
+            }
+            catch (Exception ex) when (ex is NotSupportedException or IOException or InvalidOperationException) { image = null; }
+        }
+        if (image == null)
+        {
+            PreviewText.Visibility = Visibility.Visible;
+            PreviewText.Text = text;
+            return;
+        }
+        PreviewText.Visibility = Visibility.Collapsed;
+        TexturePanel.Visibility = Visibility.Visible;
+        TextureTools.Visibility = Visibility.Collapsed;
+        TextureInfo.Text = text.Length > 0 ? text : $"{image.PixelWidth} × {image.PixelHeight}";
+        TextureImage.Source = image;
     }
 
     /// <summary>The icon of the kind of thing picked, in a tinted square in front of its name (none if nothing is).</summary>

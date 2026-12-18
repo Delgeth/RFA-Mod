@@ -293,20 +293,6 @@ public sealed class TerrainSubzone
         return (stitchMesh, stitchMeshData, decals);
     }
 
-    /// <summary>
-    /// An Armageddon sub-zone's road decals' material maps (16 bytes) and material blocks, in order;
-    /// none if it has no road. (Every one of the game's is the road shader's: see <see cref="TerrainMaterials.Road"/>.)
-    /// </summary>
-    public static IReadOnlyList<(byte[] Map, byte[] Material)> RoadMaterials(byte[] header)
-    {
-        if (BitConverter.ToInt32(header, 4) != Version) throw new NotSupportedException("not an Armageddon terrain sub-zone");
-        int fields = (0x18 + BitConverter.ToInt32(header, 0x14) + 3) & ~3;
-        int ground = Enumerable.Range((fields + 0x48) / 4, (header.Length - fields - 0x48) / 4).Select(i => i * 4)
-                               .FirstOrDefault(a => ModelFile.IsMeshBlock(header, a), -1);
-        if (ground < 0) return [];
-        return Sections(header, fields, ground, guerrilla: false).Decals.Select(d => (header[d.Map..d.Material], header[d.Material..d.End])).ToList();
-    }
-
     /// <summary>Guerrilla's skirts and road decals after the ground's mesh block (at <paramref name="groundAt"/>): all their triangles' corners in the world, and the road decals.</summary>
     static (Vector3[] Corners, IReadOnlyList<GuerrillaRoadDecal> Decals) GuerrillaFill(byte[] header, byte[] data, int fields, int groundAt)
     {

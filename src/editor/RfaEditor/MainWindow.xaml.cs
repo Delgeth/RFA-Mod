@@ -194,10 +194,13 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
 
     void BuildTree()
     {
-        var folders = workspace.Archives()
+        SetUpExplorerMenu();
+        UserMapsNode? levels = BuildUserMapsNode();  // (first: the archives' notes say which an installed level replaces)
+        var nodes = new List<TreeNode>(workspace.Archives()
             .GroupBy(archive => Path.GetDirectoryName(archive) ?? "")
-            .Select(group => new FolderNode(group.Key, group.Select(archive => new ArchiveNode(workspace, archive))));
-        Tree.ItemsSource = folders.ToList();
+            .Select(group => new FolderNode(group.Key, group.Select(archive => new ArchiveNode(workspace, archive)))));
+        if (levels != null) nodes.Add(levels);
+        Tree.ItemsSource = nodes;
     }
 
     void OnTreeItemExpanded(object sender, RoutedEventArgs e)
@@ -214,6 +217,10 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             case FileNode file: preview.ShowFile(file.File, file); break;
             case ArchiveNode archive: preview.ShowArchive(archive); break;
             case FolderNode folder: preview.ShowFolder(folder); break;
+            case UserMapsNode levels: preview.ShowUserMaps(levels); break;
+            case LevelPlaceNode place: preview.ShowLevelPlace(place); break;
+            case LevelNode level: preview.ShowLevel(level); break;
+            case LevelFileNode levelFile: preview.ShowLevelFile(levelFile); break;
             default: preview.ShowNothing(); break;
         }
         ShowPreview();

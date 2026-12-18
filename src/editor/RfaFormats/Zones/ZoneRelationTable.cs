@@ -70,14 +70,5 @@ public static class ZoneRelationTable
         return (ushort)(k % Entries);
     }
 
-    /// <summary>Whether two tables say the same, leaving out the padding and free entries' keys and values (nothing reads those).</summary>
-    public static bool SameEntries(byte[] a, byte[] b, int objectCount)
-    {
-        if (a.Length != Size || b.Length != Size) return false;
-        if (!a.AsSpan(0, KeysAt - 2).SequenceEqual(b.AsSpan(0, KeysAt - 2))) return false;
-        return a.AsSpan(KeysAt, 4 * objectCount).SequenceEqual(b.AsSpan(KeysAt, 4 * objectCount)) &&
-               a.AsSpan(ValuesAt, 4 * objectCount).SequenceEqual(b.AsSpan(ValuesAt, 4 * objectCount));
-    }
-
     static void SetU16(byte[] table, int at, int value) => BitConverter.TryWriteBytes(table.AsSpan(at), (ushort)value);
 }

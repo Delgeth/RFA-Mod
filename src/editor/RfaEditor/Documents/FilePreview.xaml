@@ -18,7 +18,7 @@
 
             <!-- Textures: .cpeg_pc/.gpeg_pc/.cvbm_pc/.gvbm_pc -->
             <DockPanel x:Name="TexturePanel" Visibility="Collapsed">
-                <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                <WrapPanel x:Name="TextureTools" DockPanel.Dock="Top" Margin="0,0,0,6">
                     <ComboBox x:Name="TextureList" Width="300" Margin="0,0,8,0" SelectionChanged="OnTextureChosen"
                               ToolTip="The textures in this file" />
                     <Button Content="Export PNG..." Click="OnExportPng" ToolTip="Save the texture as a PNG image" />

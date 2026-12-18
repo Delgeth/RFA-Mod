@@ -530,6 +530,45 @@ has the brush's choices while you sculpt.
   log says how many.
 - **Ctrl+Z** / **Ctrl+Y** undo and redo, one step per drag, edit, addition or deletion.
 
+### Infestation levels
+
+**Game > Infestation...** sets how one of your Infestation levels (made with New level) plays.
+New level gives every Infestation level a working start: one objective, Survive, with its own
+pre-game lines. The builder changes it:
+
+- **Survive or Defend.**
+  - **Survive** works like Delta, Foxtrot, Golf and Hotel. Each wave, one of your areas is picked at
+    random as the objective. A wave is passed when its enemies are dead.
+  - **Defend** works like Alpha, Bravo, Charlie and Echo. Rounds of buildings to keep standing come
+    one after another. Players repair the buildings, and a wave is lost when every building of the
+    round is down.
+- **Areas or rounds.** Each has its objective markers. To add a marker, use **New marker here**
+  (where the view points, with four player starts round it) or **Use picked marker**.
+  - Players start, and come back, at the starts attached to the current objective.
+  - Defend: each objective has the building it defends (**Use picked building**: an `rfg_mover`)
+    and how far that building can be repaired.
+- **Special enemies.** These are monoliths and tentacles that an area or round brings alive.
+  1. Place them with **+**, under FROM THE GAME'S LEVELS (the monolith animated rigs, the tentacle items).
+  2. Pick one, then use **Add picked**.
+- **The match:**
+  - the waves to win (the game's maps: 30);
+  - endless enemies while a wave is on;
+  - the announcer's line as the first round begins;
+  - the music;
+  - the pre-game screen's three lines (the first is also the banner during a Survive wave);
+  - the lobby description.
+- **Build** puts the setup into the level and saves it:
+  - the "Gameplay" script (made from the game's own map's script);
+  - the markers;
+  - the persistent zone, written into the level's archive itself;
+  - the level's rows in `mp_levels.xtbl` and `rf4_mp_pregame.xtbl`, with spawn resources
+    `mp_infestation_base`, which every Infestation level must use;
+  - its strings.
+
+  The setup is kept in `build\dlc07\infestation\<level>.json`.
+- **Build and test** builds, then exports the level to `user_maps\projects\`. Restart the game to play
+  it, since tables and strings are read at start-up.
+
 ### Saving
 
 - **Save** writes the zone to `overrides\` (through a rebuilt container and updated asset lists,

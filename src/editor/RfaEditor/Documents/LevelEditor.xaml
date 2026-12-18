@@ -449,6 +449,8 @@
                 <Separator />
                 <MenuItem Header="_Missions..." Click="OnMissions"
                           ToolTip="Custom missions on this level (the main menu's CUSTOM MISSIONS): where the player starts, and objectives to kill squads, reach an area or destroy a target" />
+                <MenuItem Header="_Infestation..." Click="OnInfestation"
+                          ToolTip="How this Infestation level plays: Survive or Defend, its objective areas or rounds, the buildings to defend, the special enemies, the waves to win, the pre-game lines. Build puts it into the level." />
             </MenuItem>
             <MenuItem Header="_Help">
                 <MenuItem Header="_Mouse and keys" Click="OnHelpKeys" />

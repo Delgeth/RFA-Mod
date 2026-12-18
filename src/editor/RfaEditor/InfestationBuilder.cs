@@ -1,0 +1,632 @@
+using System.Globalization;
+using System.IO;
+using System.Numerics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using RfaFormats.Levels;
+using RfaFormats.Zones;
+
+namespace RfaEditor;
+
+/// <summary>What the Infestation builder needs of the open level (LevelEditor.Infestation.cs).</summary>
+interface IInfestationLevel
+{
+    /// <summary>The level's name (its archive's, mp_levels' Filename).</summary>
+    string InfestationLevelName { get; }
+    Workspace InfestationWorkspace { get; }
+    /// <summary>The zone as it is in the editor (changes made to it show once <see cref="InfestationZoneChanged"/> is called).</summary>
+    ZoneFile InfestationZone { get; }
+    string InfestationClassName(uint classHash);
+    /// <summary>The object picked in the view or the outliner, if any.</summary>
+    ZoneObject? InfestationPicked { get; }
+    /// <summary>Where the middle of the view points.</summary>
+    Vector3 InfestationAimPoint();
+    /// <summary>Picks an object in the view and the outliner.</summary>
+    void InfestationPick(ZoneObject obj);
+    /// <summary>The handles the level's other files use.</summary>
+    IEnumerable<uint> InfestationTakenHandles();
+    /// <summary>After the builder changed the zone (and added these objects): the view, the outliner, unsaved.</summary>
+    void InfestationZoneChanged(IReadOnlyList<ZoneObject> added);
+    /// <summary>Saves the level (false: it wasn't saved).</summary>
+    bool InfestationSave();
+    void InfestationLog(string line);
+}
+
+/// <summary>
+/// The Infestation builder (Level editor > Game > Infestation...): how an Infestation level plays, made into what the game
+/// needs (<see cref="InfestationSetup"/>, <see cref="InfestationScript"/>, <see cref="InfestationZones"/>,
+/// <see cref="InfestationGame"/>):
+/// <list type="bullet">
+/// <item>the kind: Survive (a random objective area each wave) or Defend (rounds of buildings to keep standing);</item>
+/// <item>the areas or rounds: their objective markers (new ones where the view points, or the picked one), the building
+/// each defends and how far it can be repaired, the player starts round each, and the special enemies (monoliths and
+/// tentacles placed on the level: add them with + from the game's levels) each brings alive;</item>
+/// <item>the waves to win, endless spawning, the announcer and the music, the pre-game lines (the first is also the
+/// banner while a Survive wave is on) and the description.</item>
+/// </list>
+/// Build writes the script and the markers into the zone and the persistent zone (into the level's archive itself), the
+/// level's rows and strings, and keeps the setup in build\dlc07\infestation\&lt;level&gt;.json. Build and test then exports
+/// the level to user_maps\projects\ to play.
+/// </summary>
+sealed class InfestationBuilder : Window
+{
+    readonly IInfestationLevel level;
+    readonly string root;
+    InfestationSetup setup;
+    bool changed;
+
+    readonly RadioButton survive = new() { Content = "Survive", Margin = new Thickness(0, 0, 14, 0) };
+    readonly RadioButton defend = new() { Content = "Defend" };
+    readonly TextBlock kindNote = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.75, Margin = new Thickness(0, 4, 0, 8) };
+    readonly ListBox rounds = new() { Height = 150 };
+    readonly TextBlock roundsTitle = new() { FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) };
+    readonly ListBox objectives = new() { Height = 110 };
+    readonly ListBox troops = new() { Height = 90 };
+    readonly StackPanel objectiveButtons = new() { Orientation = Orientation.Vertical };
+    readonly TextBox repair = new() { Width = 50, Margin = new Thickness(6, 0, 0, 0) };
+    readonly TextBox waves = new() { Width = 50 };
+    readonly CheckBox endless = new() { Content = "Endless enemies while a wave is on", Margin = new Thickness(0, 6, 0, 0) };
+    readonly ComboBox announcer = new() { Width = 170 };
+    readonly ComboBox music = new() { Width = 170 };
+    readonly TextBox line1 = new(), line2 = new(), line3 = new(), description = new() { TextWrapping = TextWrapping.Wrap, AcceptsReturn = false };
+    readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85, Margin = new Thickness(0, 8, 0, 0) };
+    bool filling;
+
+    public InfestationBuilder(IInfestationLevel level, Window? owner)
+    {
+        this.level = level;
+        root = level.InfestationWorkspace.GameFolder;
+        Owner = owner;
+        Title = $"Infestation: {level.InfestationLevelName}";
+        Width = 760;
+        Height = 760;
+        WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen;
+        if (Application.Current?.TryFindResource("WindowBrush") is Brush back) Background = back;
+        if (Application.Current?.TryFindResource("TextBrush") is Brush fore) Foreground = fore;
+        SourceInitialized += (_, _) => DarkTitleBar.Apply(this);
+
+        setup = InfestationSetup.Load(root, level.InfestationLevelName, out string? problem) ?? FromLevel();
+        if (problem != null) level.InfestationLog("Infestation: " + problem + " A new setup is made from the level.");
+
+        Content = Layout();
+        Fill();
+        Closing += (_, e) =>
+        {
+            if (!changed) return;
+            MessageBoxResult answer = MessageBox.Show(this, "Save the Infestation setup before closing? (Build puts it into the level.)", Title,
+                                                      MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+            if (answer == MessageBoxResult.Cancel) e.Cancel = true;
+            else if (answer == MessageBoxResult.Yes) SaveSetup();
+        };
+    }
+
+    /// <summary>A setup from the level as it is: Survive, an area for each objective marker it has.</summary>
+    InfestationSetup FromLevel()
+    {
+        var made = new InfestationSetup
+        {
+            Line1 = "Survive the infestation",
+            Line2 = "Kill every enemy to pass each wave",
+            Line3 = "Work together to stay alive",
+            Description = $"A custom Infestation map: {level.InfestationLevelName}.",
+        };
+        ZoneObject? gameplay = InfestationScript.GameplayHandler(level.InfestationZone);
+        foreach (ZoneObject marker in level.InfestationZone.Objects.Where(InfestationZones.IsObjectiveMarker))
+            made.Rounds.Add(new InfestationRound { Objectives = [new InfestationObjective { Marker = marker.Handle }] });
+        if (gameplay != null && made.Rounds.Count > 0)
+        {
+            // The marker the existing script hangs from, first.
+            int owner = made.Rounds.FindIndex(r => r.Objectives[0].Marker == gameplay.Parent);
+            if (owner > 0) { InfestationRound first = made.Rounds[owner]; made.Rounds.RemoveAt(owner); made.Rounds.Insert(0, first); }
+        }
+        return made;
+    }
+
+    // ---- Layout -------------------------------------------------------------------------------------------------------
+
+    UIElement Layout()
+    {
+        var page = new StackPanel { Margin = new Thickness(12) };
+
+        // The kind
+        page.Children.Add(Heading("How the level plays"));
+        var kinds = new StackPanel { Orientation = Orientation.Horizontal };
+        kinds.Children.Add(survive);
+        kinds.Children.Add(defend);
+        page.Children.Add(kinds);
+        page.Children.Add(kindNote);
+        survive.Checked += (_, _) => SetKind(InfestationKind.Survive);
+        defend.Checked += (_, _) => SetKind(InfestationKind.Defend);
+
+        // The areas or rounds
+        var middle = new Grid();
+        middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(230) });
+        middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var left = new StackPanel();
+        left.Children.Add(roundsTitle);
+        left.Children.Add(rounds);
+        var roundButtons = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        roundButtons.Children.Add(MakeButton("Add", (_, _) => AddRound(), "Add an area (Survive) or a round (Defend)"));
+        roundButtons.Children.Add(MakeButton("Remove", (_, _) => RemoveRound(), "Take the picked area or round out (its markers stay in the level)"));
+        roundButtons.Children.Add(MakeButton("Up", (_, _) => MoveRound(-1), "Earlier (Defend: rounds come in this order)"));
+        roundButtons.Children.Add(MakeButton("Down", (_, _) => MoveRound(1), "Later"));
+        left.Children.Add(roundButtons);
+        Grid.SetColumn(left, 0);
+        middle.Children.Add(left);
+        rounds.SelectionChanged += (_, _) => { if (!filling) FillRound(); };
+
+        var right = new StackPanel();
+        right.Children.Add(Heading("Objectives (markers players defend or survive at; their player starts hang from them)"));
+        right.Children.Add(objectives);
+        objectives.SelectionChanged += (_, _) => { if (!filling) FillObjective(); };
+        objectiveButtons.Children.Add(MakeRow(
+            MakeButton("New marker here", (_, _) => NewMarker(), "A new objective marker where the middle of the view points, with four player starts round it"),
+            MakeButton("Use picked marker", (_, _) => UsePickedMarker(), "The objective marker picked in the view or the outliner"),
+            MakeButton("Remove", (_, _) => RemoveObjective(), "Take the objective out of this area or round (the marker stays in the level)"),
+            MakeButton("Show", (_, _) => ShowObjective(), "Pick the objective's marker in the view")));
+        var repairRow = MakeRow(
+            MakeButton("Use picked building", (_, _) => UsePickedBuilding(), "Defend: the building (an rfg_mover with a model) picked in the view, to keep standing"),
+            MakeButton("Add 4 player starts", (_, _) => AddStarts(), "Four player starts round the objective's marker (players start, and come back, at the objective's)"),
+            new TextBlock { Text = "Repair up to %", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) },
+            repair);
+        objectiveButtons.Children.Add(repairRow);
+        repair.LostFocus += (_, _) => SetRepair();
+        right.Children.Add(objectiveButtons);
+
+        right.Children.Add(Heading("Special enemies this area or round brings alive (monoliths and tentacles placed on the level)"));
+        right.Children.Add(troops);
+        right.Children.Add(MakeRow(
+            MakeButton("Add picked", (_, _) => AddPickedTroop(), "The monolith (its stump) or tentacle picked in the view. Place them with + > FROM THE GAME'S LEVELS (animated rig: monolith..., item: tentacle)"),
+            MakeButton("Remove", (_, _) => RemoveTroop(), "Take it out of this area or round (it stays in the level)")));
+        Grid.SetColumn(right, 2);
+        middle.Children.Add(right);
+        page.Children.Add(middle);
+
+        // Options
+        page.Children.Add(Heading("The match"));
+        page.Children.Add(MakeRow(new TextBlock { Text = "Waves to win", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) }, waves,
+                              new TextBlock { Text = "(the game's maps: 30)", Opacity = 0.7, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) }));
+        waves.LostFocus += (_, _) => { if (int.TryParse(waves.Text.Trim(), out int n) && n is >= 1 and <= 99) { if (setup.MaxWaves != n) { setup.MaxWaves = n; Changed(); } } else waves.Text = setup.MaxWaves.ToString(CultureInfo.InvariantCulture); };
+        page.Children.Add(endless);
+        endless.Click += (_, _) => { setup.EndlessSpawning = endless.IsChecked == true; Changed(); };
+        foreach (string a in InfestationSetup.Announcers) announcer.Items.Add(a.Length == 0 ? "(none)" : a);
+        foreach (string m in InfestationSetup.Musics) music.Items.Add(m);
+        page.Children.Add(MakeRow(new TextBlock { Text = "Announcer as it begins", Width = 150, VerticalAlignment = VerticalAlignment.Center }, announcer,
+                              new TextBlock { Text = "Music", Margin = new Thickness(16, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center }, music));
+        announcer.SelectionChanged += (_, _) =>
+        {
+            if (filling || announcer.SelectedIndex < 0) return;
+            setup.Announcer = InfestationSetup.Announcers[announcer.SelectedIndex];
+            Changed();
+        };
+        music.SelectionChanged += (_, _) =>
+        {
+            if (filling || music.SelectedItem is not string m) return;
+            setup.Music = m;
+            Changed();
+        };
+        page.Children.Add(Heading("Pre-game screen (\"Keys to winning\") and lobby"));
+        page.Children.Add(Labelled("Line 1 (Survive: the banner while a wave is on)", line1));
+        page.Children.Add(Labelled("Line 2", line2));
+        page.Children.Add(Labelled("Line 3", line3));
+        page.Children.Add(Labelled("Description", description));
+        foreach (TextBox box in new[] { line1, line2, line3, description })
+            box.TextChanged += (_, _) =>
+            {
+                if (filling) return;
+                setup.Line1 = line1.Text; setup.Line2 = line2.Text; setup.Line3 = line3.Text; setup.Description = description.Text;
+                Changed();
+            };
+
+        // Bottom
+        var bottom = new DockPanel { Margin = new Thickness(12, 0, 12, 12) };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        buttons.Children.Add(MakeButton("Save setup", (_, _) => SaveSetup(), "Keep the setup (build\\dlc07\\infestation\\<level>.json) without building"));
+        buttons.Children.Add(MakeButton("Build", (_, _) => Build(test: false), "Put it into the level: the script, the markers, the persistent zone, the level's rows and strings. Saves the level."));
+        buttons.Children.Add(MakeButton("Build and test", (_, _) => Build(test: true), "Build, then export the level to user_maps\\projects\\ to play it (restart the game: tables and strings are read at start-up)"));
+        DockPanel.SetDock(buttons, Dock.Right);
+        bottom.Children.Add(buttons);
+        bottom.Children.Add(status);
+        var whole = new DockPanel();
+        DockPanel.SetDock(bottom, Dock.Bottom);
+        whole.Children.Add(bottom);
+        whole.Children.Add(new ScrollViewer { Content = page, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        return whole;
+    }
+
+    static TextBlock Heading(string text) => new() { Text = text, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 10, 0, 4), TextWrapping = TextWrapping.Wrap };
+
+    static Button MakeButton(string text, RoutedEventHandler click, string tip)
+    {
+        var b = new Button { Content = text, Padding = new Thickness(8, 2, 8, 3), Margin = new Thickness(0, 0, 6, 4), ToolTip = tip };
+        b.Click += click;
+        return b;
+    }
+
+    static StackPanel MakeRow(params UIElement[] items)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 2) };
+        foreach (UIElement item in items) row.Children.Add(item);
+        return row;
+    }
+
+    static DockPanel Labelled(string label, TextBox box)
+    {
+        var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+        var text = new TextBlock { Text = label, Width = 290, VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(text, Dock.Left);
+        row.Children.Add(text);
+        row.Children.Add(box);
+        return row;
+    }
+
+    // ---- Showing the setup ---------------------------------------------------------------------------------------------
+
+    void Fill()
+    {
+        filling = true;
+        survive.IsChecked = !setup.IsDefend;
+        defend.IsChecked = setup.IsDefend;
+        kindNote.Text = setup.IsDefend
+            ? "Defend (as Alpha, Bravo, Charlie, Echo): rounds of buildings to keep standing, one round after another (round = wave, cycling). " +
+              "A wave is passed when its enemies are dead while a building stands; players repair them. Tentacles take part."
+            : "Survive (as Delta, Foxtrot, Golf, Hotel): each wave one of the areas below is the objective, picked at random; " +
+              "a wave is passed when its enemies are dead. Tentacles are ignored unless an area brings one.";
+        roundsTitle.Text = setup.IsDefend ? "Rounds (in order)" : "Areas (one at random each wave)";
+        waves.Text = setup.MaxWaves.ToString(CultureInfo.InvariantCulture);
+        endless.IsChecked = setup.EndlessSpawning;
+        announcer.SelectedIndex = Math.Max(0, Array.IndexOf(InfestationSetup.Announcers, setup.Announcer));
+        music.SelectedItem = InfestationSetup.Musics.Contains(setup.Music) ? setup.Music : InfestationSetup.Musics[5];
+        line1.Text = setup.Line1;
+        line2.Text = setup.Line2;
+        line3.Text = setup.Line3;
+        description.Text = setup.Description;
+        filling = false;
+        FillRounds(rounds.SelectedIndex < 0 ? 0 : rounds.SelectedIndex);
+        if (setup.Problem() is { } problem) status.Text = "To build it: " + problem + ".";
+        else status.Text = "Ready to build.";
+    }
+
+    void FillRounds(int pick)
+    {
+        filling = true;
+        rounds.Items.Clear();
+        for (int i = 0; i < setup.Rounds.Count; i++)
+        {
+            InfestationRound r = setup.Rounds[i];
+            rounds.Items.Add($"{(setup.IsDefend ? "Round" : "Area")} {i + 1}: {r.Objectives.Count} objective(s), {r.SpecialTroops.Count} special");
+        }
+        rounds.SelectedIndex = setup.Rounds.Count == 0 ? -1 : Math.Clamp(pick, 0, setup.Rounds.Count - 1);
+        filling = false;
+        FillRound();
+    }
+
+    InfestationRound? Round => rounds.SelectedIndex >= 0 && rounds.SelectedIndex < setup.Rounds.Count ? setup.Rounds[rounds.SelectedIndex] : null;
+    InfestationObjective? Objective => Round is { } r && objectives.SelectedIndex >= 0 && objectives.SelectedIndex < r.Objectives.Count ? r.Objectives[objectives.SelectedIndex] : null;
+
+    void FillRound()
+    {
+        filling = true;
+        int was = objectives.SelectedIndex;
+        objectives.Items.Clear();
+        troops.Items.Clear();
+        if (Round is { } r)
+        {
+            foreach (InfestationObjective o in r.Objectives) objectives.Items.Add(ObjectiveText(o));
+            foreach (uint t in r.SpecialTroops) troops.Items.Add(TroopText(t));
+            objectives.SelectedIndex = r.Objectives.Count == 0 ? -1 : Math.Clamp(was, 0, r.Objectives.Count - 1);
+        }
+        filling = false;
+        FillObjective();
+    }
+
+    void FillObjective()
+    {
+        repair.IsEnabled = setup.IsDefend && Objective != null;
+        repair.Text = Objective is { } o ? (o.RepairCap * 100).ToString("0", CultureInfo.InvariantCulture) : "";
+    }
+
+    ZoneObject? Find(uint handle) => level.InfestationZone.Objects.FirstOrDefault(o => o.Handle == handle);
+
+    string ObjectiveText(InfestationObjective o)
+    {
+        ZoneObject? marker = Find(o.Marker);
+        string text = marker == null ? $"marker {o.Marker:X8} (not in the level!)"
+                      : $"marker {o.Marker:X8} at {Where(marker.Placement.Position)}, {InfestationZones.StartsOf(level.InfestationZone, marker).Count} player start(s)";
+        if (setup.IsDefend)
+            text += o.Building == ZoneObject.None ? ", no building yet"
+                    : Find(o.Building) is { } b ? $", defends {InfestationZones.Describe(b, level.InfestationClassName)}, repair to {o.RepairCap * 100:0}%"
+                    : $", building {o.Building:X8} (not in the level!)";
+        return text;
+    }
+
+    string TroopText(uint handle) =>
+        Find(handle) is { } o ? $"{InfestationZones.SpecialTroopKind(o) ?? "?"}: {InfestationZones.Describe(o, level.InfestationClassName)} at {Where(o.Placement.Position)}"
+                              : $"{handle:X8} (not in the level!)";
+
+    static string Where(Vector3 v) => string.Format(CultureInfo.InvariantCulture, "{0:0}, {1:0}, {2:0}", v.X, v.Y, v.Z);
+
+    void Changed()
+    {
+        changed = true;
+        if (!Title.EndsWith('*')) Title += " *";
+        if (setup.Problem() is { } problem) status.Text = "To build it: " + problem + ".";
+        else status.Text = "Ready to build.";
+    }
+
+    void Say(string text)
+    {
+        status.Text = text;
+        level.InfestationLog("Infestation: " + text);
+    }
+
+    // ---- Changing the setup --------------------------------------------------------------------------------------------
+
+    void SetKind(InfestationKind kind)
+    {
+        if (filling || setup.Kind == kind) return;
+        setup.Kind = kind;
+        // Survive has one objective per area: a Defend round of several becomes several areas.
+        if (kind == InfestationKind.Survive)
+        {
+            var areas = new List<InfestationRound>();
+            foreach (InfestationRound r in setup.Rounds)
+            {
+                if (r.Objectives.Count == 0) { areas.Add(r); continue; }
+                for (int i = 0; i < r.Objectives.Count; i++)
+                    areas.Add(new InfestationRound { Objectives = [r.Objectives[i]], SpecialTroops = i == 0 ? r.SpecialTroops : [.. r.SpecialTroops] });
+            }
+            setup.Rounds = areas;
+        }
+        Changed();
+        Fill();
+    }
+
+    void AddRound()
+    {
+        if (setup.Rounds.Count >= InfestationSetup.MostRounds) { Say($"At most {InfestationSetup.MostRounds} areas or rounds."); return; }
+        setup.Rounds.Add(new InfestationRound());
+        Changed();
+        FillRounds(setup.Rounds.Count - 1);
+    }
+
+    void RemoveRound()
+    {
+        if (Round is not { } r) return;
+        int at = setup.Rounds.IndexOf(r);
+        setup.Rounds.RemoveAt(at);
+        Changed();
+        FillRounds(at);
+    }
+
+    void MoveRound(int by)
+    {
+        if (Round is not { } r) return;
+        int at = setup.Rounds.IndexOf(r), to = at + by;
+        if (to < 0 || to >= setup.Rounds.Count) return;
+        setup.Rounds.RemoveAt(at);
+        setup.Rounds.Insert(to, r);
+        Changed();
+        FillRounds(to);
+    }
+
+    /// <summary>The area or round picked, or a new one if none is; null if no more fit.</summary>
+    InfestationRound? RoundToAddTo()
+    {
+        if (Round is { } r) return r;
+        if (setup.Rounds.Count >= InfestationSetup.MostRounds) return null;
+        setup.Rounds.Add(new InfestationRound());
+        FillRounds(setup.Rounds.Count - 1);
+        return Round;
+    }
+
+    void AddObjective(uint marker)
+    {
+        if (RoundToAddTo() is not { } r) return;
+        if (setup.Rounds.Any(x => x.Objectives.Any(o => o.Marker == marker)) && !setup.IsDefend)
+        {
+            Say($"The marker {marker:X8} is already an area's objective.");
+            return;
+        }
+        if (!setup.IsDefend && r.Objectives.Count > 0)
+        {
+            // Survive: one objective per area; another goes into an area of its own.
+            if (setup.Rounds.Count >= InfestationSetup.MostRounds) { Say($"At most {InfestationSetup.MostRounds} areas."); return; }
+            r = new InfestationRound();
+            setup.Rounds.Add(r);
+        }
+        if (r.Objectives.Count >= InfestationSetup.MostPerRound) { Say($"At most {InfestationSetup.MostPerRound} objectives in a round."); return; }
+        r.Objectives.Add(new InfestationObjective { Marker = marker });
+        Changed();
+        FillRounds(setup.Rounds.IndexOf(r));
+        objectives.SelectedIndex = r.Objectives.Count - 1;
+    }
+
+    void NewMarker()
+    {
+        ZoneFile zone = level.InfestationZone;
+        Vector3 at = level.InfestationAimPoint();
+        ZoneObject? marker;
+        var added = new List<ZoneObject>();
+        try
+        {
+            marker = InfestationZones.AddObjectiveMarker(zone, at, level.InfestationTakenHandles());
+            if (marker != null)
+            {
+                added.Add(marker);
+                added.AddRange(InfestationZones.AddPlayerStarts(zone, marker, 4, level.InfestationTakenHandles().Append(marker.Handle)));
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (added.Count > 0) level.InfestationZoneChanged(added);
+            Say("A marker couldn't be added: " + ex.Message);
+            return;
+        }
+        if (marker == null)
+        {
+            Say("The level has no marker to copy: add a multi_object_marker with + first (marker_type \"Infestation objective\"), then Use picked marker.");
+            return;
+        }
+        level.InfestationZoneChanged(added);
+        level.InfestationPick(marker);
+        Say($"A new objective marker ({marker.Handle:X8}) at {Where(marker.Placement.Position)}" +
+            (added.Count > 1 ? $", with {added.Count - 1} player starts round it." : " (the level has no player start to copy for it)."));
+        AddObjective(marker.Handle);
+    }
+
+    void UsePickedMarker()
+    {
+        if (level.InfestationPicked is not { } picked || !InfestationZones.IsObjectiveMarker(picked))
+        {
+            Say("Pick an objective marker first (a multi_object_marker whose marker_type is \"Infestation objective\").");
+            return;
+        }
+        AddObjective(picked.Handle);
+    }
+
+    void RemoveObjective()
+    {
+        if (Round is not { } r || Objective is not { } o) return;
+        r.Objectives.Remove(o);
+        Changed();
+        FillRounds(setup.Rounds.IndexOf(r));
+    }
+
+    void ShowObjective()
+    {
+        if (Objective is { } o && Find(o.Marker) is { } marker) level.InfestationPick(marker);
+    }
+
+    void UsePickedBuilding()
+    {
+        if (!setup.IsDefend) { Say("Buildings are for Defend levels."); return; }
+        if (Objective is not { } o) { Say("Pick an objective in the list first."); return; }
+        if (level.InfestationPicked is not { } picked || !InfestationZones.IsBuilding(picked))
+        {
+            Say("Pick a building in the view first (an rfg_mover with a model: a building, a generator...).");
+            return;
+        }
+        o.Building = picked.Handle;
+        Changed();
+        FillRound();
+    }
+
+    void AddStarts()
+    {
+        if (Objective is not { } o || Find(o.Marker) is not { } marker) { Say("Pick an objective in the list first."); return; }
+        List<ZoneObject> made;
+        try { made = InfestationZones.AddPlayerStarts(level.InfestationZone, marker, 4, level.InfestationTakenHandles()); }
+        catch (InvalidOperationException ex) { Say("Player starts couldn't be added: " + ex.Message); return; }
+        if (made.Count == 0) { Say("The level has no player start to copy: add one with + first."); return; }
+        level.InfestationZoneChanged(made);
+        Say($"{made.Count} player starts added round the marker {marker.Handle:X8}.");
+        FillRound();
+    }
+
+    void SetRepair()
+    {
+        if (Objective is not { } o) return;
+        if (float.TryParse(repair.Text.Trim().TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out float pct) && pct is >= 5 and <= 100)
+        {
+            float cap = pct / 100f;
+            if (Math.Abs(cap - o.RepairCap) > 1e-4f) { o.RepairCap = cap; Changed(); FillRound(); }
+        }
+        else repair.Text = (o.RepairCap * 100).ToString("0", CultureInfo.InvariantCulture);
+    }
+
+    void AddPickedTroop()
+    {
+        if (RoundToAddTo() is not { } r) return;
+        if (level.InfestationPicked is not { } picked || InfestationZones.SpecialTroopKind(picked) == null)
+        {
+            Say("Pick a monolith's stump (a general_mover of ter_monolith props) or a tentacle (an item of a Tentacle item_type) in the view first. " +
+                "Place them with + > FROM THE GAME'S LEVELS.");
+            return;
+        }
+        if (r.SpecialTroops.Contains(picked.Handle)) return;
+        if (r.SpecialTroops.Count >= InfestationSetup.MostPerRound) { Say($"At most {InfestationSetup.MostPerRound} special enemies in one area or round."); return; }
+        r.SpecialTroops.Add(picked.Handle);
+        Changed();
+        FillRounds(setup.Rounds.IndexOf(r));
+    }
+
+    void RemoveTroop()
+    {
+        if (Round is not { } r || troops.SelectedIndex < 0 || troops.SelectedIndex >= r.SpecialTroops.Count) return;
+        r.SpecialTroops.RemoveAt(troops.SelectedIndex);
+        Changed();
+        FillRounds(setup.Rounds.IndexOf(r));
+    }
+
+    // ---- Saving and building ---------------------------------------------------------------------------------------------
+
+    void SaveSetup()
+    {
+        try
+        {
+            setup.Save(root, level.InfestationLevelName);
+            changed = false;
+            Title = Title.TrimEnd(' ', '*');
+            Say("Setup saved: " + InfestationSetup.FileOf(root, level.InfestationLevelName));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Say("The setup couldn't be saved: " + ex.Message);
+        }
+    }
+
+    void Build(bool test)
+    {
+        Workspace workspace = level.InfestationWorkspace;
+        string name = level.InfestationLevelName;
+        if (setup.Problem() is { } problem) { Say("Not built: " + problem + "."); return; }
+        if (LevelExport.OwnArchive(workspace, name) is not { } archive)
+        {
+            Say($"Not built: {name} isn't one of your levels (New level makes them); the game's own maps keep their scripts.");
+            return;
+        }
+        if (!InfestationGame.IsInfestationLevel(workspace, name))
+        {
+            Say($"Not built: {name} isn't in Infestation's map list (mp_levels.xtbl). Make Infestation levels with New level.");
+            return;
+        }
+        var log = new List<string>();
+        try
+        {
+            ZoneFile zone = level.InfestationZone;
+            byte[] script = InfestationGame.Script(workspace, setup, name);
+            log.AddRange(InfestationZones.Apply(zone, setup, script, level.InfestationTakenHandles()));
+            ZoneObject? handler = InfestationScript.GameplayHandler(zone);
+            level.InfestationZoneChanged(handler != null ? new List<ZoneObject> { handler } : new List<ZoneObject>());
+            if (!level.InfestationSave()) { Say("Not built: the level wasn't saved."); return; }
+
+            // The persistent zone, into the level's archive itself.
+            string persistentName = "p_" + name + ".rfgzone_pc";
+            ZoneFile? old = null;
+            try { old = ZoneFile.Read(workspace.Read(archive, persistentName)); }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or KeyNotFoundException) { }
+            ZoneFile persistent = InfestationZones.Persistent(zone, old, out string persistentSaid);
+            workspace.WriteIntoOwnArchive(archive, persistentName, persistent.ToBytes());
+            log.Add($"{persistentName} written into {Path.GetFileName(archive)}: {persistentSaid}");
+
+            bool tentacles = setup.Rounds.SelectMany(r => r.SpecialTroops).Any(h => Find(h) is { } o && InfestationZones.SpecialTroopKind(o) == "Tentacle");
+            log.AddRange(InfestationGame.WriteTables(workspace, name, setup, tentacles));
+            setup.Save(root, name);
+            changed = false;
+            Title = Title.TrimEnd(' ', '*');
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or InvalidOperationException or UnauthorizedAccessException or KeyNotFoundException)
+        {
+            Say("Not built: " + ex.Message);
+            foreach (string line in log) level.InfestationLog("  " + line);
+            return;
+        }
+        Say($"Built ({(setup.IsDefend ? "Defend" : "Survive")}, {setup.Rounds.Count} {(setup.IsDefend ? "round(s)" : "area(s)")}). " +
+            (test ? "Exporting it to user_maps\\projects\\..." : "Export the level (or Build and test) to play it; restart the game for its rows and strings."));
+        foreach (string line in log) level.InfestationLog("  " + line);
+        if (test) LevelExport.Export(this, workspace, name, level.InfestationLog, toProjects: true);
+    }
+}

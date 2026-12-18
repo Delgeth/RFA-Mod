@@ -96,7 +96,6 @@ sealed class NewLevel
     /// <summary>A level of the game's as it is: its archive's loose files, its asset list, and the files of its own (its name in theirs).</summary>
     sealed record GameLevel(string Name, Dictionary<string, byte[]> Loose, AsmFile Asm, Dictionary<string, byte[]> Own, bool Compressed)
     {
-        public bool IsOwn(string file) => file.Contains(Name, StringComparison.OrdinalIgnoreCase);
         public string? Precache => Loose.Keys.FirstOrDefault(f => f.EndsWith(".precache", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -219,6 +218,7 @@ sealed class NewLevel
 
         // Its zones, new.
         var (zone, persistent) = NewZones(schema, mode, name, resources, centre, half, height, sky);
+        if (mode == Mode.Infestation) (zone, persistent) = WithInfestation(zone, persistent, name, displayName);
 
         // ---- The asset list: the mode's groups, listing only the level's files.
         AsmFile asm = basis.Asm;
@@ -391,10 +391,12 @@ sealed class NewLevel
             Vector3 up = Vector3.Cross(forward, right);
             o.TurnTo(new Matrix4x4(right.X, right.Y, right.Z, 0, up.X, up.Y, up.Z, 0, forward.X, forward.Y, forward.Z, 0, 0, 0, 0, 1));
         }
-        void Persist(ZoneObject o)
+        ZoneObject Persist(ZoneObject o)
         {
             o.Flags |= 1;  // (the game's player starts: in both zones, persistent)
-            persistent.Insert(persistent.Objects.Count, ZoneFile.Copy(o, o.Handle));
+            ZoneObject copy = ZoneFile.Copy(o, o.Handle);
+            persistent.Insert(persistent.Objects.Count, copy);
+            return copy;
         }
 
         // The zone object: which terrain, which spawn resources.
@@ -419,14 +421,19 @@ sealed class NewLevel
         }
         else
         {
+            // As the game's Infestation maps have them (p_mp_inf01): the objective persistent, in both zones, and the
+            // player starts attached to it there too. With the objective only in the zone and the starts on their own,
+            // the level loaded but no player was ever made (2026-12-17: a crash on the missing player a second in).
+            ZoneObject objective = Add("multi_object_marker", middle, ("marker_type", "Infestation objective"), ("mp_team", "Neutral"));
+            ZoneObject persistentObjective = Persist(objective);
             for (int i = 0; i < 4; i++)
             {
                 ZoneObject player = Add("player_start", start + new Vector3((i - 1.5f) * 3, 0, 0), ("mp_team", "Guerilla"), ("respawn", true), ("initial_spawn", true),
                                         ("mission_info", "none"));
                 Face(player, middle);
-                Persist(player);
+                zone.Attach(player, objective);
+                persistent.Attach(Persist(player), persistentObjective);
             }
-            Add("multi_object_marker", middle, ("marker_type", "Infestation objective"), ("mp_team", "Neutral"));
             // Its enemies come from the edge.
             float edge = MathF.Max(4, half - 8);
             foreach (Vector3 at in new[] { new Vector3(-edge, 0, -edge), new Vector3(edge, 0, -edge), new Vector3(edge, 0, edge), new Vector3(-edge, 0, edge) })
@@ -440,8 +447,46 @@ sealed class NewLevel
         AddWithin("object_env_settings", new Vector3(centre.X, y, centre.Y), box, ("cam_effect_1", sky), ("skybox_enable", true), ("far_clip", 1500f),
             ("cull_distance", 475f), ("stitch_lod_distance", 200f), ("area_shape", "box"), ("bb", new[] { -box.X, -box.Y, -box.Z, box.X, box.Y, box.Z }));
         report.Add($"its zone made new: {made} objects ({(mode == Mode.Mission ? "a player start" : mode == Mode.Ruin ? "a player start, an exo spawn, the intro camera" : "four player starts, the objective, four enemy spawns, the intro camera")}, " +
-                   $"the zone object, an environment box with the sky {sky}); its persistent zone its player starts");
+                   $"the zone object, an environment box with the sky {sky}); its persistent zone its player starts{(mode == Mode.Infestation ? " and objective" : "")}");
         return (zone.ToBytes(), persistent.ToBytes());
+    }
+
+    /// <summary>
+    /// An Infestation level's script and lines (see InfestationSetup): Survive, its objective the one area, as the game's
+    /// Survive maps (mp_inf08's script), with its own pre-game lines and rows; kept for the Infestation builder
+    /// (Game > Infestation... in the level editor) to change. Without the script the match never starts (the pre-game
+    /// screen stays up). If it can't be made, the level is made without it, and the report says why.
+    /// </summary>
+    (byte[] Zone, byte[] Persistent) WithInfestation(byte[] zoneBytes, byte[] persistentBytes, string name, string displayName)
+    {
+        ZoneFile zone = ZoneFile.Read(zoneBytes);
+        ZoneObject? objective = zone.Objects.FirstOrDefault(InfestationZones.IsObjectiveMarker);
+        if (objective == null) return (zoneBytes, persistentBytes);
+        var setup = new InfestationSetup
+        {
+            Kind = InfestationKind.Survive,
+            Rounds = [new InfestationRound { Objectives = [new InfestationObjective { Marker = objective.Handle }] }],
+            Line1 = "Survive the infestation",
+            Line2 = "Kill every enemy to pass each wave",
+            Line3 = "Work together to stay alive",
+            Description = $"{displayName}: a custom Infestation map.",
+        };
+        try
+        {
+            byte[] script = InfestationGame.Script(workspace, setup, name);
+            InfestationZones.Apply(zone, setup, script, []);
+            ZoneFile persistent = InfestationZones.Persistent(zone, ZoneFile.Read(persistentBytes), out string said);
+            foreach (string line in InfestationGame.WriteTables(workspace, name, setup, tentacles: false)) report.Add(line);
+            setup.Save(workspace.GameFolder, name);
+            report.Add($"Infestation: Survive, its objective the one area (mp_inf08's script); its persistent zone {said}. " +
+                       "Change how it plays with Game > Infestation... in the level editor");
+            return (zone.ToBytes(), persistent.ToBytes());
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or InvalidOperationException or KeyNotFoundException)
+        {
+            report.Add($"Infestation: its script couldn't be made ({ex.Message}); the match won't start until it is (Game > Infestation... > Build)");
+            return (zoneBytes, persistentBytes);
+        }
     }
 
     /// <summary>Sets a property of a new object (adding it if the object hasn't it): text, a number, true or false, or numbers.</summary>
@@ -722,7 +767,9 @@ sealed class NewLevel
         }
         // Its name in every language.
         string upper = name.ToUpperInvariant();
-        string[] tags = ["RUIN_MAP_" + upper, "RUIN_MAP_" + upper + "_UC", "MP_" + upper + "_NAME", "MP_" + upper + "_NAME_UC"];
+        var infestation = InfestationSetup.Tags(name);
+        string[] tags = ["RUIN_MAP_" + upper, "RUIN_MAP_" + upper + "_UC", "MP_" + upper + "_NAME", "MP_" + upper + "_NAME_UC",
+                         infestation.Line1, infestation.Line2, infestation.Line3, infestation.Banner, infestation.Description];
         int languages = 0;
         foreach (PackfileEntry entry in workspace.Archive(Misc).Entries.Where(e => e.Name.StartsWith("multiplayer_", StringComparison.OrdinalIgnoreCase) && e.Name.EndsWith(".le_strings", StringComparison.OrdinalIgnoreCase)))
             if (LevelFiles.WithoutStrings(workspace.Read(Misc, entry.Name), tags) is { } fewer)
@@ -741,6 +788,12 @@ sealed class NewLevel
         if (listed > 0) workspace.WriteOverride(Interface, "ui_images.asm_pc", list.ToBytes());
         foreach (string image in own) File.Delete(Path.Combine(workspace.OverridesFolder, Cache, image + ".str2_pc"));
         if (own.Count > 0 || listed > 0) report.Add($"its pictures taken out ({string.Join(", ", own)})");
+        // Its Infestation setup (the builder's).
+        if (File.Exists(InfestationSetup.FileOf(workspace.GameFolder, name)))
+        {
+            File.Delete(InfestationSetup.FileOf(workspace.GameFolder, name));
+            report.Add("its Infestation setup deleted");
+        }
         // Its archive, its edits and the copies kept.
         if (workspace.RemoveNewArchive(archive)) report.Add($"{archive}, its edits and the copies kept of them deleted");
         workspace.RefreshOverrides();
@@ -783,8 +836,16 @@ sealed class NewLevel
         var strings = new List<(string Tag, string Text)>();
         var change = new Dictionary<string, string>();
         // Its own spawn resources (spawn_resource.xtbl: what it can spawn), as the template's to start
-        // with, so changing them (Spawn resources...) changes no other level's.
-        if (LevelFiles.RowValue(table, row, key, template, "resource_reservation") is { Length: > 0 } templateResources)
+        // with, so changing them (Spawn resources...) changes no other level's. Not Infestation's: its maps share
+        // mp_infestation_base, and a level of its own entry had its spawn slot reloaded after the player was made,
+        // destroying him (2026-12-18).
+        if (mode == Mode.Infestation)
+        {
+            resourcesName = InfestationSetup.SpawnResources;
+            change["resource_reservation"] = resourcesName;
+            report.Add($"spawn resources: {resourcesName}, as every Infestation map's (the waves bring the enemies)");
+        }
+        else if (LevelFiles.RowValue(table, row, key, template, "resource_reservation") is { Length: > 0 } templateResources)
         {
             string resources = Encoding.Latin1.GetString(workspace.Read(Tables, "spawn_resource.xtbl"));
             resourcesName = templateResources;

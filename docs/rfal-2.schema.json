@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "rfal-2.schema.json",
+  "title": "RFAL 2 level info file (<name>_info.json inside a level packfile)",
+  "description": "See rfal-2.md. Readers ignore keys they don't know, so a newer minor version still validates where it only adds keys.",
+  "type": "object",
+  "required": ["format", "formatVersion", "id", "version", "mode", "title", "authors", "files"],
+  "properties": {
+    "format": { "const": "rfal" },
+    "formatVersion": { "type": "string", "pattern": "^2\\.[0-9]+$" },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$" },
+    "version": { "$ref": "#/$defs/semver" },
+    "zone": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,59}$" },
+    "mode": { "enum": ["single", "ruin", "infestation"] },
+    "title": { "$ref": "#/$defs/text" },
+    "description": { "$ref": "#/$defs/text" },
+    "authors": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "required": ["name"],
+        "properties": { "name": { "type": "string", "minLength": 1 }, "url": { "type": "string" } }
+      }
+    },
+    "license": { "type": "string" },
+    "madeWith": { "type": "string" },
+    "pack": {
+      "type": "object", "required": ["id"],
+      "properties": { "id": { "type": "string" }, "title": { "$ref": "#/$defs/text" }, "order": { "type": "integer" } }
+    },
+    "requires": {
+      "type": "object",
+      "properties": {
+        "features": { "type": "array", "items": { "$ref": "#/$defs/feature" } },
+        "levels": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["id"],
+            "properties": { "id": { "type": "string" }, "version": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "uses": { "type": "array", "items": { "$ref": "#/$defs/feature" } },
+    "firstMission": { "type": "string" },
+    "preview": { "type": "string" },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["name", "role", "size", "sha256"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[^/\\\\:]+$" },
+          "role": { "type": "string" },
+          "size": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "of": { "type": "string" }
+        }
+      }
+    },
+    "extensions": { "type": "object", "propertyNames": { "$ref": "#/$defs/feature" } }
+  },
+  "$defs": {
+    "semver": { "type": "string", "pattern": "^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$" },
+    "feature": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*@[0-9]+$" },
+    "text": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "object", "additionalProperties": { "type": "string" } }
+      ]
+    }
+  }
+}

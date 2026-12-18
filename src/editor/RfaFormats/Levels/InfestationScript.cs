@@ -1,0 +1,219 @@
+using System.Text.RegularExpressions;
+using RfaFormats.Zones;
+
+namespace RfaFormats.Levels;
+
+/// <summary>
+/// The "Gameplay" script an Infestation level runs (a logic handler in its persistent zone, attached to an objective
+/// marker), made from the game's own: without it the match never starts (Infestation's state, 0x110A7C0, waits for an
+/// objective the script adds when the round begins, and the pre-game screen stays up). It is made from one of the game's
+/// maps' scripts, read from the game's files (<see cref="TemplateLevel"/>), with that map's markers, buildings, special
+/// enemies, rounds and lines changed to the level's:
+/// <list type="bullet">
+/// <item><b>Survive</b>, from mp_inf08: "Obj markers" holds the areas; each wave one is picked at random
+/// (sf_lf_array_get_random_index), staged, then activated with purpose "none" and the banner; it is passed when no
+/// enemies are left. Each area's special enemies are its tm_objNN array (tm_sets, by the same index).</item>
+/// <item><b>Defend</b>, from mp_inf03: "Set markers N", "Set buildings N", "Set IDs N", "Set Status N" and tm_objNN
+/// hold round N; the round is wave mod the number of rounds. Every objective of the round is activated with purpose
+/// "defend", its building's health shown in a meter; the wave is passed when no enemies are left while a building
+/// stands, and failed when all are down past the hero timer.</item>
+/// </list>
+/// mp_inf03's script took a round's special enemies by "Obj index" (-1 or 0 then), not the round: here by the round.
+/// </summary>
+public static class InfestationScript
+{
+    /// <summary>The game's map whose script each kind starts from.</summary>
+    public static string TemplateLevel(InfestationKind kind) => kind == InfestationKind.Defend ? "mp_inf03" : "mp_inf08";
+
+    /// <summary>The handler holding a level's Infestation script (a state machine named "Gameplay"), if a zone has one.</summary>
+    public static ZoneObject? GameplayHandler(ZoneFile zone)
+    {
+        uint handlerClass = NameHashes.ClassHash("object_logic_handler");
+        foreach (ZoneObject o in zone.Objects)
+        {
+            if (o.ClassHash != handlerClass || o.Property("logic_handler_buffer") is not { } buffer) continue;
+            if (LogicScript.Read(buffer.Value) is { } script && IsGameplay(script)) return o;
+        }
+        return null;
+    }
+
+    public static bool IsGameplay(LogicScript script) =>
+        script.Objects.Any(o => o.Kind == LogicObjectKind.StateMachine && o.Name.Text.Equals("Gameplay", StringComparison.OrdinalIgnoreCase)) &&
+        script.Calls().Any(c => c.Function.StartsWith("sf_mp_infestation_", StringComparison.Ordinal));
+
+    /// <summary>
+    /// The level's script, made from <paramref name="template"/> (the template map's script, read afresh: it is changed)
+    /// for <paramref name="setup"/>; its owner the handler's parent, <paramref name="owner"/>. <paramref name="banner"/>
+    /// is the string tag shown while a Survive wave is on. Throws if the game's script isn't laid out as expected.
+    /// </summary>
+    public static LogicScript Build(LogicScript template, InfestationSetup setup, uint owner, string banner)
+    {
+        if (setup.Problem() is { } problem) throw new InvalidDataException(problem);
+        LogicObject machine = template.Objects.FirstOrDefault(o => o.Kind == LogicObjectKind.StateMachine && o.Name.Text.Equals("Gameplay", StringComparison.OrdinalIgnoreCase))
+                              ?? throw Unexpected("it has no state machine named Gameplay");
+        template.Owner = owner;
+        if (setup.IsDefend) Defend(template, machine, setup);
+        else Survive(template, machine, setup, banner);
+        // Both: the announcer's line as the round begins, and the waves to win.
+        LogicState begin = State(machine, "Round begin");
+        int line = begin.OnEnter.FindIndex(c => c.Function == "sf_audio_play_persona_line");
+        if (line < 0) throw Unexpected("Round begin plays no announcer line");
+        if (setup.Announcer.Length == 0) begin.OnEnter.RemoveAt(line);
+        else Text(begin.OnEnter[line], 1).Text = setup.Announcer;
+        LogicEdge done = machine.States.SelectMany(s => s.Edges).FirstOrDefault(e => e.To.Text.Equals("done", StringComparison.OrdinalIgnoreCase))
+                         ?? throw Unexpected("it has no way to its \"done\" state");
+        LogicCall waves = done.Condition.Tests().FirstOrDefault(c => c.Function == "ec_variable_number_equal_to_greater_than")
+                          ?? throw Unexpected("the way to \"done\" doesn't count the waves");
+        SetNumber(Argument(waves, 1), setup.MaxWaves);
+        return template;
+    }
+
+    static void Survive(LogicScript script, LogicObject machine, InfestationSetup setup, string banner)
+    {
+        int n = setup.Rounds.Count;
+        LogicArray markers = ArrayNamed(script, "Obj markers");
+        markers.Most = n;
+        markers.Elements.Clear();
+        foreach (InfestationRound r in setup.Rounds) markers.Elements.Add(LogicValue.OfObject(r.Objectives[0].Marker));
+        LogicArray ids = ArrayNamed(script, "Obj IDs");
+        ids.Most = n;
+        ids.Elements.Clear();
+        SpecialTroops(script, setup);
+        // The banner while a wave is on.
+        LogicCall shown = State(machine, "Activate obj1").OnEnter.FirstOrDefault(c => c.Function == "sf_gf_gui_change_banner")
+                          ?? throw Unexpected("Activate obj1 shows no banner");
+        Text(shown, 0).Text = banner;
+        Endless(State(machine, "Add objective"), setup.EndlessSpawning);
+    }
+
+    static void Defend(LogicScript script, LogicObject machine, InfestationSetup setup)
+    {
+        int k = setup.Rounds.Count;
+        int most = Math.Max(1, setup.Rounds.Max(r => r.Objectives.Count));
+        // The rounds' own arrays, made again.
+        var perRound = new Regex(@"^Set (buildings|markers|IDs|Status) \d+$", RegexOptions.IgnoreCase);
+        script.Arrays.RemoveAll(a => perRound.IsMatch(a.Name.Text.Trim()));
+        for (int i = 0; i < k; i++)
+        {
+            List<InfestationObjective> objectives = setup.Rounds[i].Objectives;
+            int count = objectives.Count;
+            script.Arrays.Add(NewArray($"Set buildings {i + 1}", LogicValueType.Object, count, objectives.Select(o => LogicValue.OfObject(o.Building))));
+            script.Arrays.Add(NewArray($"Set markers {i + 1}", LogicValueType.Object, count, objectives.Select(o => LogicValue.OfObject(o.Marker))));
+            script.Arrays.Add(NewArray($"Set IDs {i + 1}", LogicValueType.Number, count, []));
+            script.Arrays.Add(NewArray($"Set Status {i + 1}", LogicValueType.Boolean, count, objectives.Select(_ => LogicValue.OfBoolean(true))));
+        }
+        foreach (string list in new[] { "Set buildings", "Set markers", "Set IDs", "Set Status" })
+        {
+            LogicArray names = ArrayNamed(script, list);
+            names.Most = k;
+            names.Elements.Clear();
+            for (int i = 0; i < k; i++) names.Elements.Add(LogicValue.OfText($"{list} {i + 1}"));
+        }
+        foreach (string current in new[] { "Obj Status", "Obj markers", "Obj IDs", "Obj Buildings" })
+        {
+            LogicArray now = ArrayNamed(script, current);
+            now.Most = most;
+            now.Elements.Clear();
+        }
+        SpecialTroops(script, setup);
+
+        // Setup Markers: one objective array per round.
+        LogicState setupMarkers = State(machine, "Setup Markers");
+        int first = setupMarkers.OnEnter.FindIndex(c => c.Function == "sf_mp_infestation_add_objective_array");
+        if (first < 0) throw Unexpected("Setup Markers adds no objectives");
+        LogicCall like = setupMarkers.OnEnter[first];
+        setupMarkers.OnEnter.RemoveAll(c => c.Function == "sf_mp_infestation_add_objective_array");
+        for (int i = 0; i < k; i++)
+        {
+            LogicCall add = CloneCall(like);
+            Text(add, 0).Text = $"Set markers {i + 1}";
+            Text(add, 1).Text = $"Set IDs {i + 1}";
+            setupMarkers.OnEnter.Insert(first + i, add);
+        }
+        Endless(setupMarkers, setup.EndlessSpawning);
+        // The round is the wave (and, after each wave, the next) mod the number of rounds.
+        foreach (string state in new[] { "Round begin", "Cleanup" })
+        {
+            LogicCall mod = State(machine, state).OnEnter.FirstOrDefault(c => c.Function == "sf_vf_mod_number")
+                            ?? throw Unexpected($"{state} doesn't pick the round");
+            SetNumber(Argument(mod, 1), k);
+        }
+        // The round's special enemies, by the round.
+        int round = script.Variables.FindIndex(v => v.Name.Equals("Obj Set index", StringComparison.OrdinalIgnoreCase));
+        if (round < 0) throw Unexpected("it has no variable \"Obj Set index\"");
+        LogicCall pick = State(machine, "Choose obj").OnEnter.FirstOrDefault(c => c.Function == "sf_lf_array_get_element" &&
+                             c.Arguments.Count == 2 && c.Arguments[0].Type == LogicValueType.String && c.Arguments[0].Text.Text.Equals("tm_sets", StringComparison.OrdinalIgnoreCase))
+                         ?? throw Unexpected("Choose obj doesn't take the special enemies");
+        pick.Arguments[1] = LogicValue.OfVariable(round);
+    }
+
+    /// <summary>Each round's (area's) special enemies: tm_obj01 and on, listed in tm_sets; tm_cur_array as big as the most.</summary>
+    static void SpecialTroops(LogicScript script, InfestationSetup setup)
+    {
+        int n = setup.Rounds.Count;
+        var own = new Regex(@"^tm_obj\d+$", RegexOptions.IgnoreCase);
+        script.Arrays.RemoveAll(a => own.IsMatch(a.Name.Text.Trim()));
+        for (int i = 0; i < n; i++)
+        {
+            List<uint> troops = setup.Rounds[i].SpecialTroops;
+            script.Arrays.Add(NewArray($"tm_obj{i + 1:00}", LogicValueType.Object, Math.Max(1, troops.Count), troops.Select(LogicValue.OfObject)));
+        }
+        LogicArray sets = ArrayNamed(script, "tm_sets");
+        sets.Most = n;
+        sets.Elements.Clear();
+        for (int i = 0; i < n; i++) sets.Elements.Add(LogicValue.OfText($"tm_obj{i + 1:00}"));
+        ArrayNamed(script, "tm_cur_array").Most = Math.Max(1, setup.Rounds.Max(r => r.SpecialTroops.Count));
+    }
+
+    static void Endless(LogicState state, bool endless)
+    {
+        LogicCall call = state.OnEnter.FirstOrDefault(c => c.Function == "sf_mp_infestation_enable_infinite_spawning")
+                         ?? throw Unexpected($"{state.Name.Text} doesn't set endless spawning");
+        LogicValue on = Argument(call, 0);
+        if (on.Type != LogicValueType.Boolean) throw Unexpected("endless spawning isn't given true or false");
+        on.Boolean = endless;
+    }
+
+    // ---- Helpers ----------------------------------------------------------------------------------------------------
+
+    static LogicArray NewArray(string name, LogicValueType type, int most, IEnumerable<LogicValue> elements)
+    {
+        var array = new LogicArray { Most = Math.Max(1, most), Name = new FixedText(name), Unknown = (int)type };
+        array.Elements.AddRange(elements);
+        return array;
+    }
+
+    static LogicArray ArrayNamed(LogicScript script, string name) =>
+        script.Arrays.FirstOrDefault(a => a.Name.Text.Trim().Equals(name, StringComparison.OrdinalIgnoreCase)) ?? throw Unexpected($"it has no array \"{name}\"");
+
+    static LogicState State(LogicObject machine, string name) =>
+        machine.States.FirstOrDefault(s => s.Name.Text.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? throw Unexpected($"it has no state \"{name}\"");
+
+    static LogicValue Argument(LogicCall call, int index) =>
+        index < call.Arguments.Count ? call.Arguments[index] : throw Unexpected($"{call.Function} has no argument {index + 1}");
+
+    static FixedText Text(LogicCall call, int index)
+    {
+        LogicValue v = Argument(call, index);
+        return v.Type == LogicValueType.String ? v.Text : throw Unexpected($"{call.Function}'s argument {index + 1} isn't text");
+    }
+
+    static void SetNumber(LogicValue v, int value)
+    {
+        if (v.Type != LogicValueType.Number) throw Unexpected("a number was expected");
+        if (v.Form == 0) v.Whole = value;
+        else if (v.Form == 1) v.Number = value;
+        else throw Unexpected("a number was expected, not an object's");
+    }
+
+    static LogicCall CloneCall(LogicCall call)
+    {
+        LogicCall copy = LogicCall.NewAction(call.Function);
+        copy.Result = call.Result;
+        copy.Unknown = call.Unknown;
+        foreach (LogicValue v in call.Arguments) copy.Arguments.Add(v.Clone());
+        return copy;
+    }
+
+    static InvalidDataException Unexpected(string what) => new($"the game's Infestation script isn't as expected ({what})");
+}

@@ -180,10 +180,6 @@ public static class GuerrillaGround
     /// <summary>How far above a hole's smooth fill a rock's surface may be and still close the hole (m); the floating rocks' rims were 1–4.5 m up.</summary>
     public const float ClosedReach = 6f;
 
-    /// <summary>Which samples of the square (as <see cref="Sample"/>'s) no sub-zone covers.</summary>
-    public static bool[] Uncovered(IEnumerable<TerrainSubzone> subzones, Vector2 corner, GroundLayout? layout = null) =>
-        Cover(subzones, corner, layout).Select(float.IsNaN).ToArray();
-
     /// <summary>The top surface's height at each sample (the ground, and Guerrilla's roads and paving), NaN where no sub-zone covers it.</summary>
     public static float[] Cover(IEnumerable<TerrainSubzone> subzones, Vector2 corner, GroundLayout? layout = null)
     {

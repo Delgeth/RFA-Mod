@@ -38,9 +38,6 @@ public static class GuerrillaPopulation
     const uint None = 0xFFFFFFFF;
     static readonly uint Navpoint = NameHashes.ClassHash("Navpoint"), Patrol = NameHashes.ClassHash("object_patrol"),
                          SquadNode = NameHashes.ClassHash("object_squad_spawn_node");
-
-    /// <summary>The order Volition's tools wrote each class's properties in (Armageddon's own zones).</summary>
-    static readonly string[] NavpointOrder = ["just_pos", "navpoint_data", "obj_links"];
     static readonly string[] PatrolOrder = ["looping_patrol", "combat_ready", "patrol_start", "OP", "no_check_in", "override_patrol"];
     static readonly string[] SquadNodeOrder =
     [

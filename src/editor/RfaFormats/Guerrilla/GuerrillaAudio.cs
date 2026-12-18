@@ -567,7 +567,6 @@ public sealed class WwiseBankWriter
     }
 
     public string Name => name;
-    public uint BankId => bankId;
 
     /// <summary>The id this bank gives the object made under <paramref name="key"/> (the same in every build).</summary>
     public uint ObjectId(string key) => Id($"rfg:{name}:{key}");

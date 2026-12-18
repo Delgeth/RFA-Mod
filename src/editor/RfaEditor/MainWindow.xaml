@@ -48,6 +48,13 @@
                         <TextBlock Text="Delete level" />
                     </StackPanel>
                 </Button>
+                <Button DockPanel.Dock="Right" Click="OnExportLevel" Margin="0,0,8,0"
+                        ToolTip="Exports a level as one level packfile to share (RFAL): your level with its edits, its missions, and a Ruin or Infestation map's row, name and pictures. Players drop it in user_maps">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="{x:Static local:Icons.Archive}" Style="{StaticResource Icon}" FontSize="12" Margin="0,0,6,0" />
+                        <TextBlock Text="Export level" />
+                    </StackPanel>
+                </Button>
                 <Button DockPanel.Dock="Right" Click="OnNewLevel" Margin="0,0,8,0"
                         ToolTip="Makes a brand-new level for Ruin or Infestation, listed in that mode's map list, with its own preview picture">
                     <StackPanel Orientation="Horizontal">

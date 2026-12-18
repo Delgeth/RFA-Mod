@@ -56,7 +56,6 @@ public sealed class ZoneFile
     readonly int[] asReadSizes;
 
     public IReadOnlyList<ZoneObject> Objects => objects;
-    public uint DistrictHash => BitConverter.ToUInt32(header, 0x1C);
     public bool HasRelationTable => relationTable != null;
 
     ZoneFile(byte[] bytes)
@@ -243,6 +242,36 @@ public sealed class ZoneFile
         child.Parent = parent.Handle;
         child.Sibling = parent.Child;
         parent.Child = child.Handle;
+    }
+
+    /// <summary>
+    /// Takes an object off what it is attached to (the reverse of <see cref="Attach"/>): its parent's chain of children
+    /// no longer names it, and it is attached to nothing. Its own children stay attached to it.
+    /// </summary>
+    public void Detach(ZoneObject child)
+    {
+        if (child.Parent == ZoneObject.None) return;
+        ZoneObject? parent = objects.FirstOrDefault(o => o.Handle == child.Parent);
+        if (parent != null)
+        {
+            if (parent.Child == child.Handle) parent.Child = child.Sibling;
+            else
+            {
+                ZoneObject? at = objects.FirstOrDefault(o => o.Handle == parent.Child);
+                for (int guard = 0; at != null && guard < objects.Count; guard++)  // (a chain that loops stops)
+                {
+                    if (at.Sibling == child.Handle)
+                    {
+                        at.Sibling = child.Sibling;
+                        break;
+                    }
+                    uint next = at.Sibling;
+                    at = next == ZoneObject.None ? null : objects.FirstOrDefault(o => o.Handle == next);
+                }
+            }
+        }
+        child.Parent = ZoneObject.None;
+        child.Sibling = ZoneObject.None;
     }
 
     /// <summary>Puts an object (a <see cref="Copy"/>) into the zone at a place in its list.</summary>

@@ -127,7 +127,6 @@ sealed class ModelViewer
     readonly Viewport3D viewport;
     readonly PerspectiveCamera camera = new() { FieldOfView = 45, NearPlaneDistance = 0.01 };
     readonly ModelVisual3D content = new();
-    readonly ModelVisual3D overlay = new();  // e.g. the box around the selected object
     Point3D centre;
     double radius = 1, distance = 3, yaw = 0.8 * Math.PI, pitch = 0.35;
     bool frameWhenSized;  // framed before the view had a size: frame again when it gets one
@@ -146,7 +145,6 @@ sealed class ModelViewer
         lights.Children.Add(new DirectionalLight(Color.FromRgb(100, 100, 110), new Vector3D(0.6, 0.3, 0.7)));
         viewport.Children.Add(new ModelVisual3D { Content = lights });
         viewport.Children.Add(content);
-        viewport.Children.Add(overlay);
         viewport.SizeChanged += (_, _) =>
         {
             if (!frameWhenSized) return;
@@ -194,33 +192,6 @@ sealed class ModelViewer
         };
     }
 
-    /// <summary>Moves the camera to look at a point from a distance that shows something this big.</summary>
-    public void FocusOn(Point3D point, double size)
-    {
-        centre = point;
-        distance = Math.Max(2, size * 2.5);
-        UpdateCamera();
-    }
-
-    /// <summary>Shows something on top of the model (or nothing), such as a selection box.</summary>
-    public void ShowOverlay(Model3D? model) => overlay.Content = model;
-
-    /// <summary>The piece of geometry under a point of the view, if any.</summary>
-    public Model3D? ModelAt(Point point)
-    {
-        Model3D? found = null;
-        VisualTreeHelper.HitTest(viewport, null, result =>
-        {
-            if (result is RayMeshGeometry3DHitTestResult hit && hit.VisualHit == content)
-            {
-                found = hit.ModelHit;
-                return HitTestResultBehavior.Stop;
-            }
-            return HitTestResultBehavior.Continue;
-        }, new PointHitTestParameters(point));
-        return found;
-    }
-
     /// <summary>Shows a model. With <paramref name="frame"/> the camera is moved to see all of it.</summary>
     public void Show(Model3DGroup model, bool frame)
     {
@@ -250,7 +221,6 @@ sealed class ModelViewer
     public void Clear()
     {
         content.Content = null;
-        overlay.Content = null;
     }
 
     void UpdateCamera()

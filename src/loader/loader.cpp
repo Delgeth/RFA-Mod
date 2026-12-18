@@ -10,6 +10,7 @@
 #include <DbgHelp.h>
 #include <algorithm>
 #include <cstddef>
+#include <cctype>
 #include <cstdio>
 #include <initializer_list>
 #include <deque>
@@ -482,6 +483,8 @@ struct Override {
     std::string relative;    // path inside overrides\, for the log
     DWORD archiveSize = 0;   // size of the file it replaces, in its archive
     LONG used = 0;           // set the first time the game reads it, so the log says so only once
+    std::string level;       // an edit to a level's own archive (edits\build\pc\cache\<level>.vpp_pc\): its level,
+                             // lower-case; used only while that level is the one loaded (g_activeLevel)
 };
 // (A deque: adding to it leaves the replacements already there where they are, so the file hooks can
 // keep one they found while more are added: see RFALoader_RescanOverrides.)
@@ -673,9 +676,16 @@ void AddEdit(const std::wstring& root, const std::wstring& relative) {
             return;
         }
     }
+    // A level's own archive (it holds <level>.rfgzone_pc: the editor's new levels) has files of the same names and sizes
+    // as other new levels' (ns_base.str2_pc of one made the same way is the same size): its edits are used only while
+    // that level is loaded, or another level got this one's container ("Streaming chain read error", the load stuck).
+    std::wstring stem = archive.substr(archive.find_last_of(L'\\') == std::wstring::npos ? 0 : archive.find_last_of(L'\\') + 1);
+    stem.resize(stem.size() - 7);
+    const std::string level = Lower(Narrow(stem));
+    const bool levelArchive = std::any_of(files.begin(), files.end(), [&](const ArchiveFile& f) { return Lower(f.name) == level + ".rfgzone_pc"; });
     if (auto sameName = g_overrides.find(key); sameName != g_overrides.end()) {
         for (const Override& other : sameName->second) {
-            if (other.archiveSize == original->size) {
+            if (other.archiveSize == original->size && other.level == (levelArchive ? level : std::string())) {
                 rfa::Log("Edit %s skipped: %s already replaces the same %s", shown.c_str(), other.relative.c_str(), name.c_str());
                 return;
             }
@@ -692,8 +702,9 @@ void AddEdit(const std::wstring& root, const std::wstring& relative) {
     added.ansiPath = ansiPath;
     added.relative = shown;
     added.archiveSize = original->size;
+    if (levelArchive) added.level = level;
     ++g_overrideCount;
-    rfa::Log("Edit: %s", shown.c_str());
+    rfa::Log("Edit: %s%s", shown.c_str(), levelArchive ? " (while its level is loaded)" : "");
 }
 
 // Walks edits\ (and its subfolders), as FindOverrides does overrides\.
@@ -710,6 +721,244 @@ void FindEdits(const std::wstring& root, const std::wstring& relative) {
         else if (_wcsnicmp(name.c_str(), L"README", 6) != 0 && g_seenFiles.insert(L"edits\\" + path).second) AddEdit(root, path);
     } while (FindNextFileW(find, &fd));
     FindClose(find);
+}
+
+// user_maps\ (RFAL v2, docs/rfal-2.md): custom levels, one packfile per level,
+// <zone>.vpp_pc, in RFA-Mod's user_maps\ruin\, infestation\, single\ and projects\ (and user_maps\.mount\projects\, the packfiles
+// the mount step built from loose-file folders in projects\). Each is a new file the game gets by name, as a new
+// archive in overrides\ is: build\pc\cache\<zone>.vpp_pc, or <zone>.vpp_pc alone. They load in that order, each
+// folder alphabetically, and a later packfile of the same name wins (also over overrides\). Left
+// out: those named in user_maps\off.txt (switched off, by name), those in user_maps\.mount\refused.txt (refused by
+// the mount step, RfaLevels.exe mount, by their path in user_maps: their info file asks for what this RFA-Mod hasn't,
+// or a file in them is damaged), and those with the name of one of the game's own archives. The loader reads no info
+// file itself: a level plays from the packfile alone; the mount step adds its missions to the custom missions pack.
+std::wstring LowerW(std::wstring text) {
+    if (!text.empty()) CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
+// The lines of a small text file, trimmed and lower-case, without empty ones and # notes.
+std::set<std::wstring> ReadLowerLines(const std::wstring& path) {
+    std::set<std::wstring> lines;
+    std::string bytes;
+    if (!ReadWholeFile(path, bytes)) return lines;
+    if (bytes.size() >= 3 && static_cast<unsigned char>(bytes[0]) == 0xEF && static_cast<unsigned char>(bytes[1]) == 0xBB &&
+        static_cast<unsigned char>(bytes[2]) == 0xBF)
+        bytes.erase(0, 3);  // (a UTF-8 mark)
+    size_t start = 0;
+    while (start <= bytes.size()) {
+        size_t end = bytes.find('\n', start);
+        if (end == std::string::npos) end = bytes.size();
+        std::string line = bytes.substr(start, end - start);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(0, 1);
+        if (!line.empty() && line[0] != '#') {
+            const int size = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+            std::wstring wide(size, L'\0');
+            if (size > 0) MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), wide.data(), size);
+            lines.insert(LowerW(wide));
+        }
+        start = end + 1;
+    }
+    return lines;
+}
+
+// The game's tables, multiplayer strings and ui_images.asm_pc as the mount step merged them with the Ruin and
+// Infestation levels in user_maps (their rows in the map lists, names and pictures: RFAL's menu@1), in
+// user_maps\.mount\overrides\, laid out as overrides\ is. Each is overrides\'s copy (or the game's) with the levels'
+// rows added, so it takes that copy's place: read before overrides\, which then skips the same file. One older than
+// overrides\'s copy (the editor changed that since the last mount) is left out until the launcher mounts again.
+void FindMountOverrides(const std::wstring& root, const std::wstring& relative) {
+    WIN32_FIND_DATAW fd;
+    const std::wstring folder = relative.empty() ? root : root + L"\\" + relative;
+    HANDLE find = FindFirstFileW((folder + L"\\*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
+        const std::wstring path = relative.empty() ? name : relative + L"\\" + name;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            FindMountOverrides(root, path);
+            continue;
+        }
+        if (name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".new") == 0) continue;  // (one being written)
+        WIN32_FILE_ATTRIBUTE_DATA mine{}, theirs{};
+        const std::wstring user = rfa::RootDir() + L"\\overrides\\" + path;
+        if (GetFileAttributesExW(user.c_str(), GetFileExInfoStandard, &theirs) &&
+            GetFileAttributesExW((root + L"\\" + path).c_str(), GetFileExInfoStandard, &mine) &&
+            CompareFileTime(&theirs.ftLastWriteTime, &mine.ftLastWriteTime) > 0) {
+            rfa::Log("user_maps: the levels' %s is older than overrides\\%s, which is used (start the game from the launcher to merge them again)",
+                     Narrow(path).c_str(), Narrow(path).c_str());
+            continue;
+        }
+        if (g_seenFiles.insert(L"overrides\\" + path).second) AddOverride(root, path);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+// Adds the packfiles in user_maps\ to the new files. At the start (before the file hook is on) a user_maps level takes
+// the place of a new file of the same name in overrides\; later (a rescan, the hook on) only names not served yet are
+// added: a level replaced while the game runs is used from the next start. How many it added.
+int FindUserMaps(bool atStart) {
+    const std::wstring folder = rfa::RootDir() + L"\\user_maps";
+    if (GetFileAttributesW(folder.c_str()) == INVALID_FILE_ATTRIBUTES) return 0;
+    const std::set<std::wstring> off = ReadLowerLines(folder + L"\\off.txt");
+    const std::set<std::wstring> refused = ReadLowerLines(folder + L"\\.mount\\refused.txt");
+    std::wstring gameDir = rfa::game::InstalledExePath();
+    gameDir.resize(gameDir.find_last_of(L'\\'));
+
+    struct Found {
+        std::wstring path;   // full path
+        std::string shown;   // its path in user_maps, for the log
+    };
+    std::map<std::string, Found> chosen;  // lower-case file name -> the packfile the game gets
+    for (const wchar_t* place : {L"ruin", L"infestation", L"single", L"projects", L".mount\\projects"}) {
+        std::vector<std::wstring> names;
+        WIN32_FIND_DATAW fd;
+        HANDLE find = FindFirstFileW((folder + L"\\" + place + L"\\*.vpp_pc").c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName);
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+        std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+        for (const std::wstring& name : names) {
+            const std::wstring relative = std::wstring(place) + L"\\" + name;
+            const std::string shown = "user_maps\\" + Narrow(relative);
+            const std::wstring stem = name.size() > 7 ? name.substr(0, name.size() - 7) : name;  // (without .vpp_pc)
+            if (off.count(LowerW(stem)) || off.count(LowerW(name))) {
+                if (atStart) rfa::LogDetail("%s is switched off (user_maps\\off.txt)", shown.c_str());
+                continue;
+            }
+            if (refused.count(LowerW(relative))) {
+                if (atStart) rfa::Log("%s skipped: the mount step refused it (RfaLevels.exe list says why)", shown.c_str());
+                continue;
+            }
+            if (GetFileAttributesW((gameDir + L"\\build\\pc\\cache\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                if (atStart) rfa::Log("%s skipped: it has the name of one of the game's own archives", shown.c_str());
+                continue;
+            }
+            const std::string key = Lower(Narrow(name));
+            if (auto earlier = chosen.find(key); earlier != chosen.end() && atStart)
+                rfa::Log("%s replaces %s (the same name; the later one wins)", shown.c_str(), earlier->second.shown.c_str());
+            chosen[key] = {folder + L"\\" + relative, shown};
+        }
+    }
+
+    int added = 0;
+    for (const auto& [key, found] : chosen) {
+        const std::string ansiPath = NarrowExact(found.path);
+        if (ansiPath.empty() || ansiPath.size() >= sizeof(rfa::game::FileFindResult::name)) {
+            rfa::Log("%s skipped: the game can't open files at this path (it must be shorter than 256 characters, "
+                     "without letters outside your Windows language)", found.shown.c_str());
+            continue;
+        }
+        const std::string gameKey = "build\\pc\\cache\\" + key;
+        NewFile file{found.path, ansiPath, found.shown};
+        auto there = g_newFiles.find(gameKey);
+        if (atStart) {
+            if (there != g_newFiles.end() && there->second.path != found.path)
+                rfa::Log("%s replaces overrides\\%s (the same name)", found.shown.c_str(), there->second.relative.c_str());
+            g_newFiles[gameKey] = file;
+            g_newFiles[key] = file;
+        } else if (there == g_newFiles.end()) {
+            g_newFiles.emplace(gameKey, file);
+            g_newFiles.try_emplace(key, file);
+        } else {
+            if (there->second.path != found.path)
+                RFA_LOG_FIRST(20, "%s: another %s is served already; restart the game to use this one", found.shown.c_str(), key.c_str());
+            continue;
+        }
+        ++added;
+        rfa::LogDetail("Level: %s", found.shown.c_str());
+    }
+    if (atStart) rfa::Log("user_maps: %d level packfile(s) served", added);
+    return added;
+}
+
+// Per-level replacements (RFAL's replacements@1): a level packfile can carry its own copy of one of the game's
+// files (a mesh, a texture, a sound, an effect: never a table or a script), used in place of the game's only while
+// that level is the one loaded: no other level and nothing
+// outside it sees them. The mount step takes them out of the packfiles into
+// user_maps\.mount\replacements\<level>\<file>. The level being loaded is the one whose archives were last mounted
+// (MountLevelArchivesHook, below), so they stay in use until another level loads.
+std::map<std::string, std::map<std::string, Override>> g_levelReplacements;  // lower-case level -> lower-case file -> its copy
+std::string g_activeLevel;  // lower-case: the level whose archives were mounted last
+
+// The kinds no level may replace: tables and scripts change the game itself (and are read when it starts).
+bool IsReplaceableKind(const std::string& name) {
+    for (const char* ext : {".xtbl", ".lua", ".le_strings", ".vint_doc", ".dll", ".exe"})
+        if (name.size() > strlen(ext) && _stricmp(name.c_str() + name.size() - strlen(ext), ext) == 0) return false;
+    return true;
+}
+
+int FindLevelReplacements(bool atStart) {
+    const std::wstring folder = rfa::RootDir() + L"\\user_maps\\.mount\\replacements";
+    WIN32_FIND_DATAW level;
+    HANDLE levels = FindFirstFileW((folder + L"\\*").c_str(), &level);
+    if (levels == INVALID_HANDLE_VALUE) return 0;
+    int added = 0;
+    do {
+        if (!(level.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || level.cFileName[0] == L'.') continue;
+        const std::string levelKey = Lower(Narrow(level.cFileName));
+        WIN32_FIND_DATAW fd;
+        HANDLE files = FindFirstFileW((folder + L"\\" + level.cFileName + L"\\*").c_str(), &fd);
+        if (files == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::string name = Narrow(fd.cFileName);
+            const std::string key = Lower(name);
+            const std::string shown = "user_maps\\.mount\\replacements\\" + Narrow(level.cFileName) + "\\" + name;
+            if (!IsReplaceableKind(key)) {
+                if (atStart) rfa::Log("%s skipped: a level can't replace a table or a script", shown.c_str());
+                continue;
+            }
+            auto& mine = g_levelReplacements[levelKey];
+            if (mine.count(key)) continue;
+            const std::wstring path = folder + L"\\" + level.cFileName + L"\\" + fd.cFileName;
+            const std::string ansiPath = NarrowExact(path);
+            if (ansiPath.empty() || ansiPath.size() >= sizeof(rfa::game::FileFindResult::name)) {
+                rfa::Log("%s skipped: the game can't open files at this path (it must be shorter than 256 characters, "
+                         "without letters outside your Windows language)", shown.c_str());
+                continue;
+            }
+            Override& added1 = mine[key];
+            added1.path = path;
+            added1.ansiPath = ansiPath;
+            added1.relative = shown;
+            ++added;
+        } while (FindNextFileW(files, &fd));
+        FindClose(files);
+    } while (FindNextFileW(levels, &level));
+    FindClose(levels);
+    if (atStart && added) rfa::Log("user_maps: %d per-level replacement(s), used only while their level is loaded", added);
+    return added;
+}
+
+// The level loaded now's copy of this file, if it carries one.
+Override* FindLevelReplacement(const char* name) {
+    SharedFiles shared;
+    if (g_activeLevel.empty()) return nullptr;
+    auto level = g_levelReplacements.find(g_activeLevel);
+    if (level == g_levelReplacements.end()) return nullptr;
+    auto found = level->second.find(Lower(name));
+    return found == level->second.end() ? nullptr : &found->second;
+}
+
+// Which file the game gets for a name: a level's replacement, an override, a new file, or the game's own (for rfa_where).
+std::string WhereIs(const std::string& name) {
+    SharedFiles shared;
+    const std::string key = Lower(name);
+    std::string said;
+    if (auto level = g_levelReplacements.find(g_activeLevel); level != g_levelReplacements.end())
+        if (auto r = level->second.find(key); r != level->second.end()) said += "  " + r->second.relative + " (the loaded level's replacement)\n";
+    if (auto o = g_overrides.find(key); o != g_overrides.end())
+        for (const Override& each : o->second) said += "  " + each.relative + " (an override, for the copy of " + std::to_string(each.archiveSize) + " bytes)\n";
+    for (const std::string& k : {key, "build\\pc\\cache\\" + key})
+        if (auto n = g_newFiles.find(k); n != g_newFiles.end()) said += "  " + n->second.relative + " (a new file, as " + k + ")\n";
+    for (const auto& [level, files] : g_levelReplacements)
+        if (level != g_activeLevel && files.count(key)) said += "  user_maps level " + level + " replaces it while that level is loaded\n";
+    return said.empty() ? "  the game's own (no override, level or new file has it)\n" : said;
 }
 
 // The game's Lua hands each run-time error of a script (the message, with the script and line) to
@@ -741,10 +990,60 @@ void WatchLuaErrors() {
     SetLuaErrorCallback(&LogLuaError);
 }
 
+// Console commands for custom levels (the game's console: RegisterCommand 0xC7BD70 adds one; a handler is called
+// with no arguments and reads them itself: while 0x28FF1C0 is set it is being run, and each 0xC7D570(kinds, 0) reads
+// the next word into 0x28FF0B8). rfa_levels looks through user_maps again (it loads new
+// packfiles without a restart: new levels only, a replaced one is used from the next start) and lists what's
+// served; rfa_where <file> says which file the game gets for a name.
+using RegisterCommandFn = void*(__fastcall*)(void* command, void* unused, const char* name, const char* description, int type, void (*handler)());
+auto const RegisterConsoleCommand = reinterpret_cast<RegisterCommandFn>(0xC7BD70);
+auto const ParseCommandArguments = reinterpret_cast<void(__cdecl*)(int kinds, int flags)>(0xC7D570);
+auto& g_consoleCommandRunning = *reinterpret_cast<int*>(0x28FF1C0);
+auto const g_consoleCommandWord = reinterpret_cast<const char*>(0x28FF0B8);
+auto const ConsolePrint = reinterpret_cast<void(__cdecl*)(const char* format, ...)>(0xC7C440);
+BYTE g_levelsCommand[32], g_whereCommand[32];
+extern "C" __declspec(dllexport) int __cdecl RFALoader_RescanOverrides();  // (below)
+
+void LevelsCommand() {
+    if (!g_consoleCommandRunning) return;
+    const int added = RFALoader_RescanOverrides();
+    ConsolePrint("Looked through overrides\\ and user_maps\\ again: %d new file(s) (a level replaced while the game runs is used from the next start)\n", added);
+    SharedFiles shared;
+    int served = 0;
+    for (const auto& [key, file] : g_newFiles)
+        if (key.rfind("build\\pc\\cache\\", 0) == 0 && file.relative.rfind("user_maps\\", 0) == 0) {
+            ConsolePrint("  %s\n", file.relative.c_str());
+            ++served;
+        }
+    ConsolePrint("%d level packfile(s) from user_maps; the level loaded now: %s\n", served, g_activeLevel.empty() ? "none" : g_activeLevel.c_str());
+}
+
+void WhereCommand() {
+    if (!g_consoleCommandRunning) return;
+    ParseCommandArguments(2 | 1, 0);  // a word, or none
+    const std::string name = g_consoleCommandWord;
+    if (name.empty()) {
+        ConsolePrint("rfa_where <file name>: which file the game gets for it (an override, a user_maps level's, or the game's own)\n");
+        return;
+    }
+    ConsolePrint("%s:\n%s", name.c_str(), WhereIs(name).c_str());
+}
+
+void AddLevelCommands() {
+    static bool added = false;
+    if (added) return;
+    added = true;
+    RegisterConsoleCommand(g_levelsCommand, nullptr, "rfa_levels",
+                           "Looks through user_maps\\ (and overrides\\) again for new levels and lists the levels served", 3, &LevelsCommand);
+    RegisterConsoleCommand(g_whereCommand, nullptr, "rfa_where",
+                           "rfa_where <file>: which file the game gets for a name (an override, a user_maps level's replacement or packfile, or its own)", 3, &WhereCommand);
+}
+
 // Every Lua chunk the game compiles passes through here; an override with the same file name
 // replaces it.
 int __cdecl LoadBufferHook(lua_State* L, const char* buffer, size_t size, const char* chunkName) {
     WatchLuaErrors();
+    AddLevelCommands();  // (the console is up by the time the menus' scripts load)
     const std::string name = ScriptFileName(chunkName);
     if (!name.empty()) {
         RFA_LOG_DETAIL_FIRST(60, "Lua script loaded: %s", chunkName);
@@ -1756,7 +2055,9 @@ bool IsSingleArchiveLevel(const char* level) {
     for (const char* c = level; *c; ++c) name += static_cast<wchar_t>(static_cast<unsigned char>(*c));
     for (const wchar_t* folder : {L"\\overrides\\build\\pc\\cache\\", L"\\build\\pc\\cache\\"})
         if (GetFileAttributesW((rfa::RootDir() + folder + name + L".vpp_pc").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-    return false;
+    // A level in user_maps\ (served as build\pc\cache\<level>.vpp_pc).
+    SharedFiles shared;
+    return g_newFiles.count("build\\pc\\cache\\" + Lower(level) + ".vpp_pc") != 0;
 }
 
 // The level's archives are mounted by 0x6B40D0 (cdecl: the level's name, streamed, the DLC pack or -1), called from the
@@ -1773,6 +2074,14 @@ bool IsSingleArchiveLevel(const char* level) {
 // the world's territory set-up (0x6C9843), as it does for one loaded from the menu.
 inline const auto MountLevelArchives = rfa::game::At<char(__cdecl*)(const char* level, int streamed, int pack)>(0x6B40D0);
 char __cdecl MountLevelArchivesHook(const char* level, int streamed, int pack) {
+    {
+        // The level being loaded, whose replacements (user_maps) the game gets from now on.
+        AcquireSRWLockExclusive(&g_filesLock);
+        g_activeLevel = level ? Lower(level) : "";
+        const bool replaces = g_levelReplacements.count(g_activeLevel) != 0;
+        ReleaseSRWLockExclusive(&g_filesLock);
+        if (replaces) rfa::Log("user_maps: %s loads with its own replacements", level);
+    }
     BYTE& flags = *(static_cast<BYTE*>(kLevelLoader) + 0x2514);
     if (streamed && g_customMissionKey && (flags & 0x40)) {
         rfa::Log("Custom missions: %s mounted as a level of its own archive (not a streamed world)", level ? level : "?");
@@ -1871,8 +2180,224 @@ void InstallLevelPoolSize() {
                  (kGameLevelPool + 0x60000) / 1024);
 }
 
+// The game holds at most 32 missions (the game's and every pack's), and the game and the other packs take 28.
+// - The records: {base, capacity, count} at 0x12DF808, its 32 records (0xEC bytes, made by 0x502210) inline at
+//   0x12DF814 (static start-up, 0xF1D220). A row takes the next one (0x502540) through 0xD58370, whose growing
+//   (0x7476F0) always fails, so the missions table's reader (0x5008E0) stops at the first that doesn't fit.
+// - The names: a hash map of mission name -> index at 0x12E1608, 32 entries of byte indices. Only the reader
+//   inserts (0x500A54), the start-up clears (0x501ABB) and MissionIndex (0x504930) finds; nothing else reads it.
+// - The strings: the missions' names, descriptions, thumbnails and the rest go in the "Mission Names" string pool
+//   (0x12E15A8), 0xC00 bytes from 0x501A40 (0x501A5C allocates it, 0x501A97 gives its size). A string that
+//   doesn't fit fails the row.
+// Each is made bigger once, as the start-up (0x501A40) begins on the missions: the records are moved to kMissions
+// of our own (0x501ADC, which empties them: there's none to move yet), the map is ours, and the pool is
+// kMissionNames bytes. Every other user goes through the array's count and get (0x55B3D0, 0x502520), and the
+// game's other lists of missions (the background videos' and the outfits' maps, 0x571070 and 0x59FFD0) hold only
+// the missions their own tables list, whatever their index.
+constexpr DWORD kMissionsArray = 0x12DF808, kMissionsInline = 0x12DF814, kMissionRecord = 0xEC, kGameMissions = 32;
+constexpr DWORD kMissions = 256, kMissionNames = 0x10000;
+struct MissionsArray { BYTE* base; int capacity; int count; };
+inline const auto MakeMissionRecord = rfa::game::At<void*(__fastcall*)(void* record)>(0x502210);
+std::map<std::string, int>* g_missionNames;  // lower-case name -> index
+bool g_missionsGrown;
+std::string LowerName(const char* name) {
+    std::string lower(name ? name : "");
+    for (char& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return lower;
+}
+void __fastcall EmptyMissions(MissionsArray* missions) {  // was 0x500520 on 0x12DF808 (count = 0)
+    if (!g_missionsGrown && missions->base == reinterpret_cast<BYTE*>(kMissionsInline) && missions->count == 0) {
+        g_missionsGrown = true;
+        if (BYTE* records = static_cast<BYTE*>(VirtualAlloc(nullptr, kMissions * kMissionRecord, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) {
+            for (DWORD i = 0; i < kMissions; ++i) MakeMissionRecord(records + i * kMissionRecord);
+            missions->base = records;
+            missions->capacity = static_cast<int>(kMissions);
+            rfa::Log("Missions: room for %lu (the game's %lu)", kMissions, kGameMissions);
+        } else {
+            rfa::Log("Missions: no memory for %lu; the game keeps its %lu", kMissions, kGameMissions);
+        }
+    }
+    missions->count = 0;
+}
+// The map's calls, thiscalls on 0x12E1608 (ecx), kept as fastcalls (edx unused).
+bool __fastcall InsertMissionName(void*, void*, const char* name, const int* index) {  // was 0x502A80
+    if (!name || !index) return false;
+    if (!g_missionNames) g_missionNames = new std::map<std::string, int>();
+    return g_missionNames->emplace(LowerName(name), *index).second;  // a name already in keeps its index, as the game's
+}
+void __fastcall ClearMissionNames(void*) {  // was 0x502A10
+    if (g_missionNames) g_missionNames->clear();
+}
+bool __fastcall FindMissionName(void*, void*, const char* name, int* index) {  // was 0x972480
+    if (!name || !g_missionNames) return false;
+    const auto found = g_missionNames->find(LowerName(name));
+    if (found == g_missionNames->end()) return false;
+    if (index) *index = found->second;
+    return true;
+}
+alignas(16) BYTE g_missionNamesPool[kMissionNames];
+void* __fastcall MissionNamesPool(void*, void*, DWORD, DWORD, DWORD, DWORD) {  // was 0xC990E0 (an allocator's, 4 args)
+    return g_missionNamesPool;
+}
+void InstallMoreMissions() {
+    struct Call { DWORD at, was; const void* to; const char* what; };
+    const Call calls[] = {
+        {0x501ADC, 0x500520, reinterpret_cast<const void*>(&EmptyMissions), "the start-up's missions"},
+        {0x500A59, 0x502A80, reinterpret_cast<const void*>(&InsertMissionName), "the missions' names (insert)"},
+        {0x501AC0, 0x502A10, reinterpret_cast<const void*>(&ClearMissionNames), "the missions' names (clear)"},
+        {0x504947, 0x972480, reinterpret_cast<const void*>(&FindMissionName), "the missions' names (find)"},
+        {0x501A5C, 0xC990E0, reinterpret_cast<const void*>(&MissionNamesPool), "the missions' strings"},
+    };
+    BYTE was[5][5], now[5][5];
+    for (size_t i = 0; i < 5; ++i) {
+        MakeCall(was[i], calls[i].at, reinterpret_cast<const void*>(calls[i].was));
+        if (memcmp(reinterpret_cast<const void*>(calls[i].at), was[i], 5) != 0) {
+            rfa::Log("Missions: the game's code for %s (0x%08lX) isn't as expected; the game keeps its %lu", calls[i].what, calls[i].at, kGameMissions);
+            return;
+        }
+        MakeCall(now[i], calls[i].at, calls[i].to);
+    }
+    const BYTE size[5] = {0x68, 0x00, 0x0C, 0x00, 0x00};  // push 0C00h (the pool's size, as it's made)
+    if (memcmp(reinterpret_cast<const void*>(0x501A97), size, 5) != 0 || rfa::CodeValue(0x501A53) != 0xC00) {
+        rfa::Log("Missions: the game's code for the missions' strings (0x501A97) isn't as expected; the game keeps its %lu", kGameMissions);
+        return;
+    }
+    for (size_t i = 0; i < 5; ++i) rfa::PatchCode(reinterpret_cast<void*>(calls[i].at), now[i], 5);
+    rfa::PatchCode(reinterpret_cast<void*>(0x501A53), &kMissionNames, sizeof(kMissionNames));
+    rfa::PatchCode(reinterpret_cast<void*>(0x501A98), &kMissionNames, sizeof(kMissionNames));
+}
+
+// Infestation's map list (0x9F3F50, as multiplayer starts) takes a row of mp_levels.xtbl only if its Filename is in a
+// set of names read from mp_levels.xtbl once, early in the game's start (0x9F3C60, multi_init; the set at 0x26A30E4,
+// used by nothing else). Both reads come from the game's table cache, which TableCacheAddHook now fills with the
+// table's override; the set's check is skipped all the same, so the list takes whatever rows the table it read has:
+// jmp over it (cmp [0x26A30E4],0 / jz ..., the set's lookup and its jz) to the row's use at 0x9F4161.
+void InstallInfestationLevels() {
+    constexpr DWORD at = 0x9F4142;
+    const BYTE expected[] = {0x83, 0x3D, 0xE4, 0x30, 0x6A, 0x02, 0x00, 0x74, 0x46};
+    if (memcmp(reinterpret_cast<const void*>(at), expected, sizeof(expected)) != 0) {
+        rfa::Log("Infestation: the game's code for its map list (0x%08lX) isn't as expected; custom Infestation levels won't show", at);
+        return;
+    }
+    const BYTE jump[] = {0xEB, 0x1D};  // jmp 0x9F4161
+    if (rfa::PatchCode(reinterpret_cast<void*>(at), jump, sizeof(jump)))
+        rfa::Log("Infestation: its map list takes every row of mp_levels.xtbl (custom levels included)");
+}
+
+// The frame's listener step (0x540F50, at 0x541E37) reads the local player (0x8B92D0) and uses his position without a
+// check; in a level where no player was made (a custom Infestation level, 2026-12-17) that is a read of address 4 a
+// second after the load, and the game closes. When there is no player it now takes its own other branch (the one for
+// [0x11B9AD5], which places the listener from the camera alone), so the level stays up and can be looked at.
+// At 0x541E42: movzx ecx,byte [0x11B9AD5] / test ecx,ecx / jz 0x541E99  ->  jmp to the code below, 6 nops.
+void InstallNoPlayerGuard() {
+    constexpr DWORD at = 0x541E42, withPlayer = 0x541E99, withoutPlayer = 0x541E4D;
+    const BYTE expected[] = {0x0F, 0xB6, 0x0D, 0xD5, 0x9A, 0x1B, 0x01, 0x85, 0xC9, 0x74, 0x4C};
+    if (memcmp(reinterpret_cast<const void*>(at), expected, sizeof(expected)) != 0) {
+        rfa::Log("No-player guard: the game's listener step (0x%08lX) isn't as expected; left as it is", at);
+        return;
+    }
+    auto* code = static_cast<BYTE*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!code) return;
+    BYTE stub[] = {
+        0x83, 0xBD, 0x18, 0xFC, 0xFF, 0xFF, 0x00,  // cmp dword [ebp-3E8h],0   (the player read just before)
+        0x74, 0x0F,                                // je  +15: the branch without the player
+        0x0F, 0xB6, 0x0D, 0xD5, 0x9A, 0x1B, 0x01,  // movzx ecx,byte [0x11B9AD5]   (as the game had it)
+        0x85, 0xC9,                                // test ecx,ecx
+        0x0F, 0x84, 0, 0, 0, 0,                    // jz  0x541E99 (with the player)
+        0xE9, 0, 0, 0, 0,                          // jmp 0x541E4D (without)
+    };
+    const DWORD base = reinterpret_cast<DWORD>(code);
+    const DWORD toWith = withPlayer - (base + 24), toWithout = withoutPlayer - (base + 29);
+    memcpy(stub + 20, &toWith, 4);
+    memcpy(stub + 25, &toWithout, 4);
+    memcpy(code, stub, sizeof(stub));
+    FlushInstructionCache(GetCurrentProcess(), code, sizeof(stub));
+    BYTE patch[11];
+    memset(patch, 0x90, sizeof(patch));
+    rfa::MakeJump(reinterpret_cast<BYTE(&)[5]>(patch), reinterpret_cast<void*>(at), code);
+    if (rfa::PatchCode(reinterpret_cast<void*>(at), patch, sizeof(patch)))
+        rfa::Log("No-player guard: on (a level with no player keeps running instead of closing)");
+}
+
+// Diagnostics for a level whose player goes missing (2026-12-18: infestation_test made his human during the load, yet
+// sat on its pre-game screen with none). They only write to the log, then let the game go on as it would:
+//  - the level's player setup (0x8B6FD0, cdecl, no arguments; 1 = done): whether it left a local player at [0x2271490];
+//  - the taking away of a player (0x8B4430, fastcall, the human in ecx; it clears [0x2271490] when it's him): who did it,
+//    as the game's own return addresses.
+using MakePlayerFn = int(__cdecl*)();
+using DropPlayerFn = void(__fastcall*)(void* human);
+MakePlayerFn g_makePlayer = nullptr;
+DropPlayerFn g_dropPlayer = nullptr;
+void* const* const kLocalPlayer = reinterpret_cast<void* const*>(0x2271490);
+int g_playerNotes = 0;  // (at most 20 lines a game)
+
+std::string GameCallers() {
+    void* frames[16];
+    const USHORT count = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
+    std::string text;
+    char part[16];
+    for (USHORT i = 0; i < count; i++) {
+        const DWORD at = reinterpret_cast<DWORD>(frames[i]);
+        if (at < 0x400000 || at >= 0x1400000) continue;  // (the game's own code only)
+        sprintf_s(part, " %08lX", at);
+        text += part;
+    }
+    return text.empty() ? " (none of the game's)" : text;
+}
+
+int __cdecl MakePlayerHook() {
+    const int result = g_makePlayer();
+    if (g_playerNotes < 20) {
+        ++g_playerNotes;
+        rfa::Log("Player: the level's player setup ended (%d) %s; multiplayer %d; called from%s", result,
+                 *kLocalPlayer ? "with a player" : "with NO player", g_multiplayer ? 1 : 0, GameCallers().c_str());
+    }
+    return result;
+}
+
+void __fastcall DropPlayerHook(void* human) {
+    if (human && human == *kLocalPlayer && g_playerNotes < 20) {
+        ++g_playerNotes;
+        rfa::Log("Player: the player is taken away; called from%s", GameCallers().c_str());
+    }
+    g_dropPlayer(human);
+}
+
+// Who asks for the player's removal: the world's queue of objects to act on (0x6CB4E0, thiscall on the world: the
+// object and the flags, 1 = destroy; ret 8). The queue itself is run later in world::do_frame (0x6C84B0 → 0x6D5430 →
+// 0x6CB850 → 0x6D4EA0), which is all the removal's own stack shows.
+using QueueObjectFn = void(__thiscall*)(void* world, void* object, DWORD flags);
+QueueObjectFn g_queueObject = nullptr;
+
+void __fastcall QueueObjectHook(void* world, void* /*edx*/, void* object, DWORD flags) {
+    if (object && object == *kLocalPlayer && (flags & 1) && g_playerNotes < 20) {
+        ++g_playerNotes;
+        const float* at = reinterpret_cast<const float*>(static_cast<const BYTE*>(object) + 4);
+        rfa::Log("Player: the player is put up for removal at (%.1f, %.1f, %.1f); asked from%s", at[0], at[1], at[2],
+                 GameCallers().c_str());
+    }
+    g_queueObject(world, object, flags);
+}
+
+void InstallPlayerNotes() {
+    const BYTE queue[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10};  // push ebp / mov ebp,esp / sub esp,10h
+    if (memcmp(reinterpret_cast<const void*>(0x6CB4E0), queue, sizeof(queue)) == 0)
+        g_queueObject = reinterpret_cast<QueueObjectFn>(rfa::HookFunction(0x6CB4E0, sizeof(queue), reinterpret_cast<void*>(&QueueObjectHook)));
+    const BYTE make[] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x9C, 0x00, 0x00, 0x00};  // push ebp / mov ebp,esp / sub esp,9Ch
+    const BYTE drop[] = {0x55, 0x8B, 0xEC, 0x51, 0x89, 0x4D, 0xFC};              // push ebp / mov ebp,esp / push ecx / mov [ebp-4],ecx
+    if (memcmp(reinterpret_cast<const void*>(0x8B6FD0), make, sizeof(make)) == 0)
+        g_makePlayer = reinterpret_cast<MakePlayerFn>(rfa::HookFunction(0x8B6FD0, sizeof(make), reinterpret_cast<void*>(&MakePlayerHook)));
+    if (memcmp(reinterpret_cast<const void*>(0x8B4430), drop, sizeof(drop)) == 0)
+        g_dropPlayer = reinterpret_cast<DropPlayerFn>(rfa::HookFunction(0x8B4430, sizeof(drop), reinterpret_cast<void*>(&DropPlayerHook)));
+    if (!g_makePlayer || !g_dropPlayer || !g_queueObject) rfa::Log("Player notes: the game's player code isn't as expected; no notes");
+}
+
 void InstallCustomMissions() {
     InstallLevelPoolSize();
+    InstallMoreMissions();
+    InstallInfestationLevels();
+    InstallNoPlayerGuard();
+    InstallPlayerNotes();
     BYTE steam[5];  // mov edx,[eax+18h] / call edx  ->  call PackInstalled
     MakeCall(steam, 0x51A0CE, reinterpret_cast<const void*>(&PackInstalled));
     BYTE find[10], select[10];  // push 4 / call 0x518D60 (0x5196D0) / add esp,4  ->  call ours, 5 nops
@@ -2123,13 +2648,14 @@ bool __cdecl FindFileHook(FileFindResult* result, const char* name, bool flag) {
     if (!found && name) return FindNewFile(result, name);
     if (!found || result->source != 1 || !name) return found;  // not found, or not inside an archive
 
-    Override* o = nullptr;
-    {
+    Override* o = FindLevelReplacement(name);  // (the loaded level's own copy, if it carries one: RFAL replacements@1)
+    if (!o) {
         SharedFiles shared;
         auto overrides = g_overrides.find(Lower(name));
         if (overrides == g_overrides.end() || IsLuaScript(overrides->first)) return found;
-        auto match = std::find_if(overrides->second.begin(), overrides->second.end(),
-                                  [&](const Override& candidate) { return candidate.archiveSize == result->size; });
+        auto match = std::find_if(overrides->second.begin(), overrides->second.end(), [&](const Override& candidate) {
+            return candidate.archiveSize == result->size && (candidate.level.empty() || candidate.level == g_activeLevel);
+        });
         if (match == overrides->second.end()) {
             RFA_LOG_DETAIL_FIRST(20, "Override %s not used here: the game loaded another archive's %s (%lu bytes)",
                           overrides->second.front().relative.c_str(), name, result->size);
@@ -2153,6 +2679,45 @@ bool __cdecl FindFileHook(FileFindResult* result, const char* name, bool flag) {
     }
     if (!ok) *result = gameCopy;
     return true;
+}
+
+// Tables read while the game starts (0xC8E760) come from a cache of table.vpp_pc held in memory, not through FindFile,
+// so overrides of those tables were missed: the Infestation map list was sized and filled from the game's own
+// mp_levels.xtbl, its 16 maps (found live 2026-12-17). 0xC8FB00 fills the cache (one call of 0xC8FC90 per file, a
+// thiscall on the cache: name, data, size; ret 0Ch) and sets [0x290A570]; 0xC8FCD0 looks a name up. The lookup itself
+// is hooked by the guerrilla_world mod (its prologue copied) and its one call by rfa_qol, so the loader leaves it
+// alone (a prologue hook there made guerrilla_world's copy jump nowhere: the game quit at start-up) and changes the
+// filling instead: the Infestation map list's two tables go into the cache as their overrides, under FindFile's rule
+// (an override replaces only the copy of its own size). The cache keeps the pointer, so the bytes stay for good.
+using TableCacheAddFn = bool(__thiscall*)(void* cache, const char* name, const void* data, DWORD size);
+TableCacheAddFn g_tableCacheAdd = nullptr;
+constexpr DWORD kTableCacheAdd = 0xC8FC90;
+constexpr size_t kTableCacheAddPrologue = 6;  // push ebp / mov ebp,esp / sub esp,8
+const BYTE kTableCacheAddBytes[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x89, 0x4D, 0xF8};  // ... / mov [ebp-8],ecx
+std::map<std::string, std::string> g_tableCacheOverrides;  // lower-case name -> the override's bytes, in the cache
+const char* const kStartTables[] = {"mp_levels.xtbl", "rf4_mp_pregame.xtbl"};  // the tables given their override here
+
+bool __fastcall TableCacheAddHook(void* cache, void* /*edx*/, const char* name, const void* data, DWORD size) {
+    if (name && std::any_of(std::begin(kStartTables), std::end(kStartTables), [&](const char* t) { return _stricmp(t, name) == 0; })) {
+        auto overrides = g_overrides.find(Lower(name));
+        if (overrides != g_overrides.end()) {
+            auto match = std::find_if(overrides->second.begin(), overrides->second.end(), [&](const Override& candidate) {
+                return candidate.archiveSize == size && candidate.level.empty();
+            });
+            std::string bytes;
+            if (match == overrides->second.end()) {
+                // (not the copy its override replaces)
+            } else if (!ReadWholeFile(match->path, bytes) || bytes.empty()) {
+                rfa::Log("Override %s could not be read; the game's own table is used", match->relative.c_str());
+            } else {
+                auto kept = g_tableCacheOverrides.try_emplace(overrides->first, std::move(bytes)).first;  // never replaced
+                rfa::Log("Tables: %s read as the game starts, from %s (%u bytes)", name, match->relative.c_str(),
+                         static_cast<unsigned>(kept->second.size()));
+                return g_tableCacheAdd(cache, name, kept->second.data(), static_cast<DWORD>(kept->second.size()));
+            }
+        }
+    }
+    return g_tableCacheAdd(cache, name, data, size);
 }
 
 void Widen(const char* text, wchar_t* out, int size) {
@@ -2326,6 +2891,73 @@ std::string g_failedLevel;               // for the main menu's message, until i
 volatile ULONGLONG g_failedAt = 0;       // when it failed (0: not recovering)
 volatile bool g_failedCloseLogged = false;
 
+// A level's settings (settings@1, docs\rfal-2.md): what it changes while it is loaded. The mount step (RfaLevels.exe) checks a level's <name>_settings.json and writes
+// user_maps\.mount\settings\<zone>.txt, a line each; they are applied once the level has loaded (its world loaded,
+// then the game's next state, the game itself), on the main thread:
+//   time <hour> <minute>        the game clock, as the script action set_time_of_day does (0x520410(h, m, 0), 0x5303C0)
+//   clock stopped|running       held there or let run, as pause_time_of_day does (0x520460)
+//   command <command> <values>  one of the game's own console commands (0xC7BDB0) that set the lighting, fog, the
+//                               clock's speed, destruction or start a music trigger; checked again here (kLevelCommands,
+//                               numbers or a name only), so a level can only ever set values.
+inline const auto SetGameClock = rfa::game::At<void(__cdecl*)(int hour, int minute, int second)>(0x520410);
+inline const auto UpdateTimeOfDay = rfa::game::At<void(__cdecl*)()>(0x5303C0);
+inline const auto PauseGameClock = rfa::game::At<void(__cdecl*)(int paused)>(0x520460);
+constexpr const char* kLevelCommands[] = {
+    "tod_enabled", "tod_light_color", "tod_ambient", "tod_back_ambient", "tod_light_angles",
+    "tod_fog_color", "tod_fog_ground", "tod_fog_atmosphere_scale", "tod_fog_density", "tod_fog_density_offset",
+    "tod_cloud_horizon_strenghts", "tod_cloud_overhead_strenghts", "TOD_intensity_scale",
+    "R_fog_density_scale", "r_fog_atmosphere_scale", "game_clock_scale_factor",
+    "rfg_object_energy_scale", "rfg_vehicle_energy_scale", "rfg_walker_energy_scale", "rfg_walker_attack_energy_scale",
+    "salvage_explosion_impulse_multiplier", "gamemusic_activate_trigger",
+};
+std::string g_levelSettingsPending;  // the level whose settings wait for the game's next state
+
+bool LevelCommandAllowed(const std::string& command) {
+    for (char c : command)
+        if (!isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != '-' && c != ' ') return false;
+    const std::string name = command.substr(0, command.find(' '));
+    for (const char* allowed : kLevelCommands)
+        if (_stricmp(name.c_str(), allowed) == 0) return true;
+    return false;
+}
+
+void ApplyLevelSettings(const std::string& level) {
+    std::wstring file = rfa::RootDir() + L"\\user_maps\\.mount\\settings\\";
+    for (char c : level) file += static_cast<wchar_t>(static_cast<unsigned char>(c));
+    file += L".txt";
+    std::ifstream in(file);
+    if (!in) return;
+    // Infestation (the game's multiplayer, [0x2685118] set) runs its rounds itself, the clock included, so its levels
+    // keep the game's own clock and settings. (2026-12-17: infestation_test, whose settings were only the export's
+    // defaults "time 12 0" and "clock running", stayed on its pre-game screen with no player; setting the clock after
+    // the load is the suspect, not yet proven.)
+    if (g_multiplayer) {
+        rfa::Log("Level %s: its settings are left out in Infestation (the game's own clock runs its rounds)", level.c_str());
+        return;
+    }
+    int applied = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        int hour = 0, minute = 0;
+        if (sscanf_s(line.c_str(), "time %d %d", &hour, &minute) == 2 && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+            SetGameClock(hour, minute, 0);
+            UpdateTimeOfDay();
+            ++applied;
+        } else if (line == "clock stopped" || line == "clock running") {
+            PauseGameClock(line == "clock stopped" ? 1 : 0);
+            ++applied;
+        } else if (line.rfind("command ", 0) == 0 && LevelCommandAllowed(line.substr(8))) {
+            const int result = RunConsoleCommand("%s", line.substr(8).c_str());
+            if (result == 0) rfa::Log("Level %s: its setting \"%s\" wasn't taken by the console", level.c_str(), line.substr(8).c_str());
+            ++applied;
+        } else if (!line.empty()) {
+            rfa::Log("Level %s: its setting \"%s\" isn't one a level may use; left out", level.c_str(), line.c_str());
+        }
+    }
+    if (applied) rfa::Log("Level %s: %d setting(s) applied (user_maps\\.mount\\settings\\%s.txt)", level.c_str(), applied, level.c_str());
+}
+
 bool RecoveringFromFailedLoad() {
     const ULONGLONG at = g_failedAt;
     return at != 0 && GetTickCount64() - at < 60000;
@@ -2346,6 +2978,10 @@ unsigned __fastcall WorldLoadHook(void* world) {
         g_failedCloseLogged = false;
         g_failedAt = GetTickCount64();
         rfa::Log("Level %s failed to load (its archive wasn't found, or its files couldn't be read): back to the main menu", name);
+    } else if (real) {
+        char name[128];
+        strncpy_s(name, bytes + 0x2554, _TRUNCATE);
+        g_levelSettingsPending = Lower(name);
     }
     return loaded;
 }
@@ -2356,6 +2992,11 @@ void __cdecl SetStateHook(int state, bool now) {
         state = kStateFrontEnd;
     }
     g_setState(state, now);
+    if (!g_levelSettingsPending.empty() && state != kStateExit && state != kStateFrontEnd) {
+        const std::string level = g_levelSettingsPending;
+        g_levelSettingsPending.clear();
+        ApplyLevelSettings(level);
+    }
 }
 
 bool __cdecl QuitAskedHook() {
@@ -2633,6 +3274,10 @@ const char* LevelNameCheck(const std::string& name) {
     gameDir.resize(gameDir.find_last_of(L'\\'));
     const std::wstring archive = L"\\build\\pc\\cache\\" + std::wstring(name.begin(), name.end()) + L".vpp_pc";
     if (GetFileAttributesW((rfa::RootDir() + L"\\overrides" + archive).c_str()) != INVALID_FILE_ATTRIBUTES) return "taken";
+    {
+        SharedFiles shared;  // (a level in user_maps\ has it)
+        if (g_newFiles.count("build\\pc\\cache\\" + Lower(name) + ".vpp_pc")) return "taken";
+    }
     if (GetFileAttributesW((gameDir + archive).c_str()) != INVALID_FILE_ATTRIBUTES) return "game";
     return "ok";
 }
@@ -2876,9 +3521,11 @@ extern "C" __declspec(dllexport) int __cdecl RFALoader_RescanOverrides() {
     if (!g_overridesOn) return 0;
     AcquireSRWLockExclusive(&g_filesLock);
     const size_t before = g_seenFiles.size();
+    FindMountOverrides(rfa::RootDir() + L"\\user_maps\\.mount\\overrides", L"");  // (the levels' menus: before overrides\, which they include)
     FindOverrides(rfa::RootDir() + L"\\overrides", L"");
     FindEdits(rfa::RootDir() + L"\\edits", L"");
-    const int added = static_cast<int>(g_seenFiles.size() - before);
+    const int levels = FindUserMaps(false) + FindLevelReplacements(false);
+    const int added = static_cast<int>(g_seenFiles.size() - before) + levels;
     ReleaseSRWLockExclusive(&g_filesLock);
     if (added) rfa::Log("Overrides looked through again: %d new file(s)", added);
     return added;
@@ -2892,8 +3539,11 @@ void InstallOverrides() {
         return;
     }
     g_overridesOn = true;
+    FindMountOverrides(rfa::RootDir() + L"\\user_maps\\.mount\\overrides", L"");  // (the levels' menus: before overrides\, which they include)
     FindOverrides(rfa::RootDir() + L"\\overrides", L"");
     FindEdits(rfa::RootDir() + L"\\edits", L"");  // changes to the archives the mod adds (the Guerrilla world's)
+    FindUserMaps(true);  // custom levels in user_maps\ (after overrides\: a level there wins over a new file of its name)
+    FindLevelReplacements(true);  // and their own copies of game files, used while each is loaded
     g_logLookups = rfa::ReadLogSwitch(L"Loader", L"LogLookups");
     if (g_logLookups) {
         rfa::Log("Logging lookups of level files ([Loader] LogLookups=1)");
@@ -2905,6 +3555,15 @@ void InstallOverrides() {
         rfa::HookFunction(kLuaLoadBuffer, kLuaLoadBufferPrologue, reinterpret_cast<void*>(&LoadBufferHook)));
     g_findFile = reinterpret_cast<FindFileFn>(
         rfa::HookFunction(kFindFile, kFindFilePrologue, reinterpret_cast<void*>(&FindFileHook)));
+    if (!rfa::IniInt(L"Loader", L"StartTables", 1)) {
+        rfa::Log("Tables read as the game starts keep the game's copies ([Loader] StartTables=0): custom Infestation levels won't show");
+    } else if (memcmp(reinterpret_cast<const void*>(kTableCacheAdd), kTableCacheAddBytes, sizeof(kTableCacheAddBytes)) != 0) {
+        rfa::Log("The game's table cache isn't as expected; custom Infestation levels won't show");
+    } else {
+        g_tableCacheAdd = reinterpret_cast<TableCacheAddFn>(
+            rfa::HookFunction(kTableCacheAdd, kTableCacheAddPrologue, reinterpret_cast<void*>(&TableCacheAddHook)));
+        if (!g_tableCacheAdd) rfa::Log("Could not hook the game's table cache; custom Infestation levels won't show");
+    }
     if (rfa::ReplaceFunction(kReadRuinMaps, reinterpret_cast<const void*>(&ReadRuinMaps)))
         rfa::Log("Ruin takes up to %d maps from wrecking_crew_maps.xtbl, each started by its file_name", kRuinMostMaps);
     else

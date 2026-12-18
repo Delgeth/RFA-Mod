@@ -338,6 +338,49 @@ int Fail(HWND owner, const std::wstring& message) {
     return 1;
 }
 
+// The mount step before the game starts with the mods (RFAL v2, docs/rfal-2.md): RfaLevels.exe mount checks the levels
+// in user_maps\ and builds the custom missions pack from their missions and the player's own. What it wrote goes to
+// user_maps\.mount\mount.log. Without RfaLevels.exe, or if it takes over a minute, the game starts anyway: the
+// loader serves the levels without it (only their missions wait for it).
+void MountLevels(const Game& game) {
+    std::wstring exe;
+    for (const wchar_t* at : {L"\\RfaLevels.exe", L"\\editor\\RfaLevels.exe"})
+        if (exe.empty() && FileExists(rfa::RootDir() + at)) exe = rfa::RootDir() + at;
+    if (exe.empty()) return;
+    const std::wstring mount = rfa::RootDir() + L"\\user_maps\\.mount";
+    CreateDirectoryW((rfa::RootDir() + L"\\user_maps").c_str(), nullptr);
+    CreateDirectoryW(mount.c_str(), nullptr);
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE log = CreateFileW((mount + L"\\mount.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{sizeof(si)};
+    if (log != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = log;
+        si.hStdError = log;
+    }
+    std::wstring line = QuoteArg(exe) + L" --root " + QuoteArg(rfa::RootDir()) + (game.dir.empty() ? L"" : L" --game " + QuoteArg(game.dir)) + L" mount";
+    std::vector<wchar_t> buf(line.begin(), line.end());
+    buf.push_back(L'\0');
+    PROCESS_INFORMATION pi{};
+    const std::wstring dir = ParentDir(exe);
+    const BOOL started = CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, log != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, nullptr,
+                                        dir.c_str(), &si, &pi);
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    if (!started) {
+        rfa::Log("Levels: couldn't start %ls to mount user_maps (error %lu); the game starts without it", exe.c_str(), GetLastError());
+        return;
+    }
+    if (WaitForSingleObject(pi.hProcess, 60000) == WAIT_TIMEOUT)
+        rfa::Log("Levels: RfaLevels.exe mount took over a minute; the game starts without waiting (user_maps\\.mount\\mount.log)");
+    else {
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        rfa::Log("Levels: user_maps mounted (RfaLevels.exe mount, code %lu: user_maps\\.mount\\mount.log says what it did)", code);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 // Starts the game: with the mod loader injected, or as the game's own launcher does (DirectX 10 & 11, or
 // DirectX 9). Hides `window` (the launcher's) once the game runs and, with WaitForExit, waits for it to end, as
 // Steam counts the game as running while we do. -1: it didn't start (said why), the launcher stays.
@@ -354,6 +397,7 @@ int StartGame(const Game& game, StartMode mode, HWND window) {
     const std::wstring loader = rfa::RootDir() + L"\\rfa_loader.dll";
     if (mods && !FileExists(loader)) return Fail(window, L"Missing " + loader), -1;
     if (mods && !CheckGuerrillaWorld()) return -1;
+    if (mods) MountLevels(game);
 
     std::wstring args = mods ? rfa::IniString(L"Launcher", L"GameArgs", kDefaultArgs) : std::wstring(kDefaultArgs);
     std::wstring cmdLine = QuoteArg(exe) + (args.empty() ? L"" : L" " + args) + game.passthrough;

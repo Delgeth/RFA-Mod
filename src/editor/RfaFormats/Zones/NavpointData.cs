@@ -97,14 +97,6 @@ public sealed class NavpointData
     /// <summary>The navigation cell it stands on (version 4); null for older data.</summary>
     public ulong? Cell => Version >= 4 && bytes.Length >= 40 ? BitConverter.ToUInt64(bytes, 32) : null;
 
-    /// <summary>Sets the navigation cell (version 4 only).</summary>
-    public void SetCell(ulong cell)
-    {
-        if (Version < 4) Version = 4;
-        if (bytes.Length < 40) Array.Resize(ref bytes, 40);
-        BitConverter.TryWriteBytes(bytes.AsSpan(32), cell);
-    }
-
     /// <summary>Gets the type name using the provided types array (or GameTypes if null).</summary>
     public string GetTypeName(string[]? types = null)
     {

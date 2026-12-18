@@ -1,0 +1,150 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using RfaFormats.Zones;
+
+namespace RfaFormats.Levels;
+
+/// <summary>
+/// How an Infestation level plays (the editor's Infestation builder), kept beside the level as
+/// build\dlc07\infestation\&lt;level&gt;.json. The game runs an Infestation match from a script on the
+/// level ("Gameplay", a logic handler in its persistent zone), from its objective markers and from its rows
+/// in mp_levels.xtbl and rf4_mp_pregame.xtbl. The game's own maps are of two kinds (see docs: rfa-infestation-levels):
+/// <list type="bullet">
+/// <item><b>Survive</b> (mp_inf04, 06, 07, 08): each wave an objective area is picked at random; the wave is passed
+/// when its enemies are dead. is_defend_objective False, IgnoreTentacles True, the pre-game icon map_icon_kill.</item>
+/// <item><b>Defend</b> (mp_inf01, 02, 03, 05): rounds of buildings to defend, one round after another (a round has
+/// one or more objective markers, each with the building to keep standing); the wave is lost when every building of
+/// the round is destroyed and not repaired in time. is_defend_objective True, IgnoreTentacles False, map_icon_defend.</item>
+/// </list>
+/// Each round (or each area) can bring its own special enemies: monoliths and tentacles placed on the level
+/// (sf_mp_infestation_add_special_troop: "a tentalith or a monocle").
+/// </summary>
+public sealed class InfestationSetup
+{
+    public int Version { get; set; } = 1;
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public InfestationKind Kind { get; set; } = InfestationKind.Survive;
+    /// <summary>Survive: the areas, one objective each. Defend: the rounds, in order.</summary>
+    public List<InfestationRound> Rounds { get; set; } = [];
+    /// <summary>The match is won after this many waves (the game's maps: 30).</summary>
+    public int MaxWaves { get; set; } = 30;
+    /// <summary>Enemies keep coming while a wave is on (sf_mp_infestation_enable_infinite_spawning; the game's maps: off).</summary>
+    public bool EndlessSpawning { get; set; }
+    /// <summary>The announcer's line as the first round begins (audio_line_tags: mp_map_alpha ... hotel), or "" for none.</summary>
+    public string Announcer { get; set; } = "mp_map_foxtrot";
+    /// <summary>The music (mp_levels Audio, Music_Mode_Name: MP_Alpha ... MP_Hotel).</summary>
+    public string Music { get; set; } = "MP_Foxtrot";
+    /// <summary>The pre-game screen's three lines ("Keys to winning"). Survive also shows the first as the banner while a wave is on.</summary>
+    public string Line1 { get; set; } = "";
+    public string Line2 { get; set; } = "";
+    public string Line3 { get; set; } = "";
+    /// <summary>The level's description in the lobby (mp_levels Description).</summary>
+    public string Description { get; set; } = "";
+
+    public static readonly string[] Announcers =
+        ["", "mp_map_alpha", "mp_map_bravo", "mp_map_charlie", "mp_map_delta", "mp_map_echo", "mp_map_foxtrot", "mp_map_golf", "mp_map_hotel"];
+    public static readonly string[] Musics = ["MP_Alpha", "MP_Bravo", "MP_Charlie", "MP_Delta", "MP_Echo", "MP_Foxtrot", "MP_Golf", "MP_Hotel"];
+
+    /// <summary>The spawn resources every Infestation level must use: a level's own copy reloads its slot after the player is made, destroying him.</summary>
+    public const string SpawnResources = "mp_infestation_base";
+
+    /// <summary>The most rounds or areas: 9 (the script's arrays are named "Set buildings 1" and on, in 15 characters; the game's maps have at most 5).</summary>
+    public const int MostRounds = 9;
+    /// <summary>The most objectives in one round, and special enemies in one round.</summary>
+    public const int MostPerRound = 16;
+
+    static readonly JsonSerializerOptions Options = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
+
+    /// <summary>Where a level's setup is kept.</summary>
+    public static string FileOf(string root, string level) => Path.Combine(root, "build", "dlc07", "infestation", level.ToLowerInvariant() + ".json");
+
+    /// <summary>A level's setup, or null if it has none yet (or it can't be read: <paramref name="problem"/> says why).</summary>
+    public static InfestationSetup? Load(string root, string level, out string? problem)
+    {
+        problem = null;
+        string path = FileOf(root, level);
+        if (!File.Exists(path)) return null;
+        try { return JsonSerializer.Deserialize<InfestationSetup>(File.ReadAllText(path), Options); }
+        catch (Exception ex) when (ex is JsonException or IOException or NotSupportedException)
+        {
+            problem = $"{path} couldn't be read: {ex.Message}";
+            return null;
+        }
+    }
+
+    public void Save(string root, string level)
+    {
+        string path = FileOf(root, level);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temp = path + ".new";
+        File.WriteAllText(temp, JsonSerializer.Serialize(this, Options));
+        File.Move(temp, path, overwrite: true);
+    }
+
+    public bool IsDefend => Kind == InfestationKind.Defend;
+
+    /// <summary>
+    /// The first part of the level's own string tags (MP_&lt;LEVEL&gt;_DISPLAY_1 and so on). The game's script keeps a
+    /// banner's tag in 31 characters (MP_&lt;LEVEL&gt;_DISPLAY_1_UC), so a long name is shortened to a hash of it.
+    /// </summary>
+    public static string StringPrefix(string level)
+    {
+        string upper = level.ToUpperInvariant();
+        return upper.Length <= 15 && upper.All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_')
+            ? "MP_" + upper : $"MP_I{NameHashes.PropertyHash(level):X8}";
+    }
+
+    /// <summary>The level's own string tags: the pre-game lines, the banner (line 1 in capitals) and the description.</summary>
+    public static (string Line1, string Line2, string Line3, string Banner, string Description) Tags(string level)
+    {
+        string p = StringPrefix(level);
+        return (p + "_DISPLAY_1", p + "_DISPLAY_2", p + "_DISPLAY_3", p + "_DISPLAY_1_UC", p + "_DESCRIPTION");
+    }
+
+    /// <summary>Every handle the setup names (markers, buildings, special enemies).</summary>
+    public IEnumerable<uint> Handles() =>
+        Rounds.SelectMany(r => r.Objectives.SelectMany(o => new[] { o.Marker, o.Building }).Concat(r.SpecialTroops)).Where(h => h != ZoneObject.None);
+
+    /// <summary>What stops it being built, or null.</summary>
+    public string? Problem()
+    {
+        if (Rounds.Count == 0) return IsDefend ? "it has no rounds: add one, with an objective and its building" : "it has no objective areas: add one";
+        if (Rounds.Count > MostRounds) return $"it has {Rounds.Count} {(IsDefend ? "rounds" : "areas")}; at most {MostRounds}";
+        for (int i = 0; i < Rounds.Count; i++)
+        {
+            InfestationRound r = Rounds[i];
+            string which = IsDefend ? $"round {i + 1}" : $"area {i + 1}";
+            if (r.Objectives.Count == 0) return $"{which} has no objective marker";
+            if (!IsDefend && r.Objectives.Count != 1) return $"{which} has {r.Objectives.Count} objectives; a Survive area has one";
+            if (r.Objectives.Count > MostPerRound) return $"{which} has {r.Objectives.Count} objectives; at most {MostPerRound}";
+            if (r.SpecialTroops.Count > MostPerRound) return $"{which} has {r.SpecialTroops.Count} special enemies; at most {MostPerRound}";
+            if (IsDefend && r.Objectives.Any(o => o.Building == ZoneObject.None)) return $"{which} has an objective with no building to defend";
+            if (r.Objectives.Any(o => o.Marker == ZoneObject.None)) return $"{which} has an objective with no marker";
+            if (r.Objectives.Any(o => o.RepairCap is < 0.05f or > 1f)) return $"{which}: a repair limit is outside 5% to 100%";
+        }
+        var markers = Rounds.SelectMany(r => r.Objectives).Select(o => o.Marker).ToList();
+        if (!IsDefend && markers.Distinct().Count() != markers.Count) return "two areas use the same objective marker";
+        if (MaxWaves is < 1 or > 99) return "the waves to win are outside 1 to 99";
+        return null;
+    }
+}
+
+public enum InfestationKind { Survive, Defend }
+
+/// <summary>A Survive area (one objective) or a Defend round (its objectives), and the special enemies it brings.</summary>
+public sealed class InfestationRound
+{
+    public List<InfestationObjective> Objectives { get; set; } = [];
+    /// <summary>Monoliths and tentacles placed on the level that come alive with it.</summary>
+    public List<uint> SpecialTroops { get; set; } = [];
+}
+
+/// <summary>An objective: its marker ("Infestation objective"; the players' starts hang from it), and for Defend the building to keep standing.</summary>
+public sealed class InfestationObjective
+{
+    public uint Marker { get; set; } = ZoneObject.None;
+    /// <summary>Defend: the building (an rfg_mover) players defend and repair; None for Survive.</summary>
+    public uint Building { get; set; } = ZoneObject.None;
+    /// <summary>Defend: how far the building can be repaired (the marker's max_repair_pct; the game's maps 0.9 to 1).</summary>
+    public float RepairCap { get; set; } = 1f;
+}

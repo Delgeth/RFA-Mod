@@ -16,31 +16,6 @@ namespace RfaFormats.Guerrilla;
 /// </summary>
 public static class MaterialBlocks
 {
-    /// <summary>Sets a constant's value in every Armageddon material block of the file that has it; returns how many did.</summary>
-    public static int SetConstant(byte[] file, uint hash, Vector4 value)
-    {
-        int count = 0;
-        foreach (var (hashesAt, valuesAt, constants) in ArmageddonMaterials(file))
-            for (int c = 0; c < constants; c++)
-                if (BitConverter.ToUInt32(file, hashesAt + c * 4) == hash)
-                {
-                    Write(file, valuesAt + c * 16, value);
-                    count++;
-                }
-        return count;
-    }
-
-    /// <summary>A constant of the first Guerrilla material block in the file that has it (a stitch piece's, say), or null.</summary>
-    public static Vector4? GuerrillaConstant(byte[] file, uint hash)
-    {
-        foreach (var (at, textures, constants) in GuerrillaMaterials(file))
-        {
-            int hashesAt = at + 0x20 + textures * 12, valuesAt = at + ((hashesAt + constants * 4 - at + 15) & ~15);
-            for (int c = 0; c < constants; c++)
-                if (BitConverter.ToUInt32(file, hashesAt + c * 4) == hash) return Read(file, valuesAt + c * 16);
-        }
-        return null;
-    }
 
     /// <summary>
     /// The ground material in a Guerrilla terrain file: 9 textures (four layers' colour and normal maps,
@@ -85,35 +60,6 @@ public static class MaterialBlocks
         return count;
     }
 
-    /// <summary>Armageddon material blocks: where each one's constant hashes and values are, and how many constants.</summary>
-    static IEnumerable<(int HashesAt, int ValuesAt, int Constants)> ArmageddonMaterials(byte[] d)
-    {
-        for (int at = 0x28; at + 0x30 <= d.Length; at += 4)
-        {
-            uint size = BitConverter.ToUInt32(d, at);
-            int textureCount = BitConverter.ToUInt16(d, at + 0x10), constantCount = d[at + 0x12], room = d[at + 0x13];
-            if (size < 0x40 || size > 0x4000 || at + size > d.Length || BitConverter.ToUInt32(d, at + 0x0C) != 0x40 ||
-                textureCount is < 1 or > 16 || constantCount > room || BitConverter.ToUInt32(d, at + 0x20) != 0) continue;
-            int hashesAt = at + 0x24 + textureCount * 12, valuesAt = at + ((hashesAt + constantCount * 4 - at + 15) & ~15);
-            if (valuesAt + constantCount * 16 > at + size) continue;
-            yield return (hashesAt, valuesAt, constantCount);
-        }
-    }
-
-    /// <summary>Guerrilla material blocks: where each starts, its texture count and constant count (its textures numbered 0, 1, ... in order).</summary>
-    static IEnumerable<(int At, int Textures, int Constants)> GuerrillaMaterials(byte[] d)
-    {
-        for (int at = 0x10; at + 0x40 <= d.Length; at += 4)
-        {
-            int size = (int)BitConverter.ToUInt32(d, at), textures = BitConverter.ToUInt16(d, at + 0x10), constants = d[at + 0x12], room = d[at + 0x13];
-            if (size < 0x40 || size > 0x4000 || at + size > d.Length || textures is < 1 or > 16 || constants == 0 || constants > room) continue;
-            if (!Enumerable.Range(0, textures).All(k => BitConverter.ToUInt32(d, at + 0x28 + k * 12) == k)) continue;
-            int hashesAt = at + 0x20 + textures * 12, valuesAt = at + ((hashesAt + constants * 4 - at + 15) & ~15);
-            if (valuesAt + constants * 16 > at + size) continue;
-            yield return (at, textures, constants);
-        }
-    }
-
     /// <summary>Where a material's texture names are: the nearest name block before it in which every offset starts a .tga name.</summary>
     static int? NameBlockBefore(byte[] d, int material, List<int> offsets)
     {
@@ -136,10 +82,4 @@ public static class MaterialBlocks
 
     static Vector4 Read(byte[] d, int at) =>
         new(BitConverter.ToSingle(d, at), BitConverter.ToSingle(d, at + 4), BitConverter.ToSingle(d, at + 8), BitConverter.ToSingle(d, at + 12));
-
-    static void Write(byte[] d, int at, Vector4 v)
-    {
-        BitConverter.TryWriteBytes(d.AsSpan(at), v.X); BitConverter.TryWriteBytes(d.AsSpan(at + 4), v.Y);
-        BitConverter.TryWriteBytes(d.AsSpan(at + 8), v.Z); BitConverter.TryWriteBytes(d.AsSpan(at + 12), v.W);
-    }
 }

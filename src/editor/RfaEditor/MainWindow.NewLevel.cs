@@ -379,6 +379,66 @@ public partial class MainWindow
         _ = BuildSearchIndexAsync();
     }
 
+    // ---- Export level ------------------------------------------------------------------------------
+
+    /// <summary>A level Export level offers: its name and what it is.</summary>
+    sealed record ExportChoice(string Name, string What)
+    {
+        public override string ToString() => $"{Name}  ({What})";
+    }
+
+    /// <summary>
+    /// Export level (top bar): one of the editor's levels (New level's Ruin and Infestation maps, and any other of its
+    /// own) or a game level with custom missions, as an RFAL level packfile to share (LevelExport): its archive with
+    /// every edit folded in, its missions, and its menu row, name and pictures for a Ruin or Infestation map.
+    /// </summary>
+    void OnExportLevel(object sender, RoutedEventArgs e)
+    {
+        var choices = new List<ExportChoice>();
+        var missions = RfaFormats.Missions.CustomMissionList.Load(RfaFormats.Missions.MissionPack.MissionsFile(workspace.GameFolder));
+        string Count(string level)
+        {
+            int m = missions.Missions.Count(x => x.Level.Equals(level, StringComparison.OrdinalIgnoreCase));
+            int h = missions.Hubs.Count(x => x.Level.Equals(level, StringComparison.OrdinalIgnoreCase));
+            return m + h == 0 ? "no missions" : $"{m} mission{(m == 1 ? "" : "s")}" + (h > 0 ? $", {h} hub{(h == 1 ? "" : "s")}" : "");
+        }
+        foreach (NewLevel.MadeLevel made in NewLevel.Made(workspace).Where(m => m.Archive))
+            choices.Add(new ExportChoice(made.Name, (made.Mode is { } mode ? $"{mode} map" : "your level") + ", " + Count(made.Name)));
+        foreach (string level in missions.Missions.Select(m => m.Level).Concat(missions.Hubs.Select(h => h.Level))
+                                         .Where(l => l.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+            if (!choices.Any(c => c.Name.Equals(level, StringComparison.OrdinalIgnoreCase)))
+                choices.Add(new ExportChoice(level, LevelExport.OwnArchive(workspace, level) != null ? "your level, " + Count(level) : "the game's level: its missions, " + Count(level)));
+        if (choices.Count == 0)
+        {
+            Log("Export level: there's nothing to export yet: make a level with New level, or missions with Game > Missions...");
+            return;
+        }
+        // The level open now, if it's one of them, first.
+        string? open = OpenTabs("level:").Select(t => System.Text.RegularExpressions.Regex.Match(t.Key, @"([^\\]+)\.vpp_pc$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                                         .Where(m => m.Success).Select(m => m.Groups[1].Value).FirstOrDefault();
+        Window window = Dialog("Export level");
+        var form = new DialogForm(380);
+        var list = new ListBox { ItemsSource = choices, Height = 200 };
+        list.SelectedIndex = Math.Max(0, open == null ? 0 : choices.FindIndex(c => c.Name.Equals(open, StringComparison.OrdinalIgnoreCase)));
+        list.MouseDoubleClick += (_, _) => { if (list.SelectedItem != null) window.DialogResult = true; };
+        form.Row("Level", list, "Your levels, and the game's levels you made missions on");
+        form.Row("", new TextBlock
+        {
+            Text = "Exports the level as last saved, with its missions (and for a Ruin or Infestation map, its place in the map list), as one file to share.",
+            TextWrapping = TextWrapping.Wrap, Opacity = 0.75, Width = 380,
+        });
+        var test = new CheckBox
+        {
+            Content = "Test in the game instead of saving a file",
+            ToolTip = "Puts it in user_maps\\projects\\, which loads last, so you play it as players will. Delete it from there when you're done",
+        };
+        form.Row("", test);
+        form.Buttons(window, "Next...");
+        if (window.ShowDialog() != true || list.SelectedItem is not ExportChoice chosen) return;
+        LevelExport.Export(this, workspace, chosen.Name, Log, toProjects: test.IsChecked == true);
+        if (test.IsChecked == true) BuildTree();  // (its copy in user_maps\projects\ shows under Custom levels)
+    }
+
     // ---- Spawn resources ---------------------------------------------------------------------------
 
     /// <summary>A level with a row naming its spawn resources: which table, its key, the entry it names.</summary>

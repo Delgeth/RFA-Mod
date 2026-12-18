@@ -142,9 +142,6 @@ public sealed class GuerrillaWalkerTrees
 
     public static string TreeName(string set) => "rfg " + set;
 
-    /// <summary>The tree made for a Guerrilla set, or null.</summary>
-    public string? TreeFor(string? set) => set != null && made.ContainsKey(set) ? TreeName(set) : null;
-
     /// <summary>A walker's vehicles.xtbl entry given its tree and Guerrilla's walker settings (type by its name, acceleration from the trees' ramps).</summary>
     public void Apply(XtblElement vehicle, string vehicleName, string set)
     {

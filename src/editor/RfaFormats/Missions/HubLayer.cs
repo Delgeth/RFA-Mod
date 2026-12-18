@@ -26,7 +26,6 @@ namespace RfaFormats.Missions;
 /// </summary>
 public static class HubLayer
 {
-    public const char OfferMark = '?';   // the loader's popup (not used: rf4_popup_create needs a menu's document)
     public const char AcceptMark = '!';  // the player took the mission: the loader starts it
     public const uint LevelMark = 0x00FD0F00, LevelMarkMask = 0x00FFFF00;
     public static bool IsHubObject(uint handle) => handle != ZoneObject.None && (handle & LevelMarkMask) == LevelMark;

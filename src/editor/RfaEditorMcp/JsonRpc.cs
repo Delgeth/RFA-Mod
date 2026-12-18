@@ -68,7 +68,6 @@ public static class JsonRpc
     public static Response Failure(JsonNode? id, int code, string message, JsonNode? data = null)
         => new() { Id = id, Error = new Error(code, message, data) };
 
-    public static Notification Notify(string method, JsonNode? params_) => new() { Method = method, Params = params_ };
 }
 
 /// <summary>

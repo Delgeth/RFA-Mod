@@ -34,7 +34,6 @@ sealed class LampTiles : IDisposable
     public bool Animated { get; private set; }
     public ID3D11ShaderResourceView? TileView { get; private set; }
     public int TilesAcross { get; private set; }
-    public int LampCount => balls.Count;
 
     public LampTiles(GpuDevice gpu) => this.gpu = gpu;
 

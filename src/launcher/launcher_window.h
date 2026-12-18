@@ -3,8 +3,9 @@
 //
 //   PLAY                  the game with the mods (DirectX 10 & 11), as the launcher always did
 //   PLAY WITHOUT MODS     the game as its own launcher starts it (DirectX 10 & 11, or DIRECTX 9)
-//   CUSTOM LEVELS         installed .rfalevel packages: install, uninstall, which ones the game plays
-//                         (through RfaLevels.exe, beside the launcher or in editor\)
+//   CUSTOM LEVELS         the levels in user_maps\ (RFAL v2 level packfiles, one per level):
+//                         add, switch on or off, remove, which one's missions the game plays first; your own
+//                         missions, to export (through RfaLevels.exe, beside the launcher or in editor\)
 //   MODS                  the switches under [Mods] in rfa_mods.ini, with what each one does
 //   EDITOR, GUERRILLA BUILDER   editor\RfaEditor.exe and editor\GuerrillaBuilder.exe, when they are here
 //   SETTINGS              the game's folder, large address aware, waiting for the game, checking for
@@ -23,6 +24,7 @@
 #include <commdlg.h>
 #include <objbase.h>
 #include <shobjidl.h>
+#include <wincodec.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -66,11 +68,11 @@ enum class Page { Main, Mods, Levels, Settings, AllSettings, Section, Update };
 enum Action {
     kNone, kClose, kMinimize, kBack,
     kPlay, kPlayWithoutMods, kPlayDx9, kOpenLevels, kOpenMods, kEditor, kBuilder, kOpenSettings,
-    kModSwitch, kLevelRow, kInstallLevel, kUninstallLevel, kLevelFirst, kRefreshLevels,
+    kModSwitch, kLevelRow, kInstallLevel, kUninstallLevel, kRefreshLevels,
     kGameFolder, kLargeAddress, kWaitForExit, kOpenIni, kOpenFolder, kOpenLog, kReadme,
     kModSettings, kAllSettings, kSectionRow, kSettingSwitch, kSettingMinus, kSettingPlus, kSettingSlider, kSettingEdit,
     kUpdateNotice, kDownloadUpdate, kReleasePage, kCheckForUpdates, kCheckNow, kShowDownload,
-    kSettingChoice, kDropOption, kDropType,
+    kSettingChoice, kDropOption, kDropType, kExportLevel, kLevelSwitch, kLevelsFolder,
 };
 
 enum Work { kWorkList, kWorkChange };
@@ -102,7 +104,17 @@ struct TableNames {
 };
 
 struct Level {
+    // A level in user_maps: id = its packfile's name, name = its title.
     std::wstring id, name, version, author, plays;  // plays: "2/3", of its missions and hubs, how many the game plays
+    std::wstring place;   // ruin, infestation, single, projects
+    std::wstring state;   // on, off, refused, replaced
+    std::wstring why;     // why it's refused or replaced
+    std::wstring preview; // its picture (user_maps\.mount\previews\<id>.png, which RfaLevels.exe writes), or empty
+    bool built = false;   // built from a loose-file folder in projects\ (can't be removed here)
+    // One of your own levels (custom missions in the editor's list), by its level's name.
+    bool mine = false;
+    bool own = false;                // the level is one you made (not one of the game's)
+    std::wstring missions, hubs;     // comma-separated
 };
 
 struct State {
@@ -123,6 +135,12 @@ struct State {
     int modScroll = 0;
     std::vector<Level> levels;
     int levelPick = -1;
+    int levelScroll = 0;
+    // The picked level's picture, as last read (again when the file or its time changes).
+    std::wstring previewFile;
+    FILETIME previewTime{};
+    HBITMAP preview = nullptr;
+    int previewWidth = 0, previewHeight = 0;
     bool busy = false;
     bool levelsRead = false;
     std::wstring version;     // as shown: "RFA-MOD V0.5.8-BETA"
@@ -641,9 +659,34 @@ void ReadMods() {
 
 void ReadLevels(const std::wstring& out) {
     g.levels.clear();
-    for (const std::wstring& raw : Split(out, L'\n')) {
-        std::vector<std::wstring> f = Split(Trim(raw), L'\t');
-        if (f.size() >= 6 && f[0] == L"PKG") g.levels.push_back({f[1], f[2], f[3], f[4], f[5]});
+    for (std::wstring raw : Split(out, L'\n')) {
+        // (Only the line's end goes: a Trim would take a last empty field's tab with it.)
+        while (!raw.empty() && (raw.back() == L'\r' || raw.back() == L'\n')) raw.pop_back();
+        std::vector<std::wstring> f = Split(raw, L'\t');
+        if (f.size() >= 9 && f[0] == L"LEVEL") {  // LEVEL, name, place, state, title, version, authors, plays, built, why, picture
+            Level l;
+            l.id = f[1];
+            l.place = f[2];
+            l.state = f[3];
+            l.name = f[4].empty() ? f[1] : f[4];
+            l.version = f[5];
+            l.author = f[6];
+            l.plays = f[7];
+            l.built = f[8] == L"1";
+            l.why = f.size() > 9 ? f[9] : L"";
+            l.preview = f.size() > 10 ? f[10] : L"";
+            g.levels.push_back(l);
+        }
+        if (f.size() >= 6 && f[0] == L"MINE") {  // MINE, level, missions, hubs, plays, own
+            Level l;
+            l.id = l.name = f[1];
+            l.missions = f[2];
+            l.hubs = f[3];
+            l.plays = f[4];
+            l.mine = true;
+            l.own = f[5] == L"1";
+            g.levels.push_back(l);
+        }
     }
     if (g.levelPick >= static_cast<int>(g.levels.size())) g.levelPick = -1;
     g.levelsRead = true;
@@ -654,7 +697,7 @@ std::wstring LastWords(const std::wstring& out) {
     std::wstring said;
     for (const std::wstring& raw : Split(out, L'\n')) {
         std::wstring line = Trim(raw);
-        if (!line.empty() && line.rfind(L"PKG\t", 0) != 0) said = line;
+        if (!line.empty() && line.rfind(L"LEVEL\t", 0) != 0 && line.rfind(L"MINE\t", 0) != 0) said = line;
     }
     return said;
 }
@@ -695,14 +738,14 @@ void InstallLevel() {
     wchar_t file[MAX_PATH * 4] = {};
     OPENFILENAMEW ofn{sizeof(ofn)};
     ofn.hwndOwner = g.hwnd;
-    ofn.lpstrFilter = L"Custom levels (*.rfalevel)\0*.rfalevel\0All files\0*.*\0";
+    ofn.lpstrFilter = L"Level files (*.vpp_pc, *.zip)\0*.vpp_pc;*.zip\0All files\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = ARRAYSIZE(file);
-    ofn.lpstrTitle = L"Install a custom level";
+    ofn.lpstrTitle = L"Install a level";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     if (!GetOpenFileNameW(&ofn)) return;
     g.status = L"INSTALLING...";
-    RunLevels(kWorkChange, L"install " + QuoteArg(file));
+    RunLevels(kWorkChange, L"add " + QuoteArg(file));
 }
 
 // ---- Drawing -----------------------------------------------------------------------------------------------
@@ -1155,42 +1198,180 @@ void DrawUpdate(HDC dc) {
     BackButton(dc);
 }
 
+// "2/3" as words: PLAYABLE, NOT PLAYED, 2 OF 3 PLAYED.
+std::wstring PlaysText(const std::wstring& plays) {
+    size_t slash = plays.find(L'/');
+    if (slash == std::wstring::npos) return plays;
+    std::wstring played = plays.substr(0, slash), all = plays.substr(slash + 1);
+    if (all == L"0") return L"NO MISSIONS";
+    return played == all ? L"PLAYABLE" : played == L"0" ? L"NOT PLAYED" : played + L" OF " + all + L" PLAYED";
+}
+
+// A picture file (a level's .png) read through Windows' own decoders (WIC), made to fit in width x height (keeping
+// its shape) as a premultiplied 32-bit DIB for AlphaBlend; null if it can't be read. The class and the pixel
+// format's ids are spelled out here, so no import library beyond ole32 is needed.
+constexpr CLSID kWicFactory = {0xCACAF262, 0x9370, 0x4615, {0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A}};
+constexpr GUID kWicPremultipliedBgra = {0x6FDDC324, 0x4E03, 0x4BFE, {0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x10}};
+HBITMAP ReadPicture(const std::wstring& file, int width, int height, int& madeWidth, int& madeHeight) {
+    madeWidth = madeHeight = 0;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HBITMAP made = nullptr;
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    UINT w = 0, h = 0;
+    if (SUCCEEDED(CoCreateInstance(kWicFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(&factory))) &&
+        SUCCEEDED(factory->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0) {
+        const double scale = std::min(static_cast<double>(width) / w, static_cast<double>(height) / h);
+        const UINT tw = std::max(1u, static_cast<UINT>(w * scale + 0.5)), th = std::max(1u, static_cast<UINT>(h * scale + 0.5));
+        if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+            SUCCEEDED(scaler->Initialize(frame, tw, th, WICBitmapInterpolationModeFant)) &&
+            SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+            SUCCEEDED(converter->Initialize(scaler, kWicPremultipliedBgra, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+            bi.bmiHeader.biWidth = static_cast<LONG>(tw);
+            bi.bmiHeader.biHeight = -static_cast<LONG>(th);
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            void* bits = nullptr;
+            made = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (made && FAILED(converter->CopyPixels(nullptr, tw * 4, tw * th * 4, static_cast<BYTE*>(bits)))) {
+                DeleteObject(made);
+                made = nullptr;
+            }
+            if (made) madeWidth = static_cast<int>(tw), madeHeight = static_cast<int>(th);
+        }
+    }
+    if (converter) converter->Release();
+    if (scaler) scaler->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (factory) factory->Release();
+    if (SUCCEEDED(com)) CoUninitialize();
+    return made;
+}
+
+// The picked level's picture, left of the list (over the figure), with its title and who made it under it.
+void DrawLevelPreview(HDC dc) {
+    const Level* l = g.levelPick >= 0 && g.levelPick < static_cast<int>(g.levels.size()) ? &g.levels[g.levelPick] : nullptr;
+    const std::wstring file = l && !l->mine ? l->preview : L"";
+    WIN32_FILE_ATTRIBUTE_DATA about{};
+    const bool there = !file.empty() && GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &about);
+    if (!there || _wcsicmp(file.c_str(), g.previewFile.c_str()) != 0 || CompareFileTime(&about.ftLastWriteTime, &g.previewTime) != 0) {
+        if (g.preview) DeleteObject(g.preview);
+        g.preview = there ? ReadPicture(file, 300, 169, g.previewWidth, g.previewHeight) : nullptr;
+        g.previewFile = there ? file : L"";
+        g.previewTime = there ? about.ftLastWriteTime : FILETIME{};
+    }
+    if (!g.preview) return;
+    const RECT box{16, kPanel.top, 324, kPanel.top + 177 + 44};
+    Shade(dc, box, RGB(0, 0, 0), 170);
+    Fill(dc, RECT{box.left, box.top, box.right, box.top + 1}, kAccentDim);
+    const int x = box.left + 4 + (300 - g.previewWidth) / 2, y = box.top + 4 + (169 - g.previewHeight) / 2;
+    HDC pic = CreateCompatibleDC(dc);
+    HGDIOBJ old = SelectObject(pic, g.preview);
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlend(dc, x, y, g.previewWidth, g.previewHeight, pic, 0, 0, g.previewWidth, g.previewHeight, blend);
+    SelectObject(pic, old);
+    DeleteDC(pic);
+    Text(dc, Upper(l->name), RECT{box.left + 8, box.top + 177, box.right - 8, box.top + 197}, g.normal, kTextHot);
+    const std::wstring by = (l->author.empty() ? L"" : L"BY " + Upper(l->author)) + (l->version.empty() ? L"" : std::wstring(l->author.empty() ? L"" : L"  \x00B7  ") + L"V" + Upper(l->version));
+    Text(dc, by.empty() ? Upper(l->place) : by, RECT{box.left + 8, box.top + 197, box.right - 8, box.top + 215}, g.tiny, kAccentDim);
+}
+
+size_t CountOf(const std::wstring& commas) { return commas.empty() ? 0 : std::count(commas.begin(), commas.end(), L',') + 1; }
+
+// The levels in user_maps, then your own levels (made in the editor), with a heading over each; scrolled with the wheel.
 void DrawLevels(HDC dc) {
     Heading(dc, L"CUSTOM LEVELS");
-    const int top = kPanel.top + 44, rowHeight = 34;
+    DrawLevelPreview(dc);
+    const int top = kPanel.top + 44, rowHeight = 34, headingHeight = 18;
     const bool have = !RfaLevels().empty();
     if (!have) {
         Text(dc, L"RFALEVELS.EXE ISN'T HERE", RECT{kPanel.left + 16, top, kPanel.right - 8, top + 24}, g.normal, kTextOff);
     } else if (!g.levelsRead) {
         Text(dc, L"READING...", RECT{kPanel.left + 16, top, kPanel.right - 8, top + 24}, g.normal, kTextOff);
     } else if (g.levels.empty()) {
-        Text(dc, L"NONE INSTALLED YET", RECT{kPanel.left + 16, top, kPanel.right - 8, top + 24}, g.normal, kTextOff);
-        Text(dc, L"INSTALL A .RFALEVEL FILE TO PLAY ONE", RECT{kPanel.left + 16, top + 22, kPanel.right - 8, top + 42}, g.tiny, kAccentDim);
+        Text(dc, L"NONE YET", RECT{kPanel.left + 16, top, kPanel.right - 8, top + 24}, g.normal, kTextOff);
+        Text(dc, L"PRESS ADD... TO INSTALL A LEVEL FILE", RECT{kPanel.left + 16, top + 22, kPanel.right - 8, top + 42}, g.tiny, kAccentDim);
     }
-    const int rows = (kPanel.bottom - 64 - top) / rowHeight;
-    for (int i = 0; i < rows && i < static_cast<int>(g.levels.size()); ++i) {
-        const Level& l = g.levels[i];
-        RECT r{kPanel.left + 8, top + i * rowHeight, kPanel.right - 8, top + (i + 1) * rowHeight - 2};
-        int item = Add(r, kLevelRow, i, !g.busy, l.author.empty() ? l.id : l.id + L", by " + l.author);
-        if (i == g.levelPick) Shade(dc, r, kAccent, 70);
-        else if (Hot(item)) Shade(dc, r, kAccent, 35);
-        if (i == g.levelPick) Fill(dc, RECT{r.left, r.top + 3, r.left + 3, r.bottom - 3}, kAccent);
-        Text(dc, Upper(l.name), RECT{r.left + 10, r.top, r.right - 6, r.top + 19}, g.normal, i == g.levelPick || Hot(item) ? kTextHot : kText);
-        size_t slash = l.plays.find(L'/');
-        std::wstring plays = l.plays;
-        if (slash != std::wstring::npos) {
-            std::wstring played = l.plays.substr(0, slash), all = l.plays.substr(slash + 1);
-            plays = played == all ? L"PLAYABLE" : played == L"0" ? L"NOT PLAYED" : played + L" OF " + all + L" PLAYED";
+    // The list as drawn: headings (-1, -2) and rows (their index).
+    std::vector<int> lines;
+    bool packages = false, mine = false;
+    for (int i = 0; i < static_cast<int>(g.levels.size()); ++i) {
+        if (!g.levels[i].mine && !packages) lines.push_back(-1), packages = true;
+        if (g.levels[i].mine && !mine) lines.push_back(-2), mine = true;
+        lines.push_back(i);
+    }
+    const int bottom = kPanel.bottom - 64;
+    g.levelScroll = std::max(0, std::min(g.levelScroll, static_cast<int>(lines.size()) - 1));
+    int y = top;
+    int shown = 0;
+    for (size_t k = g.levelScroll; k < lines.size(); ++k) {
+        const int line = lines[k];
+        const int height = line < 0 ? headingHeight : rowHeight;
+        if (y + height > bottom) break;
+        ++shown;
+        if (line < 0) {
+            Text(dc, line == -1 ? L"INSTALLED" : L"MADE BY YOU", RECT{kPanel.left + 14, y, kPanel.right - 8, y + headingHeight - 2}, g.tiny, kAccent);
+            Fill(dc, RECT{kPanel.left + 14, y + headingHeight - 3, kPanel.right - 14, y + headingHeight - 2}, RGB(40, 60, 80));
+            y += headingHeight;
+            continue;
         }
-        Text(dc, L"V" + Upper(l.version) + L"  \x00B7  " + plays, RECT{r.left + 10, r.top + 17, r.right - 6, r.bottom}, g.tiny, kAccentDim);
+        const Level& l = g.levels[line];
+        RECT r{kPanel.left + 8, y, kPanel.right - 8, y + rowHeight - 2};
+        std::wstring tip = l.mine ? (l.missions.empty() ? L"" : L"Missions: " + l.missions) + (l.hubs.empty() ? L"" : std::wstring(l.missions.empty() ? L"" : L". ") + L"Hubs: " + l.hubs)
+                                  : L"user_maps\\" + l.place + L"\\" + l.id + L".vpp_pc" + (l.author.empty() ? L"" : L", by " + l.author) +
+                                        (l.why.empty() ? L"" : L". " + l.why);
+        const bool dim = !l.mine && l.state != L"on";
+        int item = Add(r, kLevelRow, line, !g.busy, tip);
+        if (line == g.levelPick) Shade(dc, r, kAccent, 70);
+        else if (Hot(item)) Shade(dc, r, kAccent, 35);
+        if (line == g.levelPick) Fill(dc, RECT{r.left, r.top + 3, r.left + 3, r.bottom - 3}, kAccent);
+        Text(dc, Upper(l.name), RECT{r.left + 10, r.top, r.right - 6, r.top + 19}, g.normal,
+             line == g.levelPick || Hot(item) ? kTextHot : dim ? kTextOff : kText);
+        std::wstring under;
+        if (l.mine) {
+            const size_t missions = CountOf(l.missions), hubs = CountOf(l.hubs);
+            under = std::wstring(l.own ? L"YOUR LEVEL" : L"ON THE GAME'S LEVEL") + L"  \x00B7  " + std::to_wstring(missions) + (missions == 1 ? L" MISSION" : L" MISSIONS") +
+                    (hubs ? L", " + std::to_wstring(hubs) + (hubs == 1 ? L" HUB" : L" HUBS") : L"") + L"  \x00B7  " + PlaysText(l.plays);
+        } else if (l.state == L"refused") {
+            under = L"REFUSED: " + Upper(l.why);
+        } else if (l.state == L"replaced") {
+            under = Upper(l.place) + L"  \x00B7  " + Upper(l.why);
+        } else {
+            under = Upper(l.place) + (l.built ? L" (FOLDER)" : L"") + (l.version.empty() ? L"" : L"  \x00B7  V" + Upper(l.version)) + L"  \x00B7  " +
+                    (l.state == L"off" ? std::wstring(L"OFF")
+                     : (l.place == L"ruin" || l.place == L"infestation") && PlaysText(l.plays) == L"NO MISSIONS" ? std::wstring(L"IN THE MODE'S MAP LIST")
+                     : PlaysText(l.plays));
+        }
+        Text(dc, under, RECT{r.left + 10, r.top + 17, r.right - 6, r.bottom}, g.tiny, kAccentDim);
+        y += rowHeight;
     }
+    ScrollBar(dc, kPanel.right - 3, top, bottom, g.levelScroll, shown, static_cast<int>(lines.size()));
     const int by = kPanel.bottom - 56;
-    const bool picked = g.levelPick >= 0 && !g.busy;
-    Button(dc, RECT{kPanel.left + 12, by, kPanel.left + 92, by + 22}, L"INSTALL...", kInstallLevel, have && !g.busy, L"Install a .rfalevel file");
-    Button(dc, RECT{kPanel.left + 96, by, kPanel.left + 176, by + 22}, L"PLAY FIRST", kLevelFirst, have && picked,
-           L"The game plays four custom missions and hubs at a time: put this one's first");
-    Button(dc, RECT{kPanel.left + 180, by, kPanel.right - 12, by + 22}, L"UNINSTALL", kUninstallLevel, have && picked, L"Take it away");
-    Text(dc, L"UNDER CUSTOM MISSIONS IN THE GAME", RECT{kPanel.left + 16, kPanel.bottom - 30, kPanel.right - 96, kPanel.bottom - 8}, g.tiny, kAccentDim);
+    const bool picked = g.levelPick >= 0 && g.levelPick < static_cast<int>(g.levels.size()) && !g.busy;
+    const bool pickedMine = picked && g.levels[g.levelPick].mine;
+    Button(dc, RECT{kPanel.left + 12, by, kPanel.left + 92, by + 22}, L"ADD...", kInstallLevel, have && !g.busy,
+           L"Install a level file (.vpp_pc, or a .zip of them)");
+    if (pickedMine) {
+        const bool editor = !Editor(L"RfaEditor.exe").empty();
+        Button(dc, RECT{kPanel.left + 96, by, kPanel.right - 12, by + 22}, L"EXPORT...", kExportLevel, editor,
+               editor ? L"Make a file of it to share" : L"Exporting needs RFA-Mod's editor (editor\\RfaEditor.exe)");
+    } else {
+        const Level* l = picked ? &g.levels[g.levelPick] : nullptr;
+        Button(dc, RECT{kPanel.left + 96, by, kPanel.right - 12, by + 22}, l && l->state == L"off" ? L"SWITCH ON" : L"SWITCH OFF", kLevelSwitch,
+               have && l != nullptr, L"Keep it installed but out of the game, or back in");
+        Button(dc, RECT{kPanel.left + 96, kPanel.bottom - 30, kPanel.left + 176, kPanel.bottom - 8}, L"REMOVE", kUninstallLevel,
+               have && l != nullptr && !l->built,
+               l && l->built ? L"Built from a folder in user_maps\\projects: move or delete that folder" : L"To the recycle bin");
+    }
+    Button(dc, RECT{kPanel.left + 12, kPanel.bottom - 30, kPanel.left + 92, kPanel.bottom - 8}, L"FOLDER", kLevelsFolder, true,
+           L"Open the levels folder (user_maps). Ruin and Infestation maps show in those modes' map lists; missions under CUSTOM MISSIONS");
     BackButton(dc);
 }
 
@@ -1366,18 +1547,42 @@ void Do(const Item& item) {
     case kLevelRow: g.levelPick = item.index; break;
     case kInstallLevel: InstallLevel(); break;
     case kUninstallLevel:
-        if (g.levelPick >= 0) {
+        if (g.levelPick >= 0 && !g.levels[g.levelPick].mine && !g.levels[g.levelPick].built) {
             const Level& l = g.levels[g.levelPick];
-            if (MessageBoxW(g.hwnd, (L"Uninstall " + l.name + L"?").c_str(), L"Custom levels", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
-                g.status = L"UNINSTALLING...";
-                RunLevels(kWorkChange, L"uninstall " + QuoteArg(l.id));
+            if (MessageBoxW(g.hwnd, (L"Remove " + l.name + L" (user_maps\\" + l.place + L"\\" + l.id + L".vpp_pc) to the recycle bin?").c_str(),
+                            L"Custom levels", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
+                g.status = L"REMOVING...";
+                RunLevels(kWorkChange, L"remove " + QuoteArg(l.id));
             }
         }
         break;
-    case kLevelFirst:
-        if (g.levelPick >= 0) {
-            g.status = L"PUTTING IT FIRST...";
-            RunLevels(kWorkChange, L"first " + QuoteArg(g.levels[g.levelPick].id));
+    case kLevelSwitch:
+        if (g.levelPick >= 0 && !g.levels[g.levelPick].mine) {
+            const Level& l = g.levels[g.levelPick];
+            const bool on = l.state == L"off";
+            g.status = on ? L"SWITCHING IT ON..." : L"SWITCHING IT OFF...";
+            RunLevels(kWorkChange, (on ? L"on " : L"off ") + QuoteArg(l.id));
+        }
+        break;
+    case kLevelsFolder: {
+        const std::wstring folder = rfa::RootDir() + L"\\user_maps";
+        CreateDirectoryW(folder.c_str(), nullptr);
+        CreateDirectoryW((folder + L"\\single").c_str(), nullptr);
+        CreateDirectoryW((folder + L"\\ruin").c_str(), nullptr);
+        CreateDirectoryW((folder + L"\\infestation").c_str(), nullptr);
+        CreateDirectoryW((folder + L"\\projects").c_str(), nullptr);
+        Open(folder, L"explore");
+        break;
+    }
+    case kExportLevel:
+        if (g.levelPick >= 0 && g.levels[g.levelPick].mine) {
+            // The editor, with no window but its export's: RfaEditor.exe --export-level <level>.
+            const std::wstring exe = Editor(L"RfaEditor.exe");
+            const std::wstring args = L"--export-level " + QuoteArg(g.levels[g.levelPick].id);
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(g.hwnd, L"open", exe.c_str(), args.c_str(), ParentDir(exe).c_str(), SW_SHOWNORMAL)) <= 32)
+                g.status = L"COULDN'T START THE EDITOR";
+            else
+                g.status = L"EXPORTING " + Upper(g.levels[g.levelPick].name) + L": THE EDITOR ASKS FOR ITS DETAILS";
         }
         break;
     case kGameFolder: ChooseGameFolder(); break;
@@ -1584,6 +1789,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int notches = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
         EndEdit(true);
         if (g.page == Page::Mods) g.modScroll -= notches * 3;
+        if (g.page == Page::Levels) g.levelScroll -= notches * 2;
         if (g.page == Page::AllSettings) g.sectionsScroll -= notches * 3;
         if (g.page == Page::Section && g.drop >= 0) g.dropScroll -= notches * 3;
         else if (g.page == Page::Section) g.sectionScroll -= notches * 3;

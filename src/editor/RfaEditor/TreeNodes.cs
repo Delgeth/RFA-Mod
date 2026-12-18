@@ -104,6 +104,12 @@ sealed class ArchiveNode : TreeNode
     readonly Workspace workspace;
 
     public string Archive { get; }  // relative to the game folder (a folder of loose files: see Workspace)
+
+    /// <summary>
+    /// The installed levels the game plays in place of a new archive of the same name in overrides\ (by the level's
+    /// name: its path in user_maps), as the explorer was last built.
+    /// </summary>
+    public static Dictionary<string, string> UserMapsCopies { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool IsLoose { get; }
     public bool IsNewFiles { get; }
 
@@ -117,7 +123,9 @@ sealed class ArchiveNode : TreeNode
         Kind = IsLoose ? FileKind.Folder : FileKind.Archive;
         Note = IsNewFiles ? "in overrides, given to the game by name"
              : IsLoose ? "the mod's data"
-             : workspace.IsNewArchive(archive) ? "new, in overrides" : "";
+             : workspace.IsNewArchive(archive)
+                 ? (UserMapsCopies.TryGetValue(Path.GetFileNameWithoutExtension(archive), out string? copy) ? $"new, in overrides  ·  the game plays {copy} instead" : "new, in overrides")
+             : "";
         AddPlaceholder();
     }
 
@@ -149,6 +157,10 @@ sealed class FileNode : TreeNode
         if (file.Container == null && workspace.IsNewFiles(file.Archive))
             Note = workspace.GameArchiveWith(file.Name) is string game ? $"unused: the game has its own, in {Path.GetFileName(game)}" : "new";
         UpdateChangedMark();
+        // An edit to a new level's own archive (edits\): the loader uses it only while that level is loaded.
+        if (file.Container == null && Changed && workspace.IsNewArchive(file.Archive) && !workspace.IsLooseFolder(file.Archive) &&
+            file.Source.Find(Path.GetFileNameWithoutExtension(file.Archive) + ".rfgzone_pc") != null)
+            Note = "your edit, used while this level is loaded";
         if (file.Entry.IsContainer && file.Container == null) AddPlaceholder();
     }
 

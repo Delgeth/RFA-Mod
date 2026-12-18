@@ -227,6 +227,18 @@ public partial class LevelEditor
             }
             return;
         }
+        // Infestation's maps share mp_infestation_base (InfestationSetup.SpawnResources): a level of its own entry had its
+        // spawn slot reloaded after the player was made, destroying him (2026-12-18), so its entry isn't split off or changed.
+        // Its enemies come from the waves (mp_infestation_waves.xtbl), not from what its spawn nodes name.
+        if (level.Table.Equals("mp_levels.xtbl", StringComparison.OrdinalIgnoreCase))
+        {
+            if (needs.Any && !spawnLevelUnknownSaid)
+            {
+                spawnLevelUnknownSaid = true;
+                context.Log($"Spawn resources: {level.Key} is a multiplayer level; its spawn resources stay {level.Entry} (Infestation's levels must share {InfestationSetup.SpawnResources}).");
+            }
+            return;
+        }
         try
         {
             string resources = Encoding.Latin1.GetString(context.Workspace.Read(SpawnTablesArchive, "spawn_resource.xtbl"));

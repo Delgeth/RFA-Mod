@@ -38,12 +38,6 @@ public sealed class EffectFile
         MaterialFading = 7, // the same, stippled (0x100)
     }
 
-    public static uint TechniqueFlag(Kind kind) => kind switch
-    {
-        Kind.Base => 0x2, Kind.Depth => 0x8, Kind.Geometry => 0x20, Kind.GeometryFading => 0x40,
-        Kind.Material => 0x80, Kind.MaterialFading => 0x100, _ => throw new ArgumentOutOfRangeException(nameof(kind)),
-    };
-
     public record struct TextureSlot(uint Name, byte Register, byte Flags, byte AddressU, byte AddressV, byte AddressW,
                                      byte MinFilter, byte MagFilter, byte MipFilter, byte Border);
     public record struct Constant(uint Name, byte Register, byte Flags, byte Rows, byte Count);
@@ -58,9 +52,6 @@ public sealed class EffectFile
     /// <summary>The technique each kind 0-9 uses (-1: none), then 2 bytes of 0.</summary>
     public sbyte[] TechniqueMap { get; } = new sbyte[12];
     public List<Technique> Techniques { get; } = [];
-
-    /// <summary>How many of the material's constant registers the shaders take (a material needs at least this much room).</summary>
-    public int Registers => Constants.Concat(Bools).Select(c => c.Register + c.Rows * Math.Max(1, (int)c.Count)).DefaultIfEmpty(0).Max();
 
     public static EffectFile Read(byte[] d)
     {

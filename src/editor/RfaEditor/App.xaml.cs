@@ -41,6 +41,14 @@ public partial class App : Application
             Shutdown();
             return;
         }
+        // The launcher's CUSTOM LEVELS, EXPORT... on one of your levels: its package, with no editor window.
+        int export = Array.FindIndex(e.Args, a => a.Equals("--export-level", StringComparison.OrdinalIgnoreCase));
+        if (export >= 0)
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;  // (its dialogs closing mustn't end it first)
+            Shutdown(LevelExport.FromCommandLine(new Workspace(gameFolder, modFolder), export + 1 < e.Args.Length ? e.Args[export + 1] : ""));
+            return;
+        }
         // --new-level and the Create level page's choices (see MainWindow.MenuRequestFrom).
         // (global:: because inside App, MainWindow alone is Application's MainWindow property.)
         var (asked, request) = global::RfaEditor.MainWindow.MenuRequestFrom(e.Args);

@@ -409,8 +409,6 @@ public sealed record NavigationLayer(uint Version, Vector3[] Vertices, Navigatio
     /// <summary>Whether any island is in two pieces (the game checks only the people's layer).</summary>
     public static bool HasIsolatedSubIslands(IReadOnlyList<NavigationCell> cells) => IsolatedSubIslands(cells).Count > 0;
 
-    /// <summary>How many islands are in two pieces.</summary>
-    public static int IsolatedSubIslandCount(IReadOnlyList<NavigationCell> cells) => IsolatedSubIslands(cells).Count;
 }
 
 /// <summary>

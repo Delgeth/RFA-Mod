@@ -43,9 +43,6 @@ sealed class Gamepad
     PadButtons last;
     DateTime nextSearch;
 
-    /// <summary>Whether a controller answered the last reading.</summary>
-    public bool Connected => slot >= 0;
-
     uint Get(uint index, out XInputState state)
     {
         state = default;

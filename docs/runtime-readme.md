@@ -18,11 +18,17 @@ Custom missions need the Path to War DLC: their pack is made from it.
 
 ## Custom levels
 
-- **CUSTOM LEVELS** in the launcher: **INSTALL...** a `.rfalevel` file, **UNINSTALL** one, and **PLAY FIRST** to
-  choose which ones the game plays: it has room for four custom missions and hubs at a time.
-- Or double-click a `.rfalevel` file (after choosing R in `RfaLevels.exe`'s menu once), or drop it on
-  `RfaLevels.exe`.
-- They are under **CUSTOM MISSIONS** in the game's main menu. Restart the game after installing.
+A level is one packfile (`<level>.vpp_pc`), and you drop it in `user_maps\single\`
+in this folder, `user_maps\ruin\` for Ruin maps and `user_maps\infestation\` for Infestation maps (they show in those
+modes' map lists). Delete it to remove it. Nothing else changes.
+
+- **CUSTOM LEVELS** in the launcher lists them: **ADD...** puts one in (a `.vpp_pc`, or a `.zip` of them),
+  **SWITCH OFF** leaves one out without deleting it, **REMOVE** sends one to the recycle bin,
+  **FOLDER** opens `user_maps`. Picking a level shows its picture.
+- Or drop levels on `RfaLevels.exe`.
+- The launcher checks the levels before each start (`user_maps\.mount\mount.log` says what it found). Their missions
+  are under **CUSTOM MISSIONS** in the game's main menu. Restart the game after adding one.
+- The format is RFAL 2: [docs/rfal-2.md](https://github.com/FragsAreUs/RFA-Mod/blob/main/docs/rfal-2.md).
 
 ## Uninstall
 

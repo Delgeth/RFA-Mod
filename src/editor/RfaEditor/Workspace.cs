@@ -247,6 +247,23 @@ public sealed class Workspace
         : IsNewArchive(archive) ? EditFor(archive, fileName) != null || KeptOriginal(archive, fileName) != null : OverrideFor(archive, fileName) != null;
 
     /// <summary>
+    /// Writes a file into one of our archives itself (the archive is written again), with no edit for it in edits\ (any
+    /// is deleted): for a file the game must find in the archive whatever level is loaded, as a level's persistent zone
+    /// (p_&lt;level&gt;.rfgzone_pc: an edit of it wasn't used in an Infestation match, 2026-12-18). Elsewhere as
+    /// <see cref="WriteOverride"/>. Returns where it went.
+    /// </summary>
+    public string WriteIntoOwnArchive(string archive, string fileName, byte[] data)
+    {
+        if (!IsNewArchive(archive)) return WriteOverride(archive, fileName, data);
+        string edit = EditPath(archive, fileName);
+        if (File.Exists(edit)) File.Delete(edit);
+        if (File.Exists(edit + BaseSuffix)) File.Delete(edit + BaseSuffix);
+        ChangeInOwnArchive(archive, fileName, data);
+        Changed();
+        return ArchivePath(archive);
+    }
+
+    /// <summary>
     /// Writes an override for this archive's copy of a file. In one of our archives it goes to
     /// edits\ instead, with the sizes of the archive's copy beside it (see the class); a file new to
     /// one of our archives is added to the archive itself (an edit can only replace a file), and the
@@ -545,7 +562,7 @@ public sealed class Workspace
     /// </summary>
     public Func<string> ListedSignatureReader()
     {
-        string[] roots = [OverridesFolder, Path.Combine(ModFolder, "mods")];
+        string[] roots = [OverridesFolder, Path.Combine(ModFolder, "mods"), Path.Combine(GameFolder, "user_maps")];
         return () =>
         {
             var parts = new List<string>();
@@ -553,7 +570,8 @@ public sealed class Workspace
                 foreach (DirectoryInfo folder in new DirectoryInfo(root).EnumerateDirectories("*", SearchOption.AllDirectories))
                 {
                     if (Path.GetRelativePath(root, folder.FullName).Split(Path.DirectorySeparatorChar)
-                            .Any(part => part.EndsWith(".vpp_pc", StringComparison.OrdinalIgnoreCase))) continue;  // overrides of an archive's files
+                            .Any(part => part.EndsWith(".vpp_pc", StringComparison.OrdinalIgnoreCase) || part.Equals(".mount", StringComparison.OrdinalIgnoreCase)))
+                        continue;  // overrides of an archive's files (and user_maps' own working folder)
                     var files = folder.EnumerateFiles().ToList();
                     if (files.Count > 0) parts.Add($"{folder.FullName}:{files.Count}:{files.Sum(f => f.Length)}");
                 }

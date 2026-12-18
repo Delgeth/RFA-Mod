@@ -61,19 +61,6 @@ public sealed class ZoneFoliage
         this.patchCount = patchCount;
     }
 
-    /// <summary>
-    /// A copy of the terrain file whose foliage grows nowhere: every patch's mask cleared, so the game
-    /// scatters no pieces (the layers, cells and patches stay where they are, so nothing in the file
-    /// moves). A copy as it was if it has no foliage.
-    /// </summary>
-    public static byte[] WithoutPieces(byte[] data)
-    {
-        byte[] result = (byte[])data.Clone();
-        if (Read(data, "") is { } foliage)
-            for (int p = 0; p < foliage.patchCount; p++) Array.Clear(result, foliage.patchesAt + p * 16 + 8, 8);
-        return result;
-    }
-
     /// <summary>The zone's foliage, or null if its terrain file has none.</summary>
     /// <param name="zone">The zone's name ("world_08_02"), which gives its corner (see <see cref="Corner"/>).</param>
     public static ZoneFoliage? Read(byte[] data, string zone)

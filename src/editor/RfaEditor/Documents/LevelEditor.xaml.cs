@@ -2668,7 +2668,11 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         // file hasn't: the game's "Streaming read error" on it, and a level that never finishes loading.)
         int sizeBefore = Workspace.Read(inArchive, name).Length;
         string saved;
-        if (bytes.AsSpan().SequenceEqual(Workspace.ReadOriginal(inArchive, name)))
+        // A persistent zone in one of our archives (a new level's p_<level>) goes into the archive itself: the game reads it
+        // when no level is loaded yet, so an edit of it wasn't used (an Infestation level's objective and script were missing).
+        if (name.StartsWith("p_", StringComparison.OrdinalIgnoreCase) && Workspace.IsNewArchive(inArchive))
+            saved = "saved into " + Workspace.RelativeToMod(Workspace.WriteIntoOwnArchive(inArchive, name, bytes));
+        else if (bytes.AsSpan().SequenceEqual(Workspace.ReadOriginal(inArchive, name)))
         {
             Workspace.DeleteOverride(inArchive, name);
             saved = $"{name} in {inArchive} is the game's own";
@@ -2811,6 +2815,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     {
         CommitEdit();
         if (!ConfirmMissionsClose()) return false;
+        CloseInfestationBuilder();
         if (!unsaved)
         {
             Closing();
