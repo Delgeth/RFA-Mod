@@ -360,6 +360,12 @@
                           ToolTip="Add a script attached to the picked object (spawn a squad when the player walks into a trigger, objectives, checkpoints...)" />
                 <MenuItem x:Name="DuplicateButton" Header="_Duplicate" InputGestureText="Ctrl+D" Click="OnDuplicateClicked" IsEnabled="False"
                           ToolTip="Duplicate the picked object, beside it" />
+                <MenuItem x:Name="CopyObjectsButton" Header="C_opy" InputGestureText="Ctrl+C" Click="OnCopyObjectsClicked" IsEnabled="False"
+                          ToolTip="Copy the picked objects (with what is attached to them), to paste into this level or another" />
+                <MenuItem x:Name="PasteObjectsButton" Header="Pa_ste" InputGestureText="Ctrl+V" Click="OnPasteObjectsClicked"
+                          ToolTip="Paste: copy objects first (Ctrl+C), in this level or another" />
+                <MenuItem x:Name="PasteObjectsInPlaceButton" Header="Paste _in place" InputGestureText="Ctrl+Alt+V" Click="OnPasteObjectsInPlaceClicked"
+                          ToolTip="Paste the copied objects where they were in their level (in the same level: beside them)" />
                 <MenuItem x:Name="CopyPropertiesButton" Header="_Copy properties" InputGestureText="Ctrl+Shift+C" Click="OnCopyPropertiesClicked" IsEnabled="False"
                           ToolTip="Keep the picked object's properties (all but where it is), to paste onto another" />
                 <MenuItem x:Name="PastePropertiesButton" Header="_Paste properties" InputGestureText="Ctrl+Shift+V" Click="OnPastePropertiesClicked" IsEnabled="False"

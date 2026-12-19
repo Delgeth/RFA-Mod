@@ -31,6 +31,14 @@ interface IInfestationLevel
     /// <summary>Saves the level (false: it wasn't saved).</summary>
     bool InfestationSave();
     void InfestationLog(string line);
+    /// <summary>The nearest point of the level's nav mesh and how far it is (null: it has none).</summary>
+    (Vector3 Point, float Distance)? InfestationNavNearest(Vector3 at);
+    /// <summary>A place for an enemy: on the ground (or level geometry) below, and on the nav mesh if it is near.</summary>
+    Vector3 InfestationOnGround(Vector3 at);
+    /// <summary>Adds a copy of the game's set of an animated rig (monolith_medium, ar_tentacle...) at a place; the copies, or null.</summary>
+    IReadOnlyList<ZoneObject>? InfestationAddFromGame(string rigName, Vector3 at);
+    /// <summary>Takes objects out of the zone (and the view).</summary>
+    void InfestationRemove(IReadOnlyList<ZoneObject> objects);
 }
 
 /// <summary>
@@ -71,6 +79,17 @@ sealed class InfestationBuilder : Window
     readonly ComboBox music = new() { Width = 170 };
     readonly TextBox line1 = new(), line2 = new(), line3 = new(), description = new() { TextWrapping = TextWrapping.Wrap, AcceptsReturn = false };
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85, Margin = new Thickness(0, 8, 0, 0) };
+    readonly TextBox areaBanner = new() { Width = 260, Margin = new Thickness(6, 0, 0, 0) };
+    readonly ComboBox monolithSize = new() { Width = 110, Margin = new Thickness(0, 0, 6, 4) };
+    readonly ComboBox order = new() { Width = 200 };
+    readonly TextBox heroSeconds = new() { Width = 45 }, lowHealth = new() { Width = 45 }, lowHealthRepeat = new() { Width = 45 };
+    readonly StackPanel defendTuning = new();
+    readonly TextBox spawnCount = new() { Width = 40, Text = "16" }, spawnRadius = new() { Width = 40, Text = "30" };
+    readonly ListBox weaponSpawns = new() { Height = 80 };
+    readonly ListBox spawnWeapons = new() { Height = 80 };
+    readonly ComboBox weaponChoice = new() { Width = 230, Margin = new Thickness(0, 0, 6, 4) };
+    readonly ListBox checks = new() { Height = 120 };
+    List<(string Name, int Tier)> tieredWeapons = [];
     bool filling;
 
     public InfestationBuilder(IInfestationLevel level, Window? owner)
@@ -174,12 +193,28 @@ sealed class InfestationBuilder : Window
         objectiveButtons.Children.Add(repairRow);
         repair.LostFocus += (_, _) => SetRepair();
         right.Children.Add(objectiveButtons);
+        right.Children.Add(MakeRow(new TextBlock { Text = "Survive: this area's banner", VerticalAlignment = VerticalAlignment.Center }, areaBanner));
+        areaBanner.ToolTip = "Shown while this area is the wave's objective (empty: line 1, the level's banner)";
+        areaBanner.TextChanged += (_, _) =>
+        {
+            if (filling || Round is not { } r) return;
+            r.Banner = areaBanner.Text;
+            Changed();
+        };
 
         right.Children.Add(Heading("Special enemies this area or round brings alive (monoliths and tentacles placed on the level)"));
         right.Children.Add(troops);
         right.Children.Add(MakeRow(
             MakeButton("Add picked", (_, _) => AddPickedTroop(), "The monolith (its stump) or tentacle picked in the view. Place them with + > FROM THE GAME'S LEVELS (animated rig: monolith..., item: tentacle)"),
             MakeButton("Remove", (_, _) => RemoveTroop(), "Take it out of this area or round (it stays in the level)")));
+        foreach (string size in new[] { "small", "medium", "large" }) monolithSize.Items.Add(size);
+        monolithSize.SelectedIndex = 1;
+        right.Children.Add(MakeRow(
+            monolithSize,
+            MakeButton("Add monolith here", (_, _) => AddFromGame("monolith_" + (monolithSize.SelectedItem as string ?? "medium")),
+                "A monolith (the game's set: its rock rig, the monolith, its stump and gun) where the middle of the view points, in this area or round"),
+            MakeButton("Add tentacle here", (_, _) => AddFromGame("ar_tentacle"),
+                "A tentacle (the game's: its rig with the tentacle hanging from it) where the middle of the view points, in this area or round")));
         Grid.SetColumn(right, 2);
         middle.Children.Add(right);
         page.Children.Add(middle);
@@ -191,6 +226,28 @@ sealed class InfestationBuilder : Window
         waves.LostFocus += (_, _) => { if (int.TryParse(waves.Text.Trim(), out int n) && n is >= 1 and <= 99) { if (setup.MaxWaves != n) { setup.MaxWaves = n; Changed(); } } else waves.Text = setup.MaxWaves.ToString(CultureInfo.InvariantCulture); };
         page.Children.Add(endless);
         endless.Click += (_, _) => { setup.EndlessSpawning = endless.IsChecked == true; Changed(); };
+        order.Items.Add("As the game's maps");
+        order.Items.Add("One after another");
+        order.Items.Add("At random");
+        page.Children.Add(MakeRow(new TextBlock { Text = "Order of the areas or rounds", Width = 190, VerticalAlignment = VerticalAlignment.Center }, order,
+                              new TextBlock { Text = "(the game's: Survive at random, Defend one after another)", Opacity = 0.7, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) }));
+        order.SelectionChanged += (_, _) =>
+        {
+            if (filling || order.SelectedIndex < 0) return;
+            setup.Order = (InfestationOrder)order.SelectedIndex;
+            Changed();
+        };
+        defendTuning.Children.Add(MakeRow(
+            new TextBlock { Text = "Defend: seconds to repair the last building", Width = 280, VerticalAlignment = VerticalAlignment.Center }, heroSeconds,
+            new TextBlock { Text = "(10)", Opacity = 0.7, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }));
+        defendTuning.Children.Add(MakeRow(
+            new TextBlock { Text = "Low-health warning below % / every seconds", Width = 280, VerticalAlignment = VerticalAlignment.Center }, lowHealth,
+            new TextBlock { Text = " / ", VerticalAlignment = VerticalAlignment.Center }, lowHealthRepeat,
+            new TextBlock { Text = "(25 / 30)", Opacity = 0.7, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }));
+        page.Children.Add(defendTuning);
+        NumberBox(heroSeconds, () => setup.HeroSeconds, v => setup.HeroSeconds = v, 1, 120);
+        NumberBox(lowHealth, () => setup.LowHealthPercent, v => setup.LowHealthPercent = v, 1, 99);
+        NumberBox(lowHealthRepeat, () => setup.LowHealthRepeatSeconds, v => setup.LowHealthRepeatSeconds = v, 5, 600);
         foreach (string a in InfestationSetup.Announcers) announcer.Items.Add(a.Length == 0 ? "(none)" : a);
         foreach (string m in InfestationSetup.Musics) music.Items.Add(m);
         page.Children.Add(MakeRow(new TextBlock { Text = "Announcer as it begins", Width = 150, VerticalAlignment = VerticalAlignment.Center }, announcer,
@@ -207,6 +264,38 @@ sealed class InfestationBuilder : Window
             setup.Music = m;
             Changed();
         };
+        page.Children.Add(Heading("Enemy spawn points and leap nodes"));
+        page.Children.Add(MakeRow(
+            new TextBlock { Text = "Spawn points", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) }, spawnCount,
+            new TextBlock { Text = "on a ring of", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 0) }, spawnRadius,
+            new TextBlock { Text = "m round the objectives", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 8, 0) },
+            MakeButton("Add enemy spawn points", (_, _) => AddSpawnRing(),
+                "Enemy spawn points (as the game's maps': Creeper, Immediate Attack; the waves choose who comes) on a ring round the middle of the objectives, on the ground and the nav mesh")));
+        page.Children.Add(MakeRow(MakeButton("Add leap nodes on buildings", (_, _) => AddLeapNodes(),
+            "Leap nodes (where creepers jump to and climb) on the walls of every building of the level that has none: about every 4 m across and 3 m up. Check them in the view.")));
+
+        page.Children.Add(Heading("Weapon spawns (weapons players find, a tier at a time as the waves go on; no map of the game's has one, so untested)"));
+        var weaponsGrid = new Grid();
+        weaponsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        weaponsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        weaponsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(weaponSpawns, 0);
+        Grid.SetColumn(spawnWeapons, 2);
+        weaponsGrid.Children.Add(weaponSpawns);
+        weaponsGrid.Children.Add(spawnWeapons);
+        page.Children.Add(weaponsGrid);
+        weaponSpawns.SelectionChanged += (_, _) => { if (!filling) FillSpawnWeapons(); };
+        page.Children.Add(MakeRow(
+            MakeButton("New weapon spawn here", (_, _) => NewWeaponSpawn(), "An \"Infestation weapon spawn\" marker where the middle of the view points"),
+            MakeButton("Show", (_, _) => { if (WeaponSpawn is { } w) level.InfestationPick(w); }, "Pick the weapon spawn in the view"),
+            weaponChoice,
+            MakeButton("Add weapon", (_, _) => AddWeapon(), "The weapon chosen, on the weapon spawn picked in the list (each of its weapons a different tier)"),
+            MakeButton("Remove weapon", (_, _) => RemoveWeapon(), "Take the weapon picked in the right-hand list out of the level")));
+
+        page.Children.Add(Heading("Checks"));
+        page.Children.Add(checks);
+        page.Children.Add(MakeRow(MakeButton("Check", (_, _) => RunChecks(), "What would break the level or make it play badly (! first). Build checks too.")));
+
         page.Children.Add(Heading("Pre-game screen (\"Keys to winning\") and lobby"));
         page.Children.Add(Labelled("Line 1 (Survive: the banner while a wave is on)", line1));
         page.Children.Add(Labelled("Line 2", line2));
@@ -262,6 +351,19 @@ sealed class InfestationBuilder : Window
         return row;
     }
 
+    /// <summary>A text box for a number of the setup: read when it loses focus (kept if outside min to max).</summary>
+    void NumberBox(TextBox box, Func<float> get, Action<float> set, float min, float max)
+    {
+        box.LostFocus += (_, _) =>
+        {
+            if (float.TryParse(box.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) && v >= min && v <= max)
+            {
+                if (Math.Abs(v - get()) > 1e-4f) { set(v); Changed(); }
+            }
+            else box.Text = get().ToString("0.##", CultureInfo.InvariantCulture);
+        };
+    }
+
     // ---- Showing the setup ---------------------------------------------------------------------------------------------
 
     void Fill()
@@ -283,7 +385,20 @@ sealed class InfestationBuilder : Window
         line2.Text = setup.Line2;
         line3.Text = setup.Line3;
         description.Text = setup.Description;
+        order.SelectedIndex = (int)setup.Order;
+        heroSeconds.Text = setup.HeroSeconds.ToString("0.##", CultureInfo.InvariantCulture);
+        lowHealth.Text = setup.LowHealthPercent.ToString("0.##", CultureInfo.InvariantCulture);
+        lowHealthRepeat.Text = setup.LowHealthRepeatSeconds.ToString("0.##", CultureInfo.InvariantCulture);
+        defendTuning.IsEnabled = setup.IsDefend;
+        defendTuning.Opacity = setup.IsDefend ? 1 : 0.5;
+        if (weaponChoice.Items.Count == 0)
+        {
+            tieredWeapons = InfestationGame.TieredWeapons(level.InfestationWorkspace);
+            foreach (var (name, tier) in tieredWeapons) weaponChoice.Items.Add($"tier {tier}: {name}");
+            if (weaponChoice.Items.Count > 0) weaponChoice.SelectedIndex = 0;
+        }
         filling = false;
+        FillWeaponSpawns();
         FillRounds(rounds.SelectedIndex < 0 ? 0 : rounds.SelectedIndex);
         if (setup.Problem() is { } problem) status.Text = "To build it: " + problem + ".";
         else status.Text = "Ready to build.";
@@ -318,6 +433,8 @@ sealed class InfestationBuilder : Window
             foreach (uint t in r.SpecialTroops) troops.Items.Add(TroopText(t));
             objectives.SelectedIndex = r.Objectives.Count == 0 ? -1 : Math.Clamp(was, 0, r.Objectives.Count - 1);
         }
+        areaBanner.Text = Round?.Banner ?? "";
+        areaBanner.IsEnabled = !setup.IsDefend && Round != null;
         filling = false;
         FillObjective();
     }
@@ -561,6 +678,145 @@ sealed class InfestationBuilder : Window
         FillRounds(setup.Rounds.IndexOf(r));
     }
 
+    // ---- Monoliths and tentacles, spawn points, leap nodes ---------------------------------------------------------------
+
+    /// <summary>A monolith or tentacle of the game's where the view points; its living parts (the stump, the tentacles) into the area or round picked.</summary>
+    void AddFromGame(string rigName)
+    {
+        if (Round == null && setup.Rounds.Count >= InfestationSetup.MostRounds) { Say("Pick the area or round to add it to."); return; }
+        if (level.InfestationAddFromGame(rigName, level.InfestationAimPoint()) is not { } copies) { Say($"No {rigName} added: see the log."); return; }
+        if (RoundToAddTo() is not { } r) return;
+        var living = copies.Where(c => InfestationZones.SpecialTroopKind(c) != null).ToList();
+        int added = 0;
+        foreach (ZoneObject troop in living)
+        {
+            if (r.SpecialTroops.Count >= InfestationSetup.MostPerRound) break;
+            if (r.SpecialTroops.Contains(troop.Handle)) continue;
+            r.SpecialTroops.Add(troop.Handle);
+            added++;
+        }
+        Changed();
+        FillRounds(setup.Rounds.IndexOf(r));
+        Say(living.Count == 0
+            ? $"Added the game's {rigName}, but nothing of it is a monolith's stump or a tentacle to bring alive."
+            : $"Added the game's {rigName}; {added} of its special enemies in {(setup.IsDefend ? "round" : "area")} {setup.Rounds.IndexOf(r) + 1}. Saving brings its models in.");
+    }
+
+    void AddSpawnRing()
+    {
+        if (!int.TryParse(spawnCount.Text.Trim(), out int count) || count is < 1 or > 64) { Say("Spawn points: 1 to 64."); return; }
+        if (!float.TryParse(spawnRadius.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float radius) || radius is < 2 or > 200) { Say("The ring: 2 to 200 m."); return; }
+        ZoneFile zone = level.InfestationZone;
+        var markers = setup.Rounds.SelectMany(r => r.Objectives).Select(o => Find(o.Marker)).OfType<ZoneObject>().ToList();
+        if (markers.Count == 0) { Say("Add an objective first: the ring goes round the objectives."); return; }
+        Vector3 middle = markers.Aggregate(Vector3.Zero, (sum, m) => sum + m.Placement.Position) / markers.Count;
+        List<ZoneObject> made;
+        try { made = InfestationZones.AddSpawnRing(zone, middle, radius, count, level.InfestationOnGround, level.InfestationTakenHandles()); }
+        catch (InvalidOperationException ex) { Say("Spawn points couldn't be added: " + ex.Message); return; }
+        level.InfestationZoneChanged(made);
+        Say($"{made.Count} enemy spawn points on a ring of {radius:0} m round {Where(middle)}; {zone.Objects.Count(o => o.ClassHash == InfestationZones.SquadSpawnClass)} in all.");
+    }
+
+    void AddLeapNodes()
+    {
+        ZoneFile zone = level.InfestationZone;
+        var buildings = zone.Objects.Where(InfestationZones.IsBuilding).ToList();
+        if (buildings.Count == 0) { Say("The level has no buildings (rfg_movers with a model) to put leap nodes on."); return; }
+        List<ZoneObject> made;
+        try { made = InfestationZones.AddLeapNodes(zone, buildings, 800, level.InfestationTakenHandles()); }
+        catch (InvalidOperationException ex) { Say("Leap nodes couldn't be added: " + ex.Message); return; }
+        level.InfestationZoneChanged(made);
+        Say(made.Count == 0
+            ? "No leap nodes added: every building has some already, or is lower than 3 m."
+            : $"{made.Count} leap nodes on the walls of {made.Select(n => n.Parent).Distinct().Count()} building(s). They follow the buildings' boxes: check them in the view.");
+    }
+
+    // ---- Weapon spawns ----------------------------------------------------------------------------------------------------
+
+    ZoneObject? WeaponSpawn => weaponSpawns.SelectedItem is ListBoxItem { Tag: ZoneObject spawn } ? spawn : null;
+
+    void FillWeaponSpawns()
+    {
+        filling = true;
+        uint? was = WeaponSpawn?.Handle;
+        weaponSpawns.Items.Clear();
+        foreach (ZoneObject spawn in level.InfestationZone.Objects.Where(InfestationZones.IsWeaponSpawn))
+        {
+            int weapons = InfestationZones.WeaponsOf(level.InfestationZone, spawn).Count;
+            var item = new ListBoxItem { Content = $"weapon spawn {spawn.Handle:X8} at {Where(spawn.Placement.Position)}: {weapons} weapon(s)", Tag = spawn };
+            weaponSpawns.Items.Add(item);
+            if (spawn.Handle == was) weaponSpawns.SelectedItem = item;
+        }
+        if (weaponSpawns.SelectedIndex < 0 && weaponSpawns.Items.Count > 0) weaponSpawns.SelectedIndex = 0;
+        filling = false;
+        FillSpawnWeapons();
+    }
+
+    void FillSpawnWeapons()
+    {
+        spawnWeapons.Items.Clear();
+        if (WeaponSpawn is not { } spawn) return;
+        foreach (ZoneObject w in InfestationZones.WeaponsOf(level.InfestationZone, spawn))
+        {
+            string type = w.Property("weapon_type")?.Text ?? "?";
+            int tier = tieredWeapons.FirstOrDefault(t => t.Name.Equals(type, StringComparison.OrdinalIgnoreCase)).Tier;
+            spawnWeapons.Items.Add(new ListBoxItem { Content = $"{(tier > 0 ? $"tier {tier}" : "no tier!")}: {type} ({w.Handle:X8})", Tag = w });
+        }
+    }
+
+    void NewWeaponSpawn()
+    {
+        ZoneObject? spawn;
+        try { spawn = InfestationZones.AddWeaponSpawn(level.InfestationZone, level.InfestationAimPoint(), level.InfestationTakenHandles()); }
+        catch (InvalidOperationException ex) { Say("A weapon spawn couldn't be added: " + ex.Message); return; }
+        if (spawn == null) { Say("The level has no marker to copy: add a multi_object_marker with + first."); return; }
+        level.InfestationZoneChanged([spawn]);
+        level.InfestationPick(spawn);
+        FillWeaponSpawns();
+        weaponSpawns.SelectedIndex = weaponSpawns.Items.Count - 1;
+        Say($"A weapon spawn ({spawn.Handle:X8}) at {Where(spawn.Placement.Position)}: add its weapons, each of a different tier.");
+    }
+
+    void AddWeapon()
+    {
+        if (WeaponSpawn is not { } spawn) { Say("Pick a weapon spawn in the list first (or make one)."); return; }
+        if (weaponChoice.SelectedIndex < 0 || weaponChoice.SelectedIndex >= tieredWeapons.Count) { Say("Choose a weapon first (weapons.xtbl couldn't be read?)."); return; }
+        var (name, tier) = tieredWeapons[weaponChoice.SelectedIndex];
+        foreach (ZoneObject w in InfestationZones.WeaponsOf(level.InfestationZone, spawn))
+            if (w.Property("weapon_type")?.Text is { } have && tieredWeapons.Any(t => t.Tier == tier && t.Name.Equals(have, StringComparison.OrdinalIgnoreCase)))
+            {
+                Say($"That weapon spawn has a tier {tier} weapon already ({have}): each of its weapons must be a different tier.");
+                return;
+            }
+        ZoneObject weapon;
+        try { weapon = InfestationZones.AddWeapon(level.InfestationZone, spawn, name, level.InfestationTakenHandles()); }
+        catch (InvalidOperationException ex) { Say("The weapon couldn't be added: " + ex.Message); return; }
+        level.InfestationZoneChanged([weapon]);
+        FillWeaponSpawns();
+        Say($"{name} (tier {tier}) on weapon spawn {spawn.Handle:X8}.");
+    }
+
+    void RemoveWeapon()
+    {
+        if (spawnWeapons.SelectedItem is not ListBoxItem { Tag: ZoneObject weapon }) { Say("Pick a weapon in the right-hand list first."); return; }
+        level.InfestationRemove([weapon]);
+        FillWeaponSpawns();
+    }
+
+    // ---- Checks -----------------------------------------------------------------------------------------------------------
+
+    List<string> RunChecks()
+    {
+        var names = tieredWeapons.Select(t => t.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        List<string> found = InfestationZones.Check(level.InfestationZone, setup, level.InfestationNavNearest, names.Count > 0 ? names : null);
+        found.Sort((a, b) => (b.StartsWith('!') ? 1 : 0) - (a.StartsWith('!') ? 1 : 0));
+        checks.Items.Clear();
+        if (found.Count == 0) checks.Items.Add("Nothing found.");
+        foreach (string line in found) checks.Items.Add(line);
+        status.Text = found.Count == 0 ? "Checks: nothing found." : $"Checks: {found.Count(l => l.StartsWith('!'))} problem(s), {found.Count(l => !l.StartsWith('!'))} piece(s) of advice.";
+        return found;
+    }
+
     // ---- Saving and building ---------------------------------------------------------------------------------------------
 
     void SaveSetup()
@@ -624,9 +880,13 @@ sealed class InfestationBuilder : Window
             foreach (string line in log) level.InfestationLog("  " + line);
             return;
         }
+        List<string> found = RunChecks();
+        int problems = found.Count(l => l.StartsWith('!'));
         Say($"Built ({(setup.IsDefend ? "Defend" : "Survive")}, {setup.Rounds.Count} {(setup.IsDefend ? "round(s)" : "area(s)")}). " +
+            (problems > 0 ? $"The checks found {problems} problem(s): see Checks. " : "") +
             (test ? "Exporting it to user_maps\\projects\\..." : "Export the level (or Build and test) to play it; restart the game for its rows and strings."));
         foreach (string line in log) level.InfestationLog("  " + line);
+        foreach (string line in found) level.InfestationLog("  check: " + line);
         if (test) LevelExport.Export(this, workspace, name, level.InfestationLog, toProjects: true);
     }
 }

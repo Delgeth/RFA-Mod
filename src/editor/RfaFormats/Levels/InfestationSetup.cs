@@ -40,6 +40,15 @@ public sealed class InfestationSetup
     public string Line3 { get; set; } = "";
     /// <summary>The level's description in the lobby (mp_levels Description).</summary>
     public string Description { get; set; } = "";
+    /// <summary>The order of the areas or rounds: as the game's maps (Survive at random, Defend in order), or else.</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public InfestationOrder Order { get; set; } = InfestationOrder.AsTheGames;
+    /// <summary>Defend: how long players have to repair a building once the last one is down, before the wave is lost (the game's maps: 10 s).</summary>
+    public float HeroSeconds { get; set; } = 10;
+    /// <summary>Defend: below how much health (of a building, or of all of them) the announcer warns (the game's maps: 25%).</summary>
+    public float LowHealthPercent { get; set; } = 25;
+    /// <summary>Defend: how often the low-health warning may come again (the game's maps: 30 s).</summary>
+    public float LowHealthRepeatSeconds { get; set; } = 30;
 
     public static readonly string[] Announcers =
         ["", "mp_map_alpha", "mp_map_bravo", "mp_map_charlie", "mp_map_delta", "mp_map_echo", "mp_map_foxtrot", "mp_map_golf", "mp_map_hotel"];
@@ -94,6 +103,12 @@ public sealed class InfestationSetup
             ? "MP_" + upper : $"MP_I{NameHashes.PropertyHash(level):X8}";
     }
 
+    /// <summary>The string tag of a Survive area's own banner (shown while it is the wave's objective): MP_&lt;LEVEL&gt;_AREA_N_UC.</summary>
+    public static string AreaBannerTag(string level, int area) => $"{StringPrefix(level)}_AREA_{area + 1}_UC";
+
+    /// <summary>Whether a Survive area has a banner of its own (else the level's, line 1).</summary>
+    public bool AreaBanners => !IsDefend && Rounds.Any(r => r.Banner.Trim().Length > 0);
+
     /// <summary>The level's own string tags: the pre-game lines, the banner (line 1 in capitals) and the description.</summary>
     public static (string Line1, string Line2, string Line3, string Banner, string Description) Tags(string level)
     {
@@ -125,11 +140,17 @@ public sealed class InfestationSetup
         var markers = Rounds.SelectMany(r => r.Objectives).Select(o => o.Marker).ToList();
         if (!IsDefend && markers.Distinct().Count() != markers.Count) return "two areas use the same objective marker";
         if (MaxWaves is < 1 or > 99) return "the waves to win are outside 1 to 99";
+        if (IsDefend && HeroSeconds is < 1 or > 120) return "the time to repair the last building is outside 1 to 120 s";
+        if (IsDefend && LowHealthPercent is < 1 or > 99) return "the low-health warning is outside 1% to 99%";
+        if (IsDefend && LowHealthRepeatSeconds is < 5 or > 600) return "the low-health warning's repeat is outside 5 to 600 s";
         return null;
     }
 }
 
 public enum InfestationKind { Survive, Defend }
+
+/// <summary>The order of the areas (Survive) or rounds (Defend): as the game's maps of the kind, one after another, or at random.</summary>
+public enum InfestationOrder { AsTheGames, InOrder, AtRandom }
 
 /// <summary>A Survive area (one objective) or a Defend round (its objectives), and the special enemies it brings.</summary>
 public sealed class InfestationRound
@@ -137,6 +158,8 @@ public sealed class InfestationRound
     public List<InfestationObjective> Objectives { get; set; } = [];
     /// <summary>Monoliths and tentacles placed on the level that come alive with it.</summary>
     public List<uint> SpecialTroops { get; set; } = [];
+    /// <summary>Survive: the banner shown while this area is the objective (empty: the level's, line 1).</summary>
+    public string Banner { get; set; } = "";
 }
 
 /// <summary>An objective: its marker ("Infestation objective"; the players' starts hang from it), and for Defend the building to keep standing.</summary>

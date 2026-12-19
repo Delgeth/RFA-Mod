@@ -43,17 +43,19 @@ public static class InfestationScript
 
     /// <summary>
     /// The level's script, made from <paramref name="template"/> (the template map's script, read afresh: it is changed)
-    /// for <paramref name="setup"/>; its owner the handler's parent, <paramref name="owner"/>. <paramref name="banner"/>
-    /// is the string tag shown while a Survive wave is on. Throws if the game's script isn't laid out as expected.
+    /// for <paramref name="setup"/>; its owner the handler's parent, <paramref name="owner"/>. The banners shown while a
+    /// Survive wave is on are the level's own strings (<see cref="InfestationSetup.Tags"/>, <see cref="InfestationSetup.AreaBannerTag"/>).
+    /// Throws if the game's script isn't laid out as expected.
     /// </summary>
-    public static LogicScript Build(LogicScript template, InfestationSetup setup, uint owner, string banner)
+    public static LogicScript Build(LogicScript template, InfestationSetup setup, uint owner, string level)
     {
+        string banner = InfestationSetup.Tags(level).Banner;
         if (setup.Problem() is { } problem) throw new InvalidDataException(problem);
         LogicObject machine = template.Objects.FirstOrDefault(o => o.Kind == LogicObjectKind.StateMachine && o.Name.Text.Equals("Gameplay", StringComparison.OrdinalIgnoreCase))
                               ?? throw Unexpected("it has no state machine named Gameplay");
         template.Owner = owner;
         if (setup.IsDefend) Defend(template, machine, setup);
-        else Survive(template, machine, setup, banner);
+        else Survive(template, machine, setup, banner, level);
         // Both: the announcer's line as the round begins, and the waves to win.
         LogicState begin = State(machine, "Round begin");
         int line = begin.OnEnter.FindIndex(c => c.Function == "sf_audio_play_persona_line");
@@ -68,7 +70,7 @@ public static class InfestationScript
         return template;
     }
 
-    static void Survive(LogicScript script, LogicObject machine, InfestationSetup setup, string banner)
+    static void Survive(LogicScript script, LogicObject machine, InfestationSetup setup, string banner, string level)
     {
         int n = setup.Rounds.Count;
         LogicArray markers = ArrayNamed(script, "Obj markers");
@@ -84,6 +86,34 @@ public static class InfestationScript
                           ?? throw Unexpected("Activate obj1 shows no banner");
         Text(shown, 0).Text = banner;
         Endless(State(machine, "Add objective"), setup.EndlessSpawning);
+
+        // The area of the wave: picked at random (the game's), or the next each wave (from -1: the first wave's is area 1).
+        LogicState wait = State(machine, "Wait for wave");
+        int pickAt = wait.OnEnter.FindIndex(c => c.Function == "sf_lf_array_get_random_index");
+        if (pickAt < 0) throw Unexpected("Wait for wave picks no area");
+        int area = wait.OnEnter[pickAt].Result;
+        if (area < 0 || area >= script.Variables.Count) throw Unexpected("the area picked is kept nowhere");
+        if (setup.Order == InfestationOrder.InOrder)
+        {
+            wait.OnEnter.RemoveAt(pickAt);
+            wait.OnEnter.Insert(pickAt, Action("sf_vf_add_to_number", area, LogicValue.OfVariable(area), LogicValue.OfWhole(1)));
+            wait.OnEnter.Insert(pickAt + 1, Action("sf_vf_mod_number", area, LogicValue.OfVariable(area), LogicValue.OfWhole(n)));
+            SetNumber(script.Variables[area], -1);
+        }
+        // Each area's own banner: taken from an array by the area, into a variable the banner shows.
+        if (setup.AreaBanners)
+        {
+            script.Arrays.Add(NewArray("Area banners", LogicValueType.String, n,
+                Enumerable.Range(0, n).Select(i => LogicValue.OfText(setup.Rounds[i].Banner.Trim().Length > 0 ? InfestationSetup.AreaBannerTag(level, i) : banner))));
+            LogicValue variable = LogicValue.OfText("");
+            variable.Name = "Area banner";
+            script.Variables.Add(variable);
+            int bannerVariable = script.Variables.Count - 1;
+            LogicState activate = State(machine, "Activate obj1");
+            activate.OnEnter.Insert(activate.OnEnter.IndexOf(shown),
+                Action("sf_lf_array_get_element", bannerVariable, LogicValue.OfText("Area banners"), LogicValue.OfVariable(area)));
+            shown.Arguments[0] = LogicValue.OfVariable(bannerVariable);
+        }
     }
 
     static void Defend(LogicScript script, LogicObject machine, InfestationSetup setup)
@@ -141,6 +171,33 @@ public static class InfestationScript
         // The round's special enemies, by the round.
         int round = script.Variables.FindIndex(v => v.Name.Equals("Obj Set index", StringComparison.OrdinalIgnoreCase));
         if (round < 0) throw Unexpected("it has no variable \"Obj Set index\"");
+        // Rounds at random: each round (and the first) picked from the rounds, instead of the next.
+        if (setup.Order == InfestationOrder.AtRandom)
+            foreach (string state in new[] { "Round begin", "Cleanup" })
+            {
+                LogicState s = State(machine, state);
+                LogicCall mod = s.OnEnter.First(c => c.Function == "sf_vf_mod_number");
+                s.OnEnter.RemoveAll(c => c.Function == "sf_vf_add_to_number" && c.Result == mod.Result);
+                s.OnEnter[s.OnEnter.IndexOf(mod)] = Action("sf_lf_array_get_random_index", mod.Result, LogicValue.OfText("Set markers"));
+            }
+        // The time to repair the last building, and the low-health warning: below how much, how often.
+        LogicCall hero = State(machine, "start_hero_time").OnEnter.FirstOrDefault(c => c.Function == "sf_lf_start_local_timer")
+                         ?? throw Unexpected("start_hero_time starts no timer");
+        SetNumber(Argument(hero, 1), (int)MathF.Round(setup.HeroSeconds * 1000));
+        LogicCall again = State(machine, "low_health_warn").OnEnter.FirstOrDefault(c => c.Function == "sf_lf_start_local_timer")
+                          ?? throw Unexpected("low_health_warn starts no timer");
+        SetNumber(Argument(again, 1), (int)MathF.Round(setup.LowHealthRepeatSeconds * 1000));
+        LogicEdge warn = State(machine, "Evaluate").Edges.FirstOrDefault(e => e.To.Text.Equals("low_health_warn", StringComparison.OrdinalIgnoreCase))
+                         ?? throw Unexpected("Evaluate has no way to low_health_warn");
+        int thresholds = 0;
+        foreach (LogicCall test in warn.Condition.Tests().Where(c => c.Function == "ec_variable_number_equal_to_greater_than" && c.Arguments.Count == 2))
+        {
+            LogicValue v = test.Arguments[1];
+            if (v.Type != LogicValueType.Number || v.Form != 1 || v.Number >= 1) continue;  // (the fractions of health, not counts)
+            v.Number = setup.LowHealthPercent / 100f;
+            thresholds++;
+        }
+        if (thresholds == 0) throw Unexpected("the low-health warning has no threshold");
         LogicCall pick = State(machine, "Choose obj").OnEnter.FirstOrDefault(c => c.Function == "sf_lf_array_get_element" &&
                              c.Arguments.Count == 2 && c.Arguments[0].Type == LogicValueType.String && c.Arguments[0].Text.Text.Equals("tm_sets", StringComparison.OrdinalIgnoreCase))
                          ?? throw Unexpected("Choose obj doesn't take the special enemies");
@@ -204,6 +261,15 @@ public static class InfestationScript
         if (v.Form == 0) v.Whole = value;
         else if (v.Form == 1) v.Number = value;
         else throw Unexpected("a number was expected, not an object's");
+    }
+
+    /// <summary>A new action call: its result into a variable (or -1), with these arguments.</summary>
+    static LogicCall Action(string function, int result, params LogicValue[] arguments)
+    {
+        LogicCall call = LogicCall.NewAction(function);
+        call.Result = result;
+        call.Arguments.AddRange(arguments);
+        return call;
     }
 
     static LogicCall CloneCall(LogicCall call)

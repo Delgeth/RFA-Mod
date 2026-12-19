@@ -44,7 +44,7 @@ static class InfestationGame
     public static byte[] Script(Workspace workspace, InfestationSetup setup, string level)
     {
         uint owner = setup.Rounds[0].Objectives[0].Marker;
-        LogicScript script = InfestationScript.Build(Template(workspace, setup.Kind), setup, owner, InfestationSetup.Tags(level).Banner);
+        LogicScript script = InfestationScript.Build(Template(workspace, setup.Kind), setup, owner, level);
         return script.Write();
     }
 
@@ -110,6 +110,10 @@ static class InfestationGame
             (tags.Line1, setup.Line1), (tags.Line2, setup.Line2), (tags.Line3, setup.Line3),
             (tags.Banner, setup.Line1.ToUpperInvariant()), (tags.Description, setup.Description),
         };
+        if (setup.AreaBanners)
+            for (int i = 0; i < setup.Rounds.Count; i++)
+                if (setup.Rounds[i].Banner.Trim() is { Length: > 0 } own)
+                    strings.Add((InfestationSetup.AreaBannerTag(level, i), own.ToUpperInvariant()));
         int languages = 0;
         foreach (PackfileEntry entry in workspace.Archive(Misc).Entries.Where(e => e.Name.StartsWith("multiplayer_", StringComparison.OrdinalIgnoreCase) && e.Name.EndsWith(".le_strings", StringComparison.OrdinalIgnoreCase)))
         {
@@ -118,6 +122,26 @@ static class InfestationGame
         }
         said.Add($"its lines, banner and description in {languages} languages' multiplayer strings ({InfestationSetup.StringPrefix(level)}_...)");
         return said;
+    }
+
+    /// <summary>
+    /// The weapons an Infestation weapon spawn can hold: those with a multiplayer tier (weapons.xtbl mp_tier 1 and up; a
+    /// wave's Weapon_tier in mp_infestation_waves.xtbl unlocks them), by tier then name. Empty if the table can't be read.
+    /// </summary>
+    public static List<(string Name, int Tier)> TieredWeapons(Workspace workspace)
+    {
+        var found = new List<(string, int)>();
+        try
+        {
+            string table = Encoding.Latin1.GetString(workspace.Read(Tables, "weapons.xtbl"));
+            foreach (Match m in Regex.Matches(table, @"<Weapon>\s*<Name>([^<]*)</Name>(.*?)</Weapon>", Single))
+            {
+                Match tier = Regex.Match(m.Groups[2].Value, @"<mp_tier>(\d+)</mp_tier>");
+                if (tier.Success && int.TryParse(tier.Groups[1].Value, out int t) && t is > 0 and < 64) found.Add((m.Groups[1].Value.Trim(), t));
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or KeyNotFoundException) { }
+        return found.OrderBy(w => w.Item2).ThenBy(w => w.Item1, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     // ---- Table text ---------------------------------------------------------------------------------------------------

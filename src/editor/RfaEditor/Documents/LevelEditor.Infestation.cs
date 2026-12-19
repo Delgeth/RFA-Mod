@@ -66,4 +66,45 @@ public partial class LevelEditor : IInfestationLevel
     bool IInfestationLevel.InfestationSave() => !unsaved || Save();
 
     void IInfestationLevel.InfestationLog(string line) => context.Log(line);
+
+    void IInfestationLevel.InfestationRemove(IReadOnlyList<ZoneObject> objects)
+    {
+        var list = objects.ToList();
+        zone.Remove(list);
+        foreach (ZoneObject o in list) scene?.Remove(o);
+        if (selected != null && list.Contains(selected)) Select(null, focus: false);
+        ObjectsChanged();
+        MarkUnsaved();
+    }
+
+    (Vector3 Point, float Distance)? IInfestationLevel.InfestationNavNearest(Vector3 at) => ((IMissionLevel)this).MissionNavNearest(at);
+
+    Vector3 IInfestationLevel.InfestationOnGround(Vector3 at)
+    {
+        // The surface below (the ground or level geometry, as drawn), else the ground's height; then onto the nav mesh if it is near.
+        double? surface = SurfaceBelow(at.X, at.Z, at.Y + 60) ?? SurfaceBelow(at.X, at.Z, at.Y + 2000);
+        var grounded = new Vector3(at.X, surface is double y ? (float)y : GroundHeight(at.X, at.Z), at.Z);
+        return ((IMissionLevel)this).MissionNavNearest(grounded) is { } on && on.Distance < 12 ? on.Point + new Vector3(0, 0.3f, 0) : grounded + new Vector3(0, 0.3f, 0);
+    }
+
+    IReadOnlyList<ZoneObject>? IInfestationLevel.InfestationAddFromGame(string rigName, Vector3 at)
+    {
+        Task<IReadOnlyDictionary<uint, List<ObjectExample>>> found = context.Assets.ObjectExamples();
+        if (!found.IsCompletedSuccessfully)
+        {
+            context.Log("Infestation: the editor is still finding the game's monoliths and tentacles (once). Try again in a moment.");
+            return null;
+        }
+        // The game's set of that rig (an Infestation map's first, as it was made for one).
+        ObjectExample? example = found.Result.Values.SelectMany(list => list)
+            .Where(e => e.Class.Equals("object_anim_rig", StringComparison.OrdinalIgnoreCase) && e.Label.Equals(rigName, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(e => e.Place.Archive.Contains("mp_inf", StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault();
+        if (example == null)
+        {
+            context.Log($"Infestation: no {rigName} was found in the game's levels.");
+            return null;
+        }
+        return AddExample(example, at);
+    }
 }

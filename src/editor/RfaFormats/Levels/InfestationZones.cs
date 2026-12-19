@@ -24,7 +24,14 @@ public static class InfestationZones
     public static readonly uint GeneralMoverClass = NameHashes.ClassHash("general_mover");
     public static readonly uint ItemClass = NameHashes.ClassHash("item");
     public static readonly uint AnimRigClass = NameHashes.ClassHash("object_anim_rig");
+    public static readonly uint WeaponClass = NameHashes.ClassHash("weapon");
+    public static readonly uint SquadSpawnClass = NameHashes.ClassHash("object_squad_spawn_node");
+    public static readonly uint LeapNodeClass = NameHashes.ClassHash("object_leap_node");
+    public static readonly uint NavpointClass = NameHashes.ClassHash("navpoint");
     public const string ObjectiveType = "Infestation objective";
+    public const string WeaponSpawnType = "Infestation weapon spawn";
+    /// <summary>The most tentacles a level can have (the game's: "Too many tentacles placed on level").</summary>
+    public const int MostTentacles = 32;
 
     /// <summary>The classes whose persistent copies the setup keeps in step (others in the persistent zone are left as they are).</summary>
     static readonly HashSet<uint> Managed = [MarkerClass, HandlerClass, PlayerStartClass];
@@ -204,6 +211,216 @@ public static class InfestationZones
             made.Add(start);
         }
         return made;
+    }
+
+    // ---- Weapon spawns ---------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// An "Infestation weapon spawn" marker (type 10): the weapons hanging from it, each of a different multiplayer tier
+    /// (weapons.xtbl mp_tier), are what players find there, a tier at a time as the waves' Weapon_tier goes up (checked
+    /// by the game at the match's start, 0xA2A1A0: "has multiple weapons with the same tier"). No map of the game's has one.
+    /// </summary>
+    public static bool IsWeaponSpawn(ZoneObject o) =>
+        o.ClassHash == MarkerClass && o.Property("marker_type")?.Text.Equals(WeaponSpawnType, StringComparison.OrdinalIgnoreCase) == true;
+
+    public static List<ZoneObject> WeaponsOf(ZoneFile zone, ZoneObject spawn) =>
+        zone.Objects.Where(o => o.ClassHash == WeaponClass && o.Parent == spawn.Handle).ToList();
+
+    /// <summary>A new weapon spawn where <paramref name="at"/> is (a copy of one of the zone's markers), or null if it has none to copy.</summary>
+    public static ZoneObject? AddWeaponSpawn(ZoneFile zone, Vector3 at, IEnumerable<uint> taken)
+    {
+        ZoneObject? like = zone.Objects.FirstOrDefault(IsWeaponSpawn) ?? zone.Objects.FirstOrDefault(o => o.ClassHash == MarkerClass);
+        if (like == null) return null;
+        ZoneObject spawn = ZoneFile.Copy(like, zone.NewLevelHandle(MarkerClass, taken));
+        spawn.Property("marker_type")?.SetText(WeaponSpawnType);
+        spawn.Flags = 0;
+        zone.Insert(zone.Objects.Count, spawn);
+        spawn.MoveTo(at);
+        return spawn;
+    }
+
+    /// <summary>A weapon (of a weapons.xtbl name) on a weapon spawn, as the game's placed weapons are: respawns, preplaced.</summary>
+    public static ZoneObject AddWeapon(ZoneFile zone, ZoneObject spawn, string weaponType, IEnumerable<uint> taken)
+    {
+        Vector3 at = spawn.Placement.Position + new Vector3(0, 0.5f, 0);
+        ZoneObject weapon = zone.AddNew(WeaponClass,
+            [Op(at, Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ),
+             Text("weapon_type", weaponType), Flag("respawns", true), Flag("preplaced", true)],
+            at - new Vector3(0.5f), at + new Vector3(0.5f), taken);
+        zone.Attach(weapon, spawn);
+        return weapon;
+    }
+
+    // ---- Enemy spawn points and leap nodes ----------------------------------------------------------------------------
+
+    /// <summary>
+    /// <paramref name="count"/> enemy spawn points (object_squad_spawn_node) on a ring round <paramref name="middle"/>,
+    /// each put where <paramref name="place"/> says (on the ground, or the nav mesh): copies of one of the zone's, else
+    /// as the game's Infestation maps have them (Creeper, Immediate Attack: the waves choose who comes).
+    /// </summary>
+    public static List<ZoneObject> AddSpawnRing(ZoneFile zone, Vector3 middle, float radius, int count, Func<Vector3, Vector3> place, IEnumerable<uint> taken)
+    {
+        var made = new List<ZoneObject>();
+        var used = taken.ToHashSet();
+        ZoneObject? like = zone.Objects.FirstOrDefault(o => o.ClassHash == SquadSpawnClass);
+        for (int i = 0; i < count; i++)
+        {
+            float angle = MathF.Tau * i / count;
+            Vector3 at = place(middle + new Vector3(MathF.Cos(angle) * radius, 0, MathF.Sin(angle) * radius));
+            ZoneObject node;
+            if (like != null)
+            {
+                node = ZoneFile.Copy(like, zone.NewLevelHandle(SquadSpawnClass, used));
+                node.Flags = like.Flags;
+                zone.Insert(zone.Objects.Count, node);
+                node.MoveTo(at);
+            }
+            else
+            {
+                Vector3 facing = Vector3.Normalize(new Vector3(middle.X - at.X, 0, middle.Z - at.Z) + new Vector3(1e-4f, 0, 0));
+                node = zone.AddNew(SquadSpawnClass,
+                    [Op(at, Vector3.Cross(Vector3.UnitY, facing), Vector3.UnitY, facing),
+                     Text("squad_def", "Creeper"), Text("special_anim_state", "Default"), Flag("prefer_leap_combat", false),
+                     Flag("spawn_on_leap_node", false), Flag("scripted_weapon_equip", false), new NewProperty(ZoneProperty.TextType, 0xF908EAA2, Latin("None")),
+                     new NewProperty(ZoneProperty.ValueType, NameHashes.PropertyHash("spawn_prob"), BitConverter.GetBytes(0f)), Flag("no_reassignment", false),
+                     Text("exo_type", "rf_exo"), Flag("squad_vehicle", false), Text("vehicle_type", "Default Guerilla"), Flag("force_player_knowledge", false),
+                     Flag("squad_exo", false), new NewProperty(ZoneProperty.TextType, 0x7808F62A, Latin("civ_stand_greet_b")),
+                     Text("default_orders", "Immediate Attack"), Text("leash_distance", "None")],
+                    at - new Vector3(0.5f), at + new Vector3(0.5f), used);
+            }
+            used.Add(node.Handle);
+            made.Add(node);
+        }
+        return made;
+    }
+
+    /// <summary>
+    /// Leap nodes on buildings' walls (object_leap_node "Wall", attached to the building, as the game's maps have them where
+    /// creepers jump to and climb): on each of the box's four sides, about every 4 m across and every 3 m up from 2 m, each
+    /// turned out from its side (its second row the side's outward normal, its third straight down). A building that has
+    /// leap nodes already, or is lower than 3 m, gets none. At most <paramref name="most"/> in all.
+    /// </summary>
+    public static List<ZoneObject> AddLeapNodes(ZoneFile zone, IEnumerable<ZoneObject> buildings, int most, IEnumerable<uint> taken)
+    {
+        var made = new List<ZoneObject>();
+        var used = taken.ToHashSet();
+        var withNodes = zone.Objects.Where(o => o.ClassHash == LeapNodeClass).Select(o => o.Parent).ToHashSet();
+        foreach (ZoneObject building in buildings)
+        {
+            if (withNodes.Contains(building.Handle)) continue;
+            Vector3 min = building.BoundsMin, max = building.BoundsMax;
+            if (max.Y - min.Y < 3) continue;
+            var sides = new (Vector3 Normal, Vector3 Along, float Width, Vector3 Start)[]
+            {
+                (Vector3.UnitX, Vector3.UnitZ, max.Z - min.Z, new Vector3(max.X, 0, min.Z)),
+                (-Vector3.UnitX, Vector3.UnitZ, max.Z - min.Z, new Vector3(min.X, 0, min.Z)),
+                (Vector3.UnitZ, Vector3.UnitX, max.X - min.X, new Vector3(min.X, 0, max.Z)),
+                (-Vector3.UnitZ, Vector3.UnitX, max.X - min.X, new Vector3(min.X, 0, min.Z)),
+            };
+            foreach (var (normal, along, width, start) in sides)
+            {
+                int across = Math.Max(1, (int)(width / 4));
+                for (int a = 0; a < across; a++)
+                    for (float y = min.Y + 2; y <= max.Y - 1; y += 3)
+                    {
+                        if (made.Count >= most) return made;
+                        Vector3 at = start + along * (width * (a + 0.5f) / across) + normal * 0.1f;
+                        at.Y = y;
+                        // Rows as the game's: right = (n.z, 0, -n.x), the outward normal, then down.
+                        var right = new Vector3(normal.Z, 0, -normal.X);
+                        ZoneObject node = zone.AddNew(LeapNodeClass,
+                            [Op(at, right, normal, -Vector3.UnitY), Text("leap_node_type", "Wall"), Flag("scripted_leap", false)],
+                            at - new Vector3(0.5f), at + new Vector3(0.5f), used);
+                        zone.Attach(node, building);
+                        used.Add(node.Handle);
+                        made.Add(node);
+                    }
+            }
+        }
+        return made;
+    }
+
+    static NewProperty Op(Vector3 at, Vector3 row0, Vector3 row1, Vector3 row2)
+    {
+        float[] op = [at.X, at.Y, at.Z, row0.X, row0.Y, row0.Z, row1.X, row1.Y, row1.Z, row2.X, row2.Y, row2.Z];
+        return new NewProperty(ZoneProperty.ValueType, NameHashes.PropertyHash("op"), op.SelectMany(BitConverter.GetBytes).ToArray());
+    }
+
+    static NewProperty Text(string name, string text) => new(ZoneProperty.TextType, NameHashes.PropertyHash(name), Latin(text));
+    static NewProperty Flag(string name, bool on) => new(ZoneProperty.ValueType, NameHashes.PropertyHash(name), [(byte)(on ? 1 : 0)]);
+    static byte[] Latin(string text) => [.. Encoding.Latin1.GetBytes(text), 0];
+
+    // ---- Checks -------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// What would break the level or make it play badly, a line each ("!" first: the game will complain or the match
+    /// won't work; else advice). <paramref name="navNearest"/>: the nearest point of the nav mesh and how far (null: the
+    /// level has none).
+    /// </summary>
+    public static List<string> Check(ZoneFile zone, InfestationSetup setup, Func<Vector3, (Vector3 Point, float Distance)?> navNearest, ISet<string>? weaponNames = null)
+    {
+        var said = new List<string>();
+        var byHandle = zone.Objects.GroupBy(o => o.Handle).ToDictionary(g => g.Key, g => g.First());
+        if (setup.Problem() is { } problem) said.Add("! " + problem);
+        string Which(int i) => setup.IsDefend ? $"round {i + 1}" : $"area {i + 1}";
+
+        // Objectives, their starts, their buildings.
+        for (int i = 0; i < setup.Rounds.Count; i++)
+            foreach (InfestationObjective o in setup.Rounds[i].Objectives)
+            {
+                if (!byHandle.TryGetValue(o.Marker, out ZoneObject? marker)) { said.Add($"! {Which(i)}: its marker {o.Marker:X8} isn't in the level"); continue; }
+                if (!IsObjectiveMarker(marker)) said.Add($"! {Which(i)}: {o.Marker:X8} isn't an \"{ObjectiveType}\" marker");
+                int starts = StartsOf(zone, marker).Count;
+                if (starts == 0) said.Add($"! {Which(i)}: no player starts hang from its marker {o.Marker:X8} (players start and come back there): Add 4 player starts");
+                else if (starts < 4) said.Add($"{Which(i)}: only {starts} player start(s) at {o.Marker:X8}, for up to four players");
+                if (setup.IsDefend)
+                {
+                    if (!byHandle.TryGetValue(o.Building, out ZoneObject? building)) said.Add($"! {Which(i)}: its building {o.Building:X8} isn't in the level");
+                    else if (!IsBuilding(building)) said.Add($"! {Which(i)}: {o.Building:X8} isn't a building that can be destroyed (an rfg_mover with a model)");
+                }
+            }
+        foreach (ZoneObject start in zone.Objects.Where(o => o.ClassHash == PlayerStartClass && (o.Flags & 1) != 0 && !byHandle.ContainsKey(o.Parent)))
+            said.Add($"player start {start.Handle:X8} hangs from no objective: players only start at the current objective's");
+
+        // Special enemies.
+        var inRounds = setup.Rounds.SelectMany(r => r.SpecialTroops).ToHashSet();
+        var tentacles = zone.Objects.Where(o => SpecialTroopKind(o) == "Tentacle").ToList();
+        if (tentacles.Count > MostTentacles) said.Add($"! {tentacles.Count} tentacles: the game takes at most {MostTentacles}");
+        foreach (ZoneObject t in tentacles)
+            if (!byHandle.TryGetValue(t.Parent, out ZoneObject? rig) || rig.ClassHash != AnimRigClass)
+                said.Add($"! tentacle {t.Handle:X8} doesn't hang from an animated rig (the game drops it)");
+        foreach (ZoneObject troop in zone.Objects.Where(o => SpecialTroopKind(o) != null && !inRounds.Contains(o.Handle)))
+            said.Add($"{SpecialTroopKind(troop)} {troop.Handle:X8} is in no {(setup.IsDefend ? "round" : "area")}: it never comes alive");
+
+        // Enemies' ways about.
+        bool hasNav = navNearest(Vector3.Zero) != null;
+        if (!hasNav) said.Add("! the level has no nav mesh: enemies can't find their way (make one with the NavMesh tool, N)");
+        int spawns = zone.Objects.Count(o => o.ClassHash == SquadSpawnClass);
+        if (spawns < 16) said.Add($"only {spawns} enemy spawn point(s) (the game's maps: 66 to 136): Add enemy spawn points");
+        if (!zone.Objects.Any(o => o.ClassHash == LeapNodeClass)) said.Add("no leap nodes: creepers can't jump onto walls (Add leap nodes on buildings)");
+        if (hasNav)
+        {
+            int off = 0;
+            var offNames = new List<string>();
+            foreach (ZoneObject o in zone.Objects.Where(o => o.ClassHash == NavpointClass || o.ClassHash == SquadSpawnClass || o.ClassHash == PlayerStartClass))
+                if (navNearest(o.Placement.Position) is { } near && near.Distance > 3)
+                {
+                    off++;
+                    if (offNames.Count < 6) offNames.Add($"{o.Handle:X8} ({near.Distance:0} m)");
+                }
+            if (off > 0) said.Add($"{off} navpoint(s), spawn point(s) or player start(s) off the nav mesh: {string.Join(", ", offNames)}{(off > offNames.Count ? ", ..." : "")}");
+        }
+
+        // Weapon spawns.
+        foreach (ZoneObject spawn in zone.Objects.Where(IsWeaponSpawn))
+        {
+            List<ZoneObject> weapons = WeaponsOf(zone, spawn);
+            if (weapons.Count == 0) said.Add($"weapon spawn {spawn.Handle:X8} has no weapons");
+            foreach (ZoneObject w in weapons)
+                if (weaponNames != null && w.Property("weapon_type")?.Text is { } type && !weaponNames.Contains(type))
+                    said.Add($"! weapon spawn {spawn.Handle:X8}: {type} has no multiplayer tier (weapons.xtbl mp_tier)");
+        }
+        return said;
     }
 
     /// <summary>A line about a zone object for people: its class's short name and handle, and its model or name if it has one.</summary>

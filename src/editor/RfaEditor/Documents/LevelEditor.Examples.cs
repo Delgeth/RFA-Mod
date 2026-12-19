@@ -56,13 +56,13 @@ public partial class LevelEditor
         return name.Length == 0 ? className : char.ToUpperInvariant(name[0]) + name[1..];
     }
 
-    /// <summary>Adds a copy of one of the game's objects (see the top of this file) at a place, and picks it.</summary>
-    void AddExample(ObjectExample example, Vector3 at)
+    /// <summary>Adds a copy of one of the game's objects (see the top of this file) at a place, and picks it. Returns the copies (null if none were made).</summary>
+    IReadOnlyList<ZoneObject>? AddExample(ObjectExample example, Vector3 at)
     {
         if (!context.Assets.IndexReady)
         {
             context.Log("The editor is still reading the game's files (to find handles the zone's other files use). Try again in a few seconds.");
-            return;
+            return null;
         }
         ChunkPlacement place = example.Place;
         ZoneFile from;
@@ -76,14 +76,14 @@ public partial class LevelEditor
         catch (Exception ex) when (ex is InvalidDataException or IOException)
         {
             context.Log($"Add: {example.Class} ({example.Label}) couldn't be read from {place.Zone}: {ex.Message}");
-            return;
+            return null;
         }
         // The whole set: from the topmost object it hangs from.
         ZoneObject top = original;
         var byHandle = from.Objects.GroupBy(o => o.Handle).ToDictionary(g => g.Key, g => g.First());
         for (int guard = 0; guard < 64 && top.Parent != ZoneObject.None && byHandle.TryGetValue(top.Parent, out ZoneObject? parent); guard++) top = parent;
         IReadOnlyList<ZoneObject> group = from.WithAttached(top);
-        if (!CanPlaceAt(at, $"A copy of {example.Class}")) return;
+        if (!CanPlaceAt(at, $"A copy of {example.Class}")) return null;
         CommitEdit();
         IReadOnlyList<ZoneObject> copies;
         try
@@ -93,7 +93,7 @@ public partial class LevelEditor
         catch (InvalidOperationException ex)
         {
             MessageBox.Show($"Couldn't add a copy of {example.Class}: {ex.Message}.", "Level editor", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
+            return null;
         }
         int renamed = RenameHandles(copies, group.Select(o => o.Handle).Zip(copies.Select(c => c.Handle)).ToDictionary(p => p.First, p => p.Second));
         foreach (ZoneObject copy in copies) scene?.Add(copy);
@@ -112,6 +112,7 @@ public partial class LevelEditor
                     (copies.Count > 1 ? $" with the {copies.Count - 1} object(s) of its set ({string.Join(", ", copies.Where(c => c != picked).GroupBy(c => names.Class(c.ClassHash)).Select(g => $"{g.Count()} {g.Key}"))})" : "") +
                     $", where the view points; {renamed} handle(s) in their links and data changed to the copies'." +
                     (needs.Count > 0 ? $" Brought in on saving: {string.Join(", ", needs)}." : ""));
+        return copies;
     }
 
     /// <summary>

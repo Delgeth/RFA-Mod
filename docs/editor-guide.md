@@ -512,6 +512,15 @@ has the brush's choices while you sculpt.
   copy is a whole breakable object, as the game's own are: copying a loose piece (the tank of an
   explosive tanker) copies the part it hangs from too (the tanker's base), with everything
   attached. Its model is already in the zone, so the game can show it.
+- **Copy and paste between levels.** **Copy** (Ctrl+C) keeps the picked objects, each as a whole
+  object, as Duplicate copies it.
+  - **Paste** (Ctrl+V) puts them into the level open now (or the same one) where the middle of the
+    view points. **Paste in place** (Ctrl+Alt+V) puts them where they were; in the same level, it
+    puts them beside the originals.
+  - The copies get new handles. The handles they name of each other (links, a rig's children, a
+    script's objects) become the copies'.
+  - Models the level hasn't got (a building from another level) are brought in when you save.
+  - The log says if a pasted script names objects that weren't copied.
 - **Delete** (Del) removes the picked object with the objects attached to it (a building's lights).
   It's refused, saying why, while something else names one of them (another object's links, such
   as navpoints linked in a path, or an object in a mission layer).
@@ -548,15 +557,38 @@ pre-game lines. The builder changes it:
   - Defend: each objective has the building it defends (**Use picked building**: an `rfg_mover`)
     and how far that building can be repaired.
 - **Special enemies.** These are monoliths and tentacles that an area or round brings alive.
-  1. Place them with **+**, under FROM THE GAME'S LEVELS (the monolith animated rigs, the tentacle items).
-  2. Pick one, then use **Add picked**.
+  - **Add monolith here** (small, medium or large) or **Add tentacle here** copies the game's own set
+    where the view points and puts it in the area or round picked.
+  - Or place them with **+**, under FROM THE GAME'S LEVELS (the monolith animated rigs, the tentacle
+    items), pick one, then use **Add picked**.
+  - The game takes at most 32 tentacles.
+- **Survive: this area's banner.** Text shown while that area is the objective. Empty uses line 1.
 - **The match:**
   - the waves to win (the game's maps: 30);
   - endless enemies while a wave is on;
   - the announcer's line as the first round begins;
   - the music;
   - the pre-game screen's three lines (the first is also the banner during a Survive wave);
-  - the lobby description.
+  - the lobby description;
+  - the order of the areas or rounds: as the game's maps (Survive at random, Defend one after
+    another), one after another, or at random;
+  - Defend only: the seconds to repair the last building, and the low-health warning (below what
+    percent, and how often it repeats).
+- **Enemy spawn points and leap nodes.**
+  - **Add enemy spawn points** puts a ring of spawn points (how many, and how far out) round the
+    middle of the objectives, on the ground and on the nav mesh. They are set up as the game's maps'
+    are: the waves choose which enemies come.
+  - **Add leap nodes on buildings** puts wall leap nodes, where creepers jump to and climb, on every
+    building that has none. They follow the buildings' boxes, so check them in the view.
+- **Weapon spawns.** Weapons players find, a tier at a time as the waves go on. No map of the game's
+  has one, so they are untested.
+  1. **New weapon spawn here** adds the marker.
+  2. Choose a weapon and use **Add weapon**. Each weapon of one spawn must have a different tier
+     (`weapons.xtbl` `mp_tier`).
+- **Checks** lists what would break the level (lines with **!**) and advice: missing markers, starts
+  or buildings, tentacles off a rig, special enemies in no round, no nav mesh, too few spawn points,
+  things off the nav mesh, weapon spawns without weapons. Build runs the checks too and writes them
+  to the log.
 - **Build** puts the setup into the level and saves it:
   - the "Gameplay" script (made from the game's own map's script);
   - the markers;

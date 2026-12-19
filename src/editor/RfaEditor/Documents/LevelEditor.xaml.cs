@@ -293,6 +293,10 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         else if (drag == Drag.Look) { }                             // flying: the keys move the camera
         else if (control && shift && e.Key == Key.C) CopyProperties();
         else if (control && shift && e.Key == Key.V) PasteProperties();
+        else if (control && e.Key == Key.System && e.SystemKey == Key.V) PasteObjects(inPlace: true);  // Ctrl+Alt+V (with Alt the key comes as System)
+        else if (control && Keyboard.Modifiers.HasFlag(ModifierKeys.Alt) && e.Key == Key.V) PasteObjects(inPlace: true);
+        else if (control && e.Key == Key.C) CopyObjects();
+        else if (control && e.Key == Key.V) PasteObjects(inPlace: false);
         else if (control && e.Key == Key.D) { if (!MissionPlaceKey(duplicate: true)) DuplicateSelected(); }
         else if (e.Key == Key.Delete) { if (!MissionPlaceKey(duplicate: false)) DeleteSelected(); }
         else if (e.Key == Key.Q) SetTool(LevelTool.Select);
@@ -387,6 +391,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
         RelatedFile? elsewhere = selected != null ? relatedOf.GetValueOrDefault(selected) : null;
         DuplicateButton.IsEnabled = DeleteButton.IsEnabled = selected != null && elsewhere == null;
         UpdatePasteButton();
+        UpdateCopyButtons();
         ShowInGameButton.IsEnabled = selected != null;
         ElsewhereNote.Visibility = elsewhere != null ? Visibility.Visible : Visibility.Collapsed;
         TransformHost.IsEnabled = PropertyPanel.IsEnabled = elsewhere == null && (selected == null || !IsLocked(selected));  // another file's objects are changed in its own tab; a locked one isn't changed
