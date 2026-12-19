@@ -76,9 +76,14 @@ static class InfestationGame
         {
             ("resource_reservation", InfestationSetup.SpawnResources),
             ("is_defend_objective", setup.IsDefend ? "True" : "False"),
-            ("IgnoreTentacles", setup.IsDefend || tentacles ? "False" : "True"),
+            ("IgnoreTentacles", setup.IsDefend || tentacles || setup.TentaclesFromWave > 0 ? "False" : "True"),
             ("Music_Mode_Name", setup.Music),
             ("Description", tags.Description),
+            // (read by RFA-Mod's loader, not the game: see InfestationSetup.TentaclesFromWave)
+            ("RFA_Tentacles_From_Wave", setup.TentaclesFromWave.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            ("RFA_Tentacles_Per_Group", setup.TentaclesPerGroup.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            ("RFA_Monoliths_From_Wave", setup.MonolithsFromWave.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            ("RFA_Monoliths_Per_Group", setup.MonolithsPerGroup.ToString(System.Globalization.CultureInfo.InvariantCulture)),
         };
         var missing = new List<string>();
         foreach (var (tag, text) in changes)

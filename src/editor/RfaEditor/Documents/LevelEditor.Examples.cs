@@ -2,6 +2,8 @@ using System.IO;
 using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using RfaFormats;
 using RfaFormats.Zones;
 
@@ -54,6 +56,53 @@ public partial class LevelEditor
         string name = className.StartsWith("object_", StringComparison.OrdinalIgnoreCase) ? className[7..] : className;
         name = name.Replace('_', ' ');
         return name.Length == 0 ? className : char.ToUpperInvariant(name[0]) + name[1..];
+    }
+
+    readonly Dictionary<ChunkPlacement, Model3DGroup> examplePreviews = [];
+
+    /// <summary>
+    /// What a copy of one of the game's sets looks like (a monolith's stump and rocks, a tentacle's rig and tentacle): the
+    /// models of the set's objects (see <see cref="AddExample"/>), each where it is from the example object, as one model
+    /// for the Assets panel's preview; null if none of them has a model (or the models aren't read yet: asked again).
+    /// </summary>
+    Model3DGroup? ExamplePreview(ObjectExample example)
+    {
+        if (examplePreviews.TryGetValue(example.Place, out Model3DGroup? known)) return known;
+        ChunkPlacement place = example.Place;
+        try
+        {
+            Packfile pack = place.Container == null ? Workspace.Archive(place.Archive) : Workspace.Container(place.Archive, place.Container);
+            ZoneFile from = ZoneFile.Read(pack.Read(pack.Find(place.Zone) ?? throw new InvalidDataException($"{place.Zone} isn't there any more")));
+            ZoneObject original = from.Objects.FirstOrDefault(o => o.Handle == place.Handle) ?? throw new InvalidDataException("no object");
+            ZoneObject top = original;
+            var byHandle = from.Objects.GroupBy(o => o.Handle).ToDictionary(g => g.Key, g => g.First());
+            for (int guard = 0; guard < 64 && top.Parent != ZoneObject.None && byHandle.TryGetValue(top.Parent, out ZoneObject? parent); guard++) top = parent;
+            ObjectModels models = previewModels ??= new ObjectModels(context.Assets, names, file => context.Assets.Model(file, archive, container));
+            Vector3 origin = original.Placement.Position;
+            var model = new Model3DGroup();
+            foreach (ZoneObject obj in from.WithAttached(top))
+            {
+                if (models.Of(obj) is not { } parts) continue;
+                (Vector3 position, Matrix4x4 rotation) = obj.Placement;
+                var placedObject = new Model3DGroup { Transform = new MatrixTransform3D(LevelScene.ViewMatrix(position - origin, rotation)) };
+                foreach (ObjectPart part in parts)
+                {
+                    if (ModelParts(part.File, place.Archive, place.Container, uid: part.Uid) is not { } geometry) continue;
+                    var placedPart = part.Placement.IsIdentity ? placedObject : new Model3DGroup { Transform = new MatrixTransform3D(LevelScene.ViewMatrix(part.Placement)) };
+                    foreach ((MeshGeometry3D mesh, Material material) in geometry)
+                        placedPart.Children.Add(new GeometryModel3D(mesh, material) { BackMaterial = material });
+                    if (placedPart != placedObject) placedObject.Children.Add(placedPart);
+                }
+                if (placedObject.Children.Count > 0) model.Children.Add(placedObject);
+            }
+            if (model.Children.Count == 0) return null;
+            model.Freeze();
+            return examplePreviews[example.Place] = model;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Adds a copy of one of the game's objects (see the top of this file) at a place, and picks it. Returns the copies (null if none were made).</summary>
@@ -122,9 +171,29 @@ public partial class LevelEditor
     static int RenameHandles(IEnumerable<ZoneObject> copies, Dictionary<uint, uint> map)
     {
         int changed = 0;
+        uint scriptHash = NameHashes.PropertyHash("logic_handler_buffer");
         foreach (ZoneObject copy in copies)
             foreach (ZoneProperty property in copy.Properties.ToList())
             {
+                // A handler's script: its owner and every value naming an object (call arguments, variables, arrays),
+                // read as a script, as they aren't all at 4-byte boundaries (a monolith's script named its rock rig
+                // and effects 1 to 3 bytes off, so the copy's still named the original's and the monolith never rose:
+                // "Logic object refers to object that does not exist"). Each one's object number is the copy's no
+                // longer: -1, so the game doesn't take it as replaced ("refers to object that has been replaced").
+                if (property.NameHash == scriptHash && LogicScript.Read(property.Value) is { } script)
+                {
+                    int before = changed;
+                    if (map.TryGetValue(script.Owner, out uint owner)) { script.Owner = owner; changed++; }
+                    foreach (LogicValue v in script.Variables.Concat(script.ReferringValues()))
+                    {
+                        if (!v.NamesObject || v.Player || v.Owner || !map.TryGetValue(v.Handle, out uint to)) continue;
+                        v.Handle = to;
+                        v.HandleNumber = -1;
+                        changed++;
+                    }
+                    if (changed > before) property.SetValue(script.Write());
+                    continue;
+                }
                 if (!(property.Type == ZoneProperty.ListType || property.Type == ZoneProperty.ValueType && property.Size == 4)) continue;
                 byte[] value = property.Value;
                 bool any = false;

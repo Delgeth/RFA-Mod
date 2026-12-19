@@ -39,6 +39,12 @@ interface IInfestationLevel
     IReadOnlyList<ZoneObject>? InfestationAddFromGame(string rigName, Vector3 at);
     /// <summary>Takes objects out of the zone (and the view).</summary>
     void InfestationRemove(IReadOnlyList<ZoneObject> objects);
+    /// <summary>An object's model's triangles where the zone puts it, in the game's space (empty: no model drawn).</summary>
+    IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)> InfestationTriangles(ZoneObject obj);
+    /// <summary>The ground's (or level geometry's) height at x, z, or null.</summary>
+    float? InfestationGroundAt(float x, float z);
+    /// <summary>Makes the nav mesh again over the ground, round the chunks standing on it; what happened, for the builder to say.</summary>
+    string InfestationNavMeshRoundChunks();
 }
 
 /// <summary>
@@ -89,6 +95,7 @@ sealed class InfestationBuilder : Window
     readonly ListBox spawnWeapons = new() { Height = 80 };
     readonly ComboBox weaponChoice = new() { Width = 230, Margin = new Thickness(0, 0, 6, 4) };
     readonly ListBox checks = new() { Height = 120 };
+    readonly TextBox tentaclesFrom = new() { Width = 40 }, tentaclesPer = new() { Width = 40 }, monolithsFrom = new() { Width = 40 }, monolithsPer = new() { Width = 40 };
     List<(string Name, int Tier)> tieredWeapons = [];
     bool filling;
 
@@ -181,12 +188,12 @@ sealed class InfestationBuilder : Window
         right.Children.Add(objectives);
         objectives.SelectionChanged += (_, _) => { if (!filling) FillObjective(); };
         objectiveButtons.Children.Add(MakeRow(
-            MakeButton("New marker here", (_, _) => NewMarker(), "A new objective marker where the middle of the view points, with four player starts round it"),
+            MakeButton("New marker here", (_, _) => NewMarker(), "A new objective marker where the middle of the view points, with four player starts round it. Defend: pick a building first and the marker goes on it (the starts stay where the view points)"),
             MakeButton("Use picked marker", (_, _) => UsePickedMarker(), "The objective marker picked in the view or the outliner"),
             MakeButton("Remove", (_, _) => RemoveObjective(), "Take the objective out of this area or round (the marker stays in the level)"),
             MakeButton("Show", (_, _) => ShowObjective(), "Pick the objective's marker in the view")));
         var repairRow = MakeRow(
-            MakeButton("Use picked building", (_, _) => UsePickedBuilding(), "Defend: the building (an rfg_mover with a model) picked in the view, to keep standing"),
+            MakeButton("Use picked building", (_, _) => UsePickedBuilding(), "Defend: the building (an rfg_mover with a model) picked in the view, to keep standing. Its marker goes on it, as the game's maps have theirs."),
             MakeButton("Add 4 player starts", (_, _) => AddStarts(), "Four player starts round the objective's marker (players start, and come back, at the objective's)"),
             new TextBlock { Text = "Repair up to %", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) },
             repair);
@@ -245,6 +252,18 @@ sealed class InfestationBuilder : Window
             new TextBlock { Text = " / ", VerticalAlignment = VerticalAlignment.Center }, lowHealthRepeat,
             new TextBlock { Text = "(25 / 30)", Opacity = 0.7, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center }));
         page.Children.Add(defendTuning);
+        TextBlock Caption(string text, double width = 0) => new() { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), Width = width > 0 ? width : double.NaN };
+        page.Children.Add(MakeRow(Caption("Tentacles wake from wave", 190), tentaclesFrom, Caption("  each enemy group letting"), tentaclesPer, Caption("  more wake")));
+        page.Children.Add(MakeRow(Caption("Monoliths wake from wave", 190), monolithsFrom, Caption("  each enemy group letting"), monolithsPer, Caption("  more wake")));
+        page.Children.Add(new TextBlock
+        {
+            Text = "The special enemies of the area or round on wake only as the waves let them. The game's waves: tentacles from wave 11, monoliths from 21 (0: as the game's).",
+            Opacity = 0.7, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4),
+        });
+        NumberBox(tentaclesFrom, () => setup.TentaclesFromWave, v => setup.TentaclesFromWave = (int)v, 0, 99);
+        NumberBox(tentaclesPer, () => setup.TentaclesPerGroup, v => setup.TentaclesPerGroup = (int)v, 0, 16);
+        NumberBox(monolithsFrom, () => setup.MonolithsFromWave, v => setup.MonolithsFromWave = (int)v, 0, 99);
+        NumberBox(monolithsPer, () => setup.MonolithsPerGroup, v => setup.MonolithsPerGroup = (int)v, 0, 16);
         NumberBox(heroSeconds, () => setup.HeroSeconds, v => setup.HeroSeconds = v, 1, 120);
         NumberBox(lowHealth, () => setup.LowHealthPercent, v => setup.LowHealthPercent = v, 1, 99);
         NumberBox(lowHealthRepeat, () => setup.LowHealthRepeatSeconds, v => setup.LowHealthRepeatSeconds = v, 5, 600);
@@ -271,8 +290,13 @@ sealed class InfestationBuilder : Window
             new TextBlock { Text = "m round the objectives", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 8, 0) },
             MakeButton("Add enemy spawn points", (_, _) => AddSpawnRing(),
                 "Enemy spawn points (as the game's maps': Creeper, Immediate Attack; the waves choose who comes) on a ring round the middle of the objectives, on the ground and the nav mesh")));
-        page.Children.Add(MakeRow(MakeButton("Add leap nodes on buildings", (_, _) => AddLeapNodes(),
-            "Leap nodes (where creepers jump to and climb) on the walls of every building of the level that has none: about every 4 m across and 3 m up. Check them in the view.")));
+        page.Children.Add(MakeRow(
+            MakeButton("Put leap nodes on buildings", (_, _) => AddLeapNodes(),
+                "Leap nodes (where creepers jump to and climb) on the walls of every building of the level, found on its model: about every 4 m across and 3 m up. " +
+                "The leap nodes buildings have already are taken out first. Check them in the view."),
+            MakeButton("Make nav mesh round and into buildings", (_, _) => Say(level.InfestationNavMeshRoundChunks()),
+                "The nav mesh (where enemies find their way) made again over the ground and the buildings and props standing on it: round their walls, " +
+                "in through their doors, over their floors and on their roofs (each floor with 1.9 m clear over it). Saving writes it.")));
 
         page.Children.Add(Heading("Weapon spawns (weapons players find, a tier at a time as the waves go on; no map of the game's has one, so untested)"));
         var weaponsGrid = new Grid();
@@ -386,6 +410,10 @@ sealed class InfestationBuilder : Window
         line3.Text = setup.Line3;
         description.Text = setup.Description;
         order.SelectedIndex = (int)setup.Order;
+        tentaclesFrom.Text = setup.TentaclesFromWave.ToString(CultureInfo.InvariantCulture);
+        tentaclesPer.Text = setup.TentaclesPerGroup.ToString(CultureInfo.InvariantCulture);
+        monolithsFrom.Text = setup.MonolithsFromWave.ToString(CultureInfo.InvariantCulture);
+        monolithsPer.Text = setup.MonolithsPerGroup.ToString(CultureInfo.InvariantCulture);
         heroSeconds.Text = setup.HeroSeconds.ToString("0.##", CultureInfo.InvariantCulture);
         lowHealth.Text = setup.LowHealthPercent.ToString("0.##", CultureInfo.InvariantCulture);
         lowHealthRepeat.Text = setup.LowHealthRepeatSeconds.ToString("0.##", CultureInfo.InvariantCulture);
@@ -587,11 +615,21 @@ sealed class InfestationBuilder : Window
             Say("The level has no marker to copy: add a multi_object_marker with + first (marker_type \"Infestation objective\"), then Use picked marker.");
             return;
         }
+        // Defend, with a building picked: the marker goes on it, and the building is its objective's.
+        ZoneObject? building = setup.IsDefend && level.InfestationPicked is { } picked && InfestationZones.IsBuilding(picked) ? picked : null;
+        if (building != null) Stick(marker, building);
         level.InfestationZoneChanged(added);
         level.InfestationPick(marker);
         Say($"A new objective marker ({marker.Handle:X8}) at {Where(marker.Placement.Position)}" +
             (added.Count > 1 ? $", with {added.Count - 1} player starts round it." : " (the level has no player start to copy for it)."));
         AddObjective(marker.Handle);
+        if (building != null && Round?.Objectives.LastOrDefault(x => x.Marker == marker.Handle) is { } objective)
+        {
+            objective.Building = building.Handle;
+            Changed();
+            FillRound();
+            Say($"A new objective marker ({marker.Handle:X8}) on the building {building.Handle:X8}, its player starts where the view points.");
+        }
     }
 
     void UsePickedMarker()
@@ -627,8 +665,24 @@ sealed class InfestationBuilder : Window
             return;
         }
         o.Building = picked.Handle;
+        StickMarker(o, picked);
         Changed();
         FillRound();
+    }
+
+    /// <summary>Puts a marker in its building, on the floor: by the building's model and the ground (see InfestationZones.MarkerPlaceIn).</summary>
+    bool Stick(ZoneObject marker, ZoneObject building) =>
+        InfestationZones.StickToBuilding(marker, building, level.InfestationTriangles(building), level.InfestationGroundAt);
+
+    /// <summary>Defend: puts the objective's marker on its building, where the game's maps have theirs (its player starts stay).</summary>
+    void StickMarker(InfestationObjective o, ZoneObject building)
+    {
+        if (Find(o.Marker) is not { } marker) return;
+        if (Stick(marker, building))
+        {
+            level.InfestationZoneChanged([marker]);
+            Say($"The marker {marker.Handle:X8} is now on the building {building.Handle:X8} (in its middle, a metre above its floor), where the objective's icon shows.");
+        }
     }
 
     void AddStarts()
@@ -722,13 +776,15 @@ sealed class InfestationBuilder : Window
         ZoneFile zone = level.InfestationZone;
         var buildings = zone.Objects.Where(InfestationZones.IsBuilding).ToList();
         if (buildings.Count == 0) { Say("The level has no buildings (rfg_movers with a model) to put leap nodes on."); return; }
+        List<ZoneObject> old = InfestationZones.LeapNodesOnBuildings(zone);
+        if (old.Count > 0) level.InfestationRemove(old);
         List<ZoneObject> made;
-        try { made = InfestationZones.AddLeapNodes(zone, buildings, 800, level.InfestationTakenHandles()); }
+        try { made = InfestationZones.AddLeapNodes(zone, buildings, 800, level.InfestationTakenHandles(), level.InfestationTriangles); }
         catch (InvalidOperationException ex) { Say("Leap nodes couldn't be added: " + ex.Message); return; }
         level.InfestationZoneChanged(made);
         Say(made.Count == 0
-            ? "No leap nodes added: every building has some already, or is lower than 3 m."
-            : $"{made.Count} leap nodes on the walls of {made.Select(n => n.Parent).Distinct().Count()} building(s). They follow the buildings' boxes: check them in the view.");
+            ? $"No leap nodes added{(old.Count > 0 ? $" ({old.Count} old ones taken out)" : "")}: no building has walls 3 m high drawn with its model (models not read yet? try again in a moment)."
+            : $"{made.Count} leap nodes on the walls of {made.Select(n => n.Parent).Distinct().Count()} building(s), on their models{(old.Count > 0 ? $" ({old.Count} old ones taken out)" : "")}. Check them in the view.");
     }
 
     // ---- Weapon spawns ----------------------------------------------------------------------------------------------------
@@ -854,9 +910,12 @@ sealed class InfestationBuilder : Window
         {
             ZoneFile zone = level.InfestationZone;
             byte[] script = InfestationGame.Script(workspace, setup, name);
-            log.AddRange(InfestationZones.Apply(zone, setup, script, level.InfestationTakenHandles()));
+            log.AddRange(InfestationZones.Apply(zone, setup, script, level.InfestationTakenHandles(), Stick));
             ZoneObject? handler = InfestationScript.GameplayHandler(zone);
-            level.InfestationZoneChanged(handler != null ? new List<ZoneObject> { handler } : new List<ZoneObject>());
+            // (the handler, and the Defend markers Apply put on their buildings: drawn again where they are now)
+            var redraw = setup.Rounds.SelectMany(r => r.Objectives).Select(o => Find(o.Marker)).OfType<ZoneObject>().ToList();
+            if (handler != null) redraw.Add(handler);
+            level.InfestationZoneChanged(redraw);
             if (!level.InfestationSave()) { Say("Not built: the level wasn't saved."); return; }
 
             // The persistent zone, into the level's archive itself.

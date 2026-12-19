@@ -67,15 +67,17 @@ public static class InfestationZones
     /// the Gameplay handler (made if the zone has none, attached to the first objective's marker). Returns what was done.
     /// <paramref name="taken"/>: handles the level's other files use.
     /// </summary>
-    public static List<string> Apply(ZoneFile zone, InfestationSetup setup, byte[] buffer, IEnumerable<uint> taken)
+    public static List<string> Apply(ZoneFile zone, InfestationSetup setup, byte[] buffer, IEnumerable<uint> taken,
+                                     Func<ZoneObject, ZoneObject, bool>? stick = null)
     {
+        stick ??= (marker, building) => StickToBuilding(marker, building);
         if (setup.Problem() is { } problem) throw new InvalidDataException(problem);
         var said = new List<string>();
         var byHandle = zone.Objects.GroupBy(o => o.Handle).ToDictionary(g => g.Key, g => g.First());
         ZoneObject Find(uint handle, string what) =>
             byHandle.TryGetValue(handle, out ZoneObject? o) ? o : throw new InvalidDataException($"{what} {handle:X8} isn't in the zone any more");
 
-        int repairs = 0, flagged = 0;
+        int repairs = 0, flagged = 0, stuck = 0;
         foreach (InfestationRound round in setup.Rounds)
         {
             foreach (InfestationObjective objective in round.Objectives)
@@ -86,6 +88,7 @@ public static class InfestationZones
                 if (!setup.IsDefend) continue;
                 ZoneObject building = Find(objective.Building, "the building");
                 if (building.ClassHash != RfgMoverClass) throw new InvalidDataException($"the building {building.Handle:X8} isn't an rfg_mover");
+                if (stick(marker, building)) stuck++;
                 byte[] cap = BitConverter.GetBytes(objective.RepairCap);
                 if (marker.Property("max_repair_pct") is { } have) { if (!have.Value.AsSpan().SequenceEqual(cap)) { have.SetValue(cap); repairs++; } }
                 else { marker.AddProperty(ZoneProperty.ValueType, NameHashes.PropertyHash("max_repair_pct"), cap); repairs++; }
@@ -96,6 +99,7 @@ public static class InfestationZones
         }
         if (flagged > 0) said.Add($"{flagged} objective marker(s) made persistent");
         if (repairs > 0) said.Add($"{repairs} repair limit(s) set");
+        if (stuck > 0) said.Add($"{stuck} objective marker(s) put on their buildings");
 
         ZoneObject owner = Find(setup.Rounds[0].Objectives[0].Marker, "the objective marker");
         ZoneObject? handler = InfestationScript.GameplayHandler(zone);
@@ -184,6 +188,56 @@ public static class InfestationZones
         zone.Insert(zone.Objects.Count, marker);
         marker.MoveTo(at);
         return marker;
+    }
+
+    /// <summary>
+    /// Where the game's Defend maps have an objective marker: in its building, in the middle across, a metre above the
+    /// floor (mp_inf01: str_ice_colonist_a's marker 0.1 m off its middle, 1.0 m above the ground; the objective's icon
+    /// and health meter are drawn there). The building's box is its model's (<paramref name="triangles"/>, where the zone
+    /// puts it) if known, else the zone's; the floor is the ground there (<paramref name="groundAt"/>: x, z -> height) if
+    /// that is higher than the model's bottom (a building's foundations go below the ground), else the bottom.
+    /// </summary>
+    public static Vector3 MarkerPlaceIn(ZoneObject building, IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)>? triangles = null,
+                                        Func<float, float, float?>? groundAt = null)
+    {
+        (Vector3 min, Vector3 max) = triangles is { Count: > 0 } ? BoxOf(triangles) : (building.BoundsMin, building.BoundsMax);
+        float x = (min.X + max.X) / 2, z = (min.Z + max.Z) / 2;
+        float floor = min.Y;
+        if (groundAt?.Invoke(x, z) is float ground && ground > floor && ground < max.Y) floor = ground;
+        return new Vector3(x, MathF.Min(floor + 1, max.Y), z);
+    }
+
+    /// <summary>The box round triangles.</summary>
+    public static (Vector3 Min, Vector3 Max) BoxOf(IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)> triangles)
+    {
+        var min = new Vector3(float.MaxValue);
+        var max = new Vector3(float.MinValue);
+        foreach (var (a, b, c) in triangles)
+        {
+            min = Vector3.Min(min, Vector3.Min(a, Vector3.Min(b, c)));
+            max = Vector3.Max(max, Vector3.Max(a, Vector3.Max(b, c)));
+        }
+        return (min, max);
+    }
+
+    /// <summary>Puts an objective marker where <see cref="MarkerPlaceIn"/> says for its building (its player starts stay where they are); false if it was there.</summary>
+    public static bool StickToBuilding(ZoneObject marker, ZoneObject building, IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)>? triangles = null,
+                                       Func<float, float, float?>? groundAt = null)
+    {
+        Vector3 place = MarkerPlaceIn(building, triangles, groundAt);
+        if (Vector3.Distance(place, marker.Placement.Position) < 0.05f) return false;
+        marker.MoveTo(place);
+        return true;
+    }
+
+    /// <summary>How far a marker is from its building's box (0: in it).</summary>
+    public static float DistanceToBox(Vector3 at, ZoneObject building)
+    {
+        Vector3 min = building.BoundsMin, max = building.BoundsMax;
+        var outside = new Vector3(MathF.Max(MathF.Max(min.X - at.X, 0), at.X - max.X),
+                                  MathF.Max(MathF.Max(min.Y - at.Y, 0), at.Y - max.Y),
+                                  MathF.Max(MathF.Max(min.Z - at.Z, 0), at.Z - max.Z));
+        return outside.Length();
     }
 
     /// <summary>
@@ -296,11 +350,15 @@ public static class InfestationZones
 
     /// <summary>
     /// Leap nodes on buildings' walls (object_leap_node "Wall", attached to the building, as the game's maps have them where
-    /// creepers jump to and climb): on each of the box's four sides, about every 4 m across and every 3 m up from 2 m, each
-    /// turned out from its side (its second row the side's outward normal, its third straight down). A building that has
-    /// leap nodes already, or is lower than 3 m, gets none. At most <paramref name="most"/> in all.
+    /// creepers jump to and climb), on the building's model itself: from each of the four sides of the model's box
+    /// (<paramref name="trianglesOf"/>: its triangles where the zone puts it), about every 4 m across and every 3 m up from
+    /// 2 m, a line is cast in towards the building; where it meets a wall of it (steeper than about 50°) a node goes 0.15 m
+    /// out from the wall, turned out from it (its second row the wall's outward direction, level; its third straight down).
+    /// Nodes closer than 2 m to another are left out. A building that has leap nodes already, has no model, or is lower
+    /// than 3 m, gets none. At most <paramref name="most"/> in all.
     /// </summary>
-    public static List<ZoneObject> AddLeapNodes(ZoneFile zone, IEnumerable<ZoneObject> buildings, int most, IEnumerable<uint> taken)
+    public static List<ZoneObject> AddLeapNodes(ZoneFile zone, IEnumerable<ZoneObject> buildings, int most, IEnumerable<uint> taken,
+                                                Func<ZoneObject, IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)>> trianglesOf)
     {
         var made = new List<ZoneObject>();
         var used = taken.ToHashSet();
@@ -308,8 +366,11 @@ public static class InfestationZones
         foreach (ZoneObject building in buildings)
         {
             if (withNodes.Contains(building.Handle)) continue;
-            Vector3 min = building.BoundsMin, max = building.BoundsMax;
+            IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)> triangles = trianglesOf(building);
+            if (triangles.Count == 0) continue;
+            (Vector3 min, Vector3 max) = BoxOf(triangles);
             if (max.Y - min.Y < 3) continue;
+            var placed = new List<Vector3>();
             var sides = new (Vector3 Normal, Vector3 Along, float Width, Vector3 Start)[]
             {
                 (Vector3.UnitX, Vector3.UnitZ, max.Z - min.Z, new Vector3(max.X, 0, min.Z)),
@@ -317,27 +378,75 @@ public static class InfestationZones
                 (Vector3.UnitZ, Vector3.UnitX, max.X - min.X, new Vector3(min.X, 0, max.Z)),
                 (-Vector3.UnitZ, Vector3.UnitX, max.X - min.X, new Vector3(min.X, 0, min.Z)),
             };
-            foreach (var (normal, along, width, start) in sides)
+            float depth = MathF.Max(max.X - min.X, max.Z - min.Z) + 4;
+            foreach (var (side, along, width, start) in sides)
             {
                 int across = Math.Max(1, (int)(width / 4));
                 for (int a = 0; a < across; a++)
                     for (float y = min.Y + 2; y <= max.Y - 1; y += 3)
                     {
                         if (made.Count >= most) return made;
-                        Vector3 at = start + along * (width * (a + 0.5f) / across) + normal * 0.1f;
-                        at.Y = y;
-                        // Rows as the game's: right = (n.z, 0, -n.x), the outward normal, then down.
-                        var right = new Vector3(normal.Z, 0, -normal.X);
+                        Vector3 from = start + along * (width * (a + 0.5f) / across) + side * 2;
+                        from.Y = y;
+                        if (FirstHit(triangles, from, -side, depth) is not { } hit) continue;
+                        Vector3 wall = new(hit.Normal.X, 0, hit.Normal.Z);
+                        if (wall.Length() < 0.75f) continue;  // (a floor or a roof, not a wall)
+                        wall = Vector3.Normalize(wall);
+                        Vector3 at = hit.Point + wall * 0.15f;
+                        if (placed.Any(p => Vector3.DistanceSquared(p, at) < 4)) continue;
+                        var right = new Vector3(wall.Z, 0, -wall.X);
                         ZoneObject node = zone.AddNew(LeapNodeClass,
-                            [Op(at, right, normal, -Vector3.UnitY), Text("leap_node_type", "Wall"), Flag("scripted_leap", false)],
+                            [Op(at, right, wall, -Vector3.UnitY), Text("leap_node_type", "Wall"), Flag("scripted_leap", false)],
                             at - new Vector3(0.5f), at + new Vector3(0.5f), used);
                         zone.Attach(node, building);
                         used.Add(node.Handle);
+                        placed.Add(at);
                         made.Add(node);
                     }
             }
         }
         return made;
+    }
+
+    /// <summary>The leap nodes attached to buildings (those <see cref="AddLeapNodes"/> makes; the game's maps' too).</summary>
+    public static List<ZoneObject> LeapNodesOnBuildings(ZoneFile zone)
+    {
+        var buildings = zone.Objects.Where(IsBuilding).Select(o => o.Handle).ToHashSet();
+        return zone.Objects.Where(o => o.ClassHash == LeapNodeClass && buildings.Contains(o.Parent)).ToList();
+    }
+
+    /// <summary>
+    /// The nearest triangle a line from <paramref name="from"/> along <paramref name="direction"/> (a unit vector) meets
+    /// within <paramref name="most"/> m: where, and the triangle's normal turned back towards the line's start.
+    /// </summary>
+    public static (Vector3 Point, Vector3 Normal)? FirstHit(IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)> triangles, Vector3 from, Vector3 direction, float most)
+    {
+        float best = most;
+        (Vector3 Point, Vector3 Normal)? hit = null;
+        foreach (var (a, b, c) in triangles)
+        {
+            // Moller-Trumbore, both faces.
+            Vector3 e1 = b - a, e2 = c - a;
+            Vector3 p = Vector3.Cross(direction, e2);
+            float det = Vector3.Dot(e1, p);
+            if (MathF.Abs(det) < 1e-8f) continue;
+            float inv = 1 / det;
+            Vector3 s = from - a;
+            float u = Vector3.Dot(s, p) * inv;
+            if (u < 0 || u > 1) continue;
+            Vector3 q = Vector3.Cross(s, e1);
+            float v = Vector3.Dot(direction, q) * inv;
+            if (v < 0 || u + v > 1) continue;
+            float t = Vector3.Dot(e2, q) * inv;
+            if (t <= 0 || t >= best) continue;
+            Vector3 normal = Vector3.Cross(e1, e2);
+            if (normal.LengthSquared() < 1e-12f) continue;
+            normal = Vector3.Normalize(normal);
+            if (Vector3.Dot(normal, direction) > 0) normal = -normal;
+            best = t;
+            hit = (from + direction * t, normal);
+        }
+        return hit;
     }
 
     static NewProperty Op(Vector3 at, Vector3 row0, Vector3 row1, Vector3 row2)
@@ -364,6 +473,21 @@ public static class InfestationZones
         if (setup.Problem() is { } problem) said.Add("! " + problem);
         string Which(int i) => setup.IsDefend ? $"round {i + 1}" : $"area {i + 1}";
 
+        // Scripts of monoliths and tentacles (and any other) naming objects the level hasn't: a copy made before the
+        // editor renamed every handle in a script still names the game's level's objects, and a monolith's never rises.
+        uint scriptHash = NameHashes.PropertyHash("logic_handler_buffer"), handlerClass = NameHashes.ClassHash("object_logic_handler");
+        foreach (ZoneObject handler in zone.Objects.Where(o => o.ClassHash == handlerClass))
+        {
+            if (handler.Property(scriptHash) is not { } buffer || LogicScript.Read(buffer.Value) is not { } script) continue;
+            var missing = script.Variables.Concat(script.ReferringValues())
+                .Where(v => v.NamesObject && !v.Player && !v.Owner && v.Handle != ZoneObject.None && !byHandle.ContainsKey(v.Handle))
+                .Select(v => v.Handle).Distinct().ToList();
+            if (missing.Count == 0) continue;
+            bool special = byHandle.TryGetValue(handler.Parent, out ZoneObject? owner) && owner.ClassHash == AnimRigClass;
+            said.Add($"{(special ? "! " : "")}the script {handler.Handle:X8}{(special ? " (a monolith's or tentacle's)" : "")} names {missing.Count} object(s) the level hasn't " +
+                     $"({string.Join(", ", missing.Take(4).Select(h => h.ToString("X8")))}){(special ? ": delete its set and add it again" : " (maybe in another zone)")}");
+        }
+
         // Objectives, their starts, their buildings.
         for (int i = 0; i < setup.Rounds.Count; i++)
             foreach (InfestationObjective o in setup.Rounds[i].Objectives)
@@ -377,6 +501,8 @@ public static class InfestationZones
                 {
                     if (!byHandle.TryGetValue(o.Building, out ZoneObject? building)) said.Add($"! {Which(i)}: its building {o.Building:X8} isn't in the level");
                     else if (!IsBuilding(building)) said.Add($"! {Which(i)}: {o.Building:X8} isn't a building that can be destroyed (an rfg_mover with a model)");
+                    else if (DistanceToBox(marker.Placement.Position, building) > 1)
+                        said.Add($"{Which(i)}: its marker {o.Marker:X8} is {DistanceToBox(marker.Placement.Position, building):0} m from its building {o.Building:X8} (Build puts it on the building)");
                 }
             }
         foreach (ZoneObject start in zone.Objects.Where(o => o.ClassHash == PlayerStartClass && (o.Flags & 1) != 0 && !byHandle.ContainsKey(o.Parent)))
@@ -397,7 +523,7 @@ public static class InfestationZones
         if (!hasNav) said.Add("! the level has no nav mesh: enemies can't find their way (make one with the NavMesh tool, N)");
         int spawns = zone.Objects.Count(o => o.ClassHash == SquadSpawnClass);
         if (spawns < 16) said.Add($"only {spawns} enemy spawn point(s) (the game's maps: 66 to 136): Add enemy spawn points");
-        if (!zone.Objects.Any(o => o.ClassHash == LeapNodeClass)) said.Add("no leap nodes: creepers can't jump onto walls (Add leap nodes on buildings)");
+        if (!zone.Objects.Any(o => o.ClassHash == LeapNodeClass)) said.Add("no leap nodes: creepers can't jump onto walls (Put leap nodes on buildings)");
         if (hasNav)
         {
             int off = 0;

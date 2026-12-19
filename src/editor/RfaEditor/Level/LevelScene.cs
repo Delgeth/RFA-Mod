@@ -353,6 +353,34 @@ sealed class LevelScene
         return localBoxes[obj] = box;
     }
 
+    /// <summary>
+    /// The triangles of an object's models where the zone puts it now, in the game's space (Z the game's, not WPF's);
+    /// empty if it isn't drawn with a model. For leap nodes on a building's walls and a nav mesh round chunks.
+    /// </summary>
+    public List<(Vector3 A, Vector3 B, Vector3 C)> Triangles(ZoneObject obj)
+    {
+        var list = new List<(Vector3 A, Vector3 B, Vector3 C)>();
+        if (!drawnWithModel.Contains(obj) || !pieceOf.TryGetValue(obj, out Model3DGroup? piece)) return list;
+        foreach ((GeometryModel3D geometry, Matrix3D placement) in Placed(piece, Matrix3D.Identity))
+        {
+            if (geometry.Geometry is not MeshGeometry3D mesh) continue;
+            Point3DCollection positions = mesh.Positions;
+            Int32Collection indices = mesh.TriangleIndices;
+            Vector3 At(int i)
+            {
+                Point3D p = placement.Transform(positions[i]);
+                return new Vector3((float)p.X, (float)p.Y, (float)-p.Z);
+            }
+            int count = indices.Count > 0 ? indices.Count : positions.Count;
+            for (int t = 0; t + 2 < count; t += 3)
+            {
+                int a = indices.Count > 0 ? indices[t] : t, b = indices.Count > 0 ? indices[t + 1] : t + 1, c = indices.Count > 0 ? indices[t + 2] : t + 2;
+                if (a < positions.Count && b < positions.Count && c < positions.Count) list.Add((At(a), At(b), At(c)));
+            }
+        }
+        return list;
+    }
+
     /// <summary>A placement in the game's space (rotation rows: right, up, forward) as a WPF transform, Z flipped.</summary>
     public static Matrix3D ViewMatrix(Vector3 p, Matrix4x4 r) => new(
         r.M11, r.M12, -r.M13, 0,

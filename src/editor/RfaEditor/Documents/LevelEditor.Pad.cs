@@ -573,7 +573,13 @@ public partial class LevelEditor
             TerrainSculpt ground = sculpt;
             var centre = ground.Corner + new Vector2(ground.Width / 2);
             byte place = navMesh?.People?.Cells.FirstOrDefault()?.Place ?? (byte)0x88;
-            NavigationFile made = NavigationBuilder.FromGround((x, z) => ground.HeightAt(x, z), centre, ground.Width / 2 - 0.5f, ground.Corner, ground.Width, place);
+            // Round, into and onto the chunks standing on the ground (buildings, props): a layer of cells for each height
+            // one can stand at (the ground, a building's floors and roof: see ChunkSurfaces), none where a wall is.
+            ChunkSurfaces? chunks = ChunkSurfacesNow(ground.Corner, ground.Width, (x, z) => ground.HeightAt(x, z));
+            NavigationFile made = chunks == null
+                ? NavigationBuilder.FromGround((x, z) => ground.HeightAt(x, z), centre, ground.Width / 2 - 0.5f, ground.Corner, ground.Width, place)
+                : NavigationBuilder.FromGround((x, z) => ground.HeightAt(x, z), centre, ground.Width / 2 - 0.5f, ground.Corner, ground.Width, place,
+                                               floors: (x, z) => chunks.Floors(x, z, ground.HeightAt(x, z)), blockedAt: chunks.Blocked);
             navMesh = made with { Stamp = navMesh?.Stamp ?? 0 };
             navMeshBytes = navMesh.ToBytes();
             navLayer = ChosenNavMeshLayer == 0 ? navMesh.People : navMesh.Vehicles;
@@ -587,7 +593,7 @@ public partial class LevelEditor
 
             MarkUnsaved();
             context.Log($"NavMesh: made over the ground: {navMesh.People?.Cells.Length ?? 0} cells for people, {navMesh.Vehicles?.Cells.Length ?? 0} for vehicles " +
-                        "(too steep left out). Saving writes it.");
+                        $"(too steep left out{(chunks != null ? $"; round, into and onto the chunks standing on it: {chunks.FloorSquares} m² of their floors and roofs, {chunks.WallSquares} m² of walls" : "")}). Saving writes it.");
             return true;
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.IO.InvalidDataException)
@@ -595,6 +601,28 @@ public partial class LevelEditor
             context.Log($"NavMesh: couldn't be made over the ground: {ex.Message}.");
             return false;
         }
+    }
+
+    /// <summary>
+    /// What the chunks standing on the ground are made of (rfg_movers and general_movers drawn with their models, whose lowest
+    /// point is within 2 m of the ground under their middle: not a bridge's deck or a sign up a pole on its own), or null
+    /// if none is drawn with a model.
+    /// </summary>
+    ChunkSurfaces? ChunkSurfacesNow(Vector2 corner, float width, Func<float, float, float> groundAt)
+    {
+        if (scene == null) return null;
+        uint mover = NameHashes.ClassHash("rfg_mover"), generalMover = NameHashes.ClassHash("general_mover");
+        var standing = new List<IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)>>();
+        foreach (ZoneObject obj in zone.Objects)
+        {
+            if (obj.ClassHash != mover && obj.ClassHash != generalMover) continue;
+            List<(Vector3 A, Vector3 B, Vector3 C)> triangles = scene.Triangles(obj);
+            if (triangles.Count == 0) continue;
+            (Vector3 min, Vector3 max) = RfaFormats.Levels.InfestationZones.BoxOf(triangles);
+            if (min.Y > groundAt((min.X + max.X) / 2, (min.Z + max.Z) / 2) + 2) continue;
+            standing.Add(triangles);
+        }
+        return standing.Count == 0 ? null : new ChunkSurfaces(standing, corner, width);
     }
 
     /// <summary>Regenerates the MOPP trees and island numbering for the current navigation file (with Shift: the whole mesh made again over the ground).</summary>

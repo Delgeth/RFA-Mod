@@ -50,6 +50,19 @@ public sealed class InfestationSetup
     /// <summary>Defend: how often the low-health warning may come again (the game's maps: 30 s).</summary>
     public float LowHealthRepeatSeconds { get; set; } = 30;
 
+    /// <summary>
+    /// The special enemies (monoliths and tentacles placed in an area or round) wake only while a wave's enemy groups let
+    /// them: each group of mp_infestation_waves.xtbl adds its Tentacles and Monoliths to how many may wake (0xA2E990),
+    /// and the game's waves give tentacles from wave 11 and monoliths from wave 21 only (and none for tentacles on a map
+    /// with IgnoreTentacles). For this level each group of a wave from <see cref="TentaclesFromWave"/> lets
+    /// <see cref="TentaclesPerGroup"/> more tentacles wake (likewise monoliths), in the game's place (RFA-Mod's loader, by
+    /// the RFA_ tags of the level's mp_levels row). 0 for the "from wave": as the game's waves have it.
+    /// </summary>
+    public int TentaclesFromWave { get; set; } = 1;
+    public int TentaclesPerGroup { get; set; } = 1;
+    public int MonolithsFromWave { get; set; } = 1;
+    public int MonolithsPerGroup { get; set; } = 1;
+
     public static readonly string[] Announcers =
         ["", "mp_map_alpha", "mp_map_bravo", "mp_map_charlie", "mp_map_delta", "mp_map_echo", "mp_map_foxtrot", "mp_map_golf", "mp_map_hotel"];
     public static readonly string[] Musics = ["MP_Alpha", "MP_Bravo", "MP_Charlie", "MP_Delta", "MP_Echo", "MP_Foxtrot", "MP_Golf", "MP_Hotel"];
@@ -143,6 +156,8 @@ public sealed class InfestationSetup
         if (IsDefend && HeroSeconds is < 1 or > 120) return "the time to repair the last building is outside 1 to 120 s";
         if (IsDefend && LowHealthPercent is < 1 or > 99) return "the low-health warning is outside 1% to 99%";
         if (IsDefend && LowHealthRepeatSeconds is < 5 or > 600) return "the low-health warning's repeat is outside 5 to 600 s";
+        if (TentaclesFromWave is < 0 or > 99 || MonolithsFromWave is < 0 or > 99) return "a special enemies' first wave is outside 0 to 99";
+        if (TentaclesPerGroup is < 0 or > 16 || MonolithsPerGroup is < 0 or > 16) return "special enemies per group are outside 0 to 16";
         return null;
     }
 }

@@ -77,6 +77,27 @@ public partial class LevelEditor : IInfestationLevel
         MarkUnsaved();
     }
 
+    IReadOnlyList<(Vector3 A, Vector3 B, Vector3 C)> IInfestationLevel.InfestationTriangles(ZoneObject obj) =>
+        scene?.Triangles(obj) ?? new List<(Vector3 A, Vector3 B, Vector3 C)>();
+
+    float? IInfestationLevel.InfestationGroundAt(float x, float z)
+    {
+        // The surface below (the ground or level geometry, as drawn), else the ground's height.
+        double? surface = SurfaceBelow(x, z, 2000);
+        return surface is double y ? (float)y : GroundHeight(x, z);
+    }
+
+    string IInfestationLevel.InfestationNavMeshRoundChunks()
+    {
+        if (!EnsureNavMeshInternal()) return "The nav mesh couldn't be read (see the log).";
+        if (!BuildNavMeshFromGround()) return "The nav mesh couldn't be made (see the log).";
+        navLayer = ChosenNavMeshLayer == 0 ? navMesh?.People : navMesh?.Vehicles;
+        otherLayer = ChosenNavMeshLayer == 0 ? navMesh?.Vehicles : navMesh?.People;
+        navMeshBefore = navLayer?.ToBytes();
+        ShowNavMesh();
+        return $"Nav mesh made again round, into and onto the buildings and props: {navMesh?.People?.Cells.Length ?? 0} cells for people. Save the level (Build saves it) to write it; see it with the NavMesh tool (N).";
+    }
+
     (Vector3 Point, float Distance)? IInfestationLevel.InfestationNavNearest(Vector3 at) => ((IMissionLevel)this).MissionNavNearest(at);
 
     Vector3 IInfestationLevel.InfestationOnGround(Vector3 at)

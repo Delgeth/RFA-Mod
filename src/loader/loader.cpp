@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <deque>
 #include <fstream>
@@ -2284,6 +2286,301 @@ void InstallInfestationLevels() {
         rfa::Log("Infestation: its map list takes every row of mp_levels.xtbl (custom levels included)");
 }
 
+// Infestation's waves completed, games played and waves played, for each level. The game keeps them as profile stats
+// ("mp - games - waves completed level 01".."16", a bit a wave; "mp - games - total level NN"; "mp - games - total
+// waves played NN"), one set per row of mp_stats_level_tracking.xtbl (read into 0x26A31E0, 16 bytes a row: level,
+// games played stat, waves stat, total waves stat; count at 0x26A31E4). The stats are a fixed list in the game
+// (0x1327EF0, 0x122 of them) and all 16 sets are the stock maps', so a custom level had none. A level the table
+// doesn't have now keeps its own, in user_maps\infestation_waves.txt ("<level> <waves mask in hex> <games played>
+// <waves played>" a line; a line of only the first two is read as no games), through the game's ways to them:
+//   0x9FDCC0 (level) -> mask: the map select's and lobby's waves, the starting wave, the highest contiguous wave;
+//   0x9FB720 (level, wave) -> was it done before (the wave's salvage);
+//   0x9FB840 (level, wave): a wave passed. The game's own then runs as well: it finds no stat for the level (so no
+//      "Wave 10/20/30" achievements for custom levels), sets its highest completed and contiguous waves (the latter
+//      through 0x9FDCC0) and saves the profile;
+//   0x9FBD90 (): a game of the current level begins (once a match, 0x9FC630): its games played;
+//   0x9FB7B0 (): a wave of the current level is over (0xA2B000 case 4): its waves played.
+// The current level is [0x26A3094] (0x6A3650 reads it from 0x26A3090). A level is the game's record of its mp_levels
+// row (0x9F43C0), its Filename at +0 (0x40 characters). All five are cdecl with a 6-byte prologue
+// (push ebp / mov ebp,esp / sub esp,N). rfa_infestation_level_stats(filename) gives the map select (our
+// ui_mp_map_select.lua) any level's games and waves played: the stock maps' from their stats (0x554BB0).
+namespace infestation_waves {
+
+struct TrackedLevel { DWORD level, gamesStat, wavesStat, totalStat; };
+struct LevelStats { DWORD mask = 0, games = 0, waves = 0; };
+
+const TrackedLevel* TrackedRow(DWORD level) {
+    const auto* table = *reinterpret_cast<TrackedLevel* const*>(0x26A31E0);
+    const int count = *reinterpret_cast<const int*>(0x26A31E4);
+    for (int i = 0; table && i < count; ++i)
+        if (table[i].level == level) return &table[i];
+    return nullptr;
+}
+
+bool IsTracked(DWORD level) { return TrackedRow(level) != nullptr; }
+
+DWORD CurrentLevel() { return *reinterpret_cast<const DWORD*>(0x26A3094); }
+
+std::string Lowered(const char* text, size_t most) {
+    std::string key(text, strnlen(text, most));
+    for (char& c : key) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return key;
+}
+
+std::string NameOf(DWORD level) { return Lowered(reinterpret_cast<const char*>(level), 0x40); }
+
+std::map<std::string, LevelStats> g_levels;
+bool g_read = false;
+
+std::wstring FileOf() { return rfa::RootDir() + L"\\user_maps\\infestation_waves.txt"; }
+
+void Read() {
+    if (g_read) return;
+    g_read = true;
+    std::ifstream file(FileOf());
+    std::string line;
+    while (std::getline(file, line)) {
+        char name[0x41] = {};
+        unsigned long mask = 0, games = 0, waves = 0;
+        const int got = sscanf(line.c_str(), "%64s %lx %lu %lu", name, &mask, &games, &waves);
+        if (got < 2) continue;
+        LevelStats& stats = g_levels[Lowered(name, 0x40)];
+        stats.mask = static_cast<DWORD>(mask);
+        if (got >= 3) stats.games = static_cast<DWORD>(games);
+        if (got >= 4) stats.waves = static_cast<DWORD>(waves);
+    }
+}
+
+void Write() {
+    const std::wstring path = FileOf(), temp = path + L".new";
+    {
+        std::ofstream file(temp, std::ios::trunc);
+        if (!file) { rfa::Log("Infestation: user_maps\\infestation_waves.txt couldn't be written"); return; }
+        for (const auto& [name, stats] : g_levels) {
+            char line[64];
+            snprintf(line, sizeof(line), " %08lX %lu %lu", static_cast<unsigned long>(stats.mask),
+                     static_cast<unsigned long>(stats.games), static_cast<unsigned long>(stats.waves));
+            file << name << line << '\n';
+        }
+    }
+    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        rfa::Log("Infestation: user_maps\\infestation_waves.txt couldn't be replaced (error %lu)", GetLastError());
+}
+
+LevelStats StatsOf(const std::string& name) {
+    Read();
+    const auto found = g_levels.find(name);
+    return found == g_levels.end() ? LevelStats{} : found->second;
+}
+
+DWORD MaskOf(DWORD level) { return StatsOf(NameOf(level)).mask; }
+
+using MaskFn = DWORD(__cdecl*)(DWORD level);
+using WasDoneFn = bool(__cdecl*)(DWORD level, char wave);
+using PassedFn = void(__cdecl*)(DWORD level, int wave);
+using CountFn = void(__cdecl*)();
+using StatFn = int(__cdecl*)(int stat);
+const auto StatValue = reinterpret_cast<StatFn>(0x554BB0);
+MaskFn g_mask = nullptr;
+WasDoneFn g_wasDone = nullptr;
+PassedFn g_passed = nullptr;
+CountFn g_gameBegun = nullptr;
+CountFn g_waveOver = nullptr;
+
+DWORD __cdecl Mask(DWORD level) {
+    if (level == 0 || IsTracked(level)) return g_mask(level);
+    return MaskOf(level);
+}
+
+bool __cdecl WasDone(DWORD level, char wave) {
+    if (level == 0 || IsTracked(level)) return g_wasDone(level, wave);
+    return wave >= 1 && wave <= 32 && (MaskOf(level) & (1u << (wave - 1))) != 0;
+}
+
+void __cdecl Passed(DWORD level, int wave) {
+    if (level != 0 && !IsTracked(level) && wave >= 1 && wave <= 32) {
+        Read();
+        LevelStats& stats = g_levels[NameOf(level)];
+        const DWORD before = stats.mask;
+        stats.mask |= 1u << (wave - 1);
+        if (stats.mask != before) {
+            Write();
+            rfa::Log("Infestation: %s, wave %d passed (kept in user_maps\\infestation_waves.txt)", NameOf(level).c_str(), wave);
+        }
+    }
+    g_passed(level, wave);
+}
+
+// After the game's own count: one more game or wave played for the current level, if it is a custom one.
+void CountForCurrent(bool game) {
+    const DWORD level = CurrentLevel();
+    if (level == 0 || IsTracked(level)) return;
+    Read();
+    LevelStats& stats = g_levels[NameOf(level)];
+    ++(game ? stats.games : stats.waves);
+    Write();
+}
+
+void __cdecl GameBegun() {
+    g_gameBegun();
+    CountForCurrent(true);
+}
+
+void __cdecl WaveOver() {
+    g_waveOver();
+    CountForCurrent(false);
+}
+
+}  // namespace infestation_waves
+
+// rfa_infestation_level_stats(filename) -> games played, waves played (0, 0 for a level never played or unknown).
+int __cdecl LuaInfestationLevelStats(lua_State* L) {
+    using namespace infestation_waves;
+    double games = 0, waves = 0;
+    if (const char* file = rfa::game::lua_tolstring(L, 1, nullptr)) {
+        const std::string name = Lowered(file, 0x40);
+        const auto* table = *reinterpret_cast<TrackedLevel* const*>(0x26A31E0);
+        const int count = *reinterpret_cast<const int*>(0x26A31E4);
+        bool stock = false;
+        for (int i = 0; table && i < count; ++i)
+            if (table[i].level && NameOf(table[i].level) == name) {
+                if (table[i].gamesStat != 0xFFFFFFFF) games = StatValue(static_cast<int>(table[i].gamesStat));
+                if (table[i].totalStat != 0xFFFFFFFF) waves = StatValue(static_cast<int>(table[i].totalStat));
+                stock = true;
+                break;
+            }
+        if (!stock) {
+            const LevelStats stats = StatsOf(name);
+            games = stats.games;
+            waves = stats.waves;
+        }
+    }
+    rfa::game::lua_pushnumber(L, games);
+    rfa::game::lua_pushnumber(L, waves);
+    return 2;
+}
+
+// When an Infestation level's special enemies wake. Placed monoliths and tentacles that the round's script has named
+// (sf_mp_infestation_add_special_troop: 0xA34310 tentacles, list 0x26A89BC; 0xA343C0 monoliths, list 0x26A89E8; both
+// registered as the mode starts, 0xA2A1A0) wake only while the counts at 0x26A84CC (tentacles) and 0x26A84D8
+// (monoliths) are above 0 (0xA2EDD0: 0xA2F400, 0xA2F780), and each enemy group of the wave adds to them as it begins
+// (0xA2E990: its Tentacles, +0x18, none on a map with IgnoreTentacles, 0xA28BA0; its Monoliths, +0x1C). The game's
+// waves (mp_infestation_waves.xtbl, shared by every map) give tentacles from wave 11 and monoliths from wave 21 only, so
+// a custom level's special enemies stayed asleep through its first ten waves. A level's mp_levels row can now say
+// otherwise (the Infestation builder writes these): RFA_Tentacles_From_Wave / RFA_Tentacles_Per_Group and
+// RFA_Monoliths_From_Wave / RFA_Monoliths_Per_Group: each group of a wave from that one adds that many in the game's
+// place (a "from" of 0: the game's). The wave is [[0x26A84B4]] (from 1), the level [0x26A3094] by its Filename.
+const std::string* MpLevelsTable();  // the mp_levels.xtbl the game read as it started (see TableCacheAddHook)
+
+namespace infestation_specials {
+
+struct Settings { int tentaclesFrom = 0, tentaclesPer = 0, monolithsFrom = 0, monolithsPer = 0; };
+std::map<std::string, Settings> g_settings;
+bool g_read = false;
+
+std::string TagText(const std::string& row, const char* tag) {
+    const std::string open = std::string("<") + tag + ">";
+    size_t at = row.find(open);
+    if (at == std::string::npos) return {};
+    at += open.size();
+    size_t end = row.find('<', at);
+    std::string text = row.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    while (!text.empty() && isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
+    while (!text.empty() && isspace(static_cast<unsigned char>(text.front()))) text.erase(text.begin());
+    return text;
+}
+
+int TagNumber(const std::string& row, const char* tag) {
+    const std::string text = TagText(row, tag);
+    return text.empty() ? 0 : atoi(text.c_str());
+}
+
+void Read() {
+    if (g_read) return;
+    const std::string* table = MpLevelsTable();
+    if (!table) return;  // (the game's own table: no custom levels in it)
+    g_read = true;
+    size_t at = 0;
+    while ((at = table->find("<mp_level_list>", at)) != std::string::npos) {
+        const size_t end = table->find("</mp_level_list>", at);
+        if (end == std::string::npos) break;
+        const std::string row = table->substr(at, end - at);
+        at = end;
+        if (row.find("<RFA_") == std::string::npos) continue;
+        const std::string name = infestation_waves::Lowered(TagText(row, "Filename").c_str(), 0x40);
+        if (name.empty()) continue;
+        Settings settings;
+        settings.tentaclesFrom = TagNumber(row, "RFA_Tentacles_From_Wave");
+        settings.tentaclesPer = TagNumber(row, "RFA_Tentacles_Per_Group");
+        settings.monolithsFrom = TagNumber(row, "RFA_Monoliths_From_Wave");
+        settings.monolithsPer = TagNumber(row, "RFA_Monoliths_Per_Group");
+        g_settings[name] = settings;
+    }
+    rfa::Log("Infestation: %u level(s) say when their special enemies wake", static_cast<unsigned>(g_settings.size()));
+}
+
+using GroupFn = void(__cdecl*)(DWORD group);
+GroupFn g_group = nullptr;
+
+void __cdecl GroupBegun(DWORD group) {
+    int& tentacles = *reinterpret_cast<int*>(0x26A84CC);
+    int& monoliths = *reinterpret_cast<int*>(0x26A84D8);
+    const int tentaclesBefore = tentacles, monolithsBefore = monoliths;
+    g_group(group);
+    const DWORD level = *reinterpret_cast<const DWORD*>(0x26A3094);
+    if (group == 0 || level == 0) return;
+    Read();
+    const auto found = g_settings.find(infestation_waves::NameOf(level));
+    if (found == g_settings.end()) return;
+    const int* wave = *reinterpret_cast<int* const*>(0x26A84B4);
+    const int number = wave ? *wave : 0;
+    const Settings& settings = found->second;
+    if (settings.tentaclesFrom > 0) tentacles = tentaclesBefore + (number >= settings.tentaclesFrom ? settings.tentaclesPer : 0);
+    if (settings.monolithsFrom > 0) monoliths = monolithsBefore + (number >= settings.monolithsFrom ? settings.monolithsPer : 0);
+    // Never more than can wake: the counts are also enemies still to come (0xA28890 adds them to the group's), so one
+    // that no named, sleeping monolith or tentacle can use (0x26A84DC, 0x26A84D0) kept the group from ending, and the
+    // wave never went on (seen on new_shit: one monolith, a monolith count of 1 left, no more enemies).
+    const int tentaclesAsleep = *reinterpret_cast<const int*>(0x26A84D0), monolithsAsleep = *reinterpret_cast<const int*>(0x26A84DC);
+    if (settings.tentaclesFrom > 0 && tentacles > tentaclesAsleep) tentacles = std::max(tentaclesAsleep, 0);
+    if (settings.monolithsFrom > 0 && monoliths > monolithsAsleep) monoliths = std::max(monolithsAsleep, 0);
+}
+
+}  // namespace infestation_specials
+
+void InstallInfestationSpecials() {
+    const BYTE expected[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x8B, 0x45, 0x08, 0xA3, 0xB8, 0x84, 0x6A, 0x02};
+    if (memcmp(reinterpret_cast<const void*>(0xA2E990), expected, sizeof(expected)) != 0) {
+        rfa::Log("Infestation: the game's code for a wave's enemy groups (0x00A2E990) isn't as expected; special enemies wake as the game's waves say");
+        return;
+    }
+    infestation_specials::g_group = reinterpret_cast<infestation_specials::GroupFn>(
+        rfa::HookFunction(0xA2E990, 6, reinterpret_cast<const void*>(&infestation_specials::GroupBegun)));
+    if (infestation_specials::g_group) rfa::Log("Infestation: custom levels can say from which wave their special enemies wake");
+}
+
+void InstallInfestationWaves() {
+    using namespace infestation_waves;
+    const struct { DWORD at; BYTE frame; } functions[] = {
+        {0x9FDCC0, 0x08}, {0x9FB720, 0x10}, {0x9FB840, 0x2C}, {0x9FBD90, 0x14}, {0x9FB7B0, 0x10}};
+    for (const auto& f : functions) {
+        const BYTE expected[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, f.frame};
+        if (memcmp(reinterpret_cast<const void*>(f.at), expected, sizeof(expected)) != 0) {
+            rfa::Log("Infestation: the game's code for its level stats (0x%08lX) isn't as expected; custom levels keep none", f.at);
+            return;
+        }
+    }
+    g_mask = reinterpret_cast<MaskFn>(rfa::HookFunction(0x9FDCC0, 6, reinterpret_cast<const void*>(&Mask)));
+    g_wasDone = reinterpret_cast<WasDoneFn>(rfa::HookFunction(0x9FB720, 6, reinterpret_cast<const void*>(&WasDone)));
+    g_passed = reinterpret_cast<PassedFn>(rfa::HookFunction(0x9FB840, 6, reinterpret_cast<const void*>(&Passed)));
+    g_gameBegun = reinterpret_cast<CountFn>(rfa::HookFunction(0x9FBD90, 6, reinterpret_cast<const void*>(&GameBegun)));
+    g_waveOver = reinterpret_cast<CountFn>(rfa::HookFunction(0x9FB7B0, 6, reinterpret_cast<const void*>(&WaveOver)));
+    if (g_mask && g_wasDone && g_passed && g_gameBegun && g_waveOver)
+        rfa::Log("Infestation: custom levels keep their own waves completed, games played and waves played");
+    else
+        rfa::Log("Infestation: hooking the level stats failed (%d %d %d %d %d)", g_mask != nullptr, g_wasDone != nullptr,
+                 g_passed != nullptr, g_gameBegun != nullptr, g_waveOver != nullptr);
+}
+
 // The frame's listener step (0x540F50, at 0x541E37) reads the local player (0x8B92D0) and uses his position without a
 // check; in a level where no player was made (a custom Infestation level, 2026-12-17) that is a read of address 4 a
 // second after the load, and the game closes. When there is no player it now takes its own other branch (the one for
@@ -2396,6 +2693,8 @@ void InstallCustomMissions() {
     InstallLevelPoolSize();
     InstallMoreMissions();
     InstallInfestationLevels();
+    InstallInfestationWaves();
+    InstallInfestationSpecials();
     InstallNoPlayerGuard();
     InstallPlayerNotes();
     BYTE steam[5];  // mov edx,[eax+18h] / call edx  ->  call PackInstalled
@@ -2695,6 +2994,11 @@ constexpr DWORD kTableCacheAdd = 0xC8FC90;
 constexpr size_t kTableCacheAddPrologue = 6;  // push ebp / mov ebp,esp / sub esp,8
 const BYTE kTableCacheAddBytes[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x89, 0x4D, 0xF8};  // ... / mov [ebp-8],ecx
 std::map<std::string, std::string> g_tableCacheOverrides;  // lower-case name -> the override's bytes, in the cache
+
+const std::string* MpLevelsTable() {
+    const auto found = g_tableCacheOverrides.find("mp_levels.xtbl");
+    return found == g_tableCacheOverrides.end() ? nullptr : &found->second;
+}
 const char* const kStartTables[] = {"mp_levels.xtbl", "rf4_mp_pregame.xtbl"};  // the tables given their override here
 
 bool __fastcall TableCacheAddHook(void* cache, void* /*edx*/, const char* name, const void* data, DWORD size) {
@@ -3499,6 +3803,7 @@ void __cdecl RegisterLuaFunctions(lua_State* L) {
     lua_register(L, "rfa_text_begin", LuaTextBegin);
     lua_register(L, "rfa_text_state", LuaTextState);
     lua_register(L, "rfa_text_end", LuaTextEnd);
+    lua_register(L, "rfa_infestation_level_stats", LuaInfestationLevelStats);
     rfa::Log("Added rfa_get_setting, rfa_set_setting, rfa_log and the level editor's functions to the game's menu Lua");
     WatchLuaErrors();
     rfa::Log("Lua script errors go to this log (\"Lua error: ...\")");

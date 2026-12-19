@@ -43,11 +43,20 @@ public static class NavigationBuilder
     /// bottom of a drop (all four corners at the lowest height of ground that otherwise stands well
     /// above it: the 300 m drop round a new level's square). Islands are numbered by what joins.
     /// </summary>
+    /// <remarks>
+    /// <paramref name="height"/> may give NaN where nothing can stand; a square with a corner there is left out, as is
+    /// one whose middle <paramref name="blocked"/> says is. With <paramref name="floors"/> (x, z → the heights one can
+    /// stand at there, lowest first: the ground, a building's floors, its roof) the mesh has a layer of cells for each:
+    /// a square's corners joined at floors close enough to walk between, its middle not <paramref name="blockedAt"/>
+    /// (x, z, height: a wall there). That is how the editor's nav mesh goes round, into and onto chunks.
+    /// </remarks>
     public static NavigationFile FromGround(Func<float, float, float> height, Vector2 centre, float half, Vector2 zoneCorner, float zoneWidth,
-                                            byte place = 0x88, float step = 2, float steepest = 42, float steepestForVehicles = 30)
+                                            byte place = 0x88, float step = 2, float steepest = 42, float steepestForVehicles = 30,
+                                            Func<float, float, bool>? blocked = null, Func<float, float, IReadOnlyList<float>>? floors = null,
+                                            Func<float, float, float, bool>? blockedAt = null)
     {
-        var (people, peopleTree) = Grid(height, centre, half, zoneCorner, zoneWidth, place, step, vehicles: false, steepest);
-        var (vehicles, vehiclesTree) = Grid(height, centre, half, zoneCorner, zoneWidth, place, step, vehicles: true, steepestForVehicles);
+        var (people, peopleTree) = Grid(height, centre, half, zoneCorner, zoneWidth, place, step, vehicles: false, steepest, blocked, floors, blockedAt);
+        var (vehicles, vehiclesTree) = Grid(height, centre, half, zoneCorner, zoneWidth, place, step, vehicles: true, steepestForVehicles, blocked, floors, blockedAt);
         return new NavigationFile(0, people, peopleTree, vehicles, vehiclesTree);
     }
 
@@ -99,7 +108,8 @@ public static class NavigationBuilder
     }
 
     static (NavigationLayer Layer, byte[] Tree) Grid(Func<float, float, float> height, Vector2 centre, float half, Vector2 zoneCorner, float zoneWidth, byte place,
-                                                     float step, bool vehicles, float steepest)
+                                                     float step, bool vehicles, float steepest, Func<float, float, bool>? blocked,
+                                                     Func<float, float, IReadOnlyList<float>>? floors, Func<float, float, float, bool>? blockedAt)
     {
         // 2 m squares (4 m before): the game switches off the cells a building or a parked vehicle stands on,
         // and with big cells that took the ground at their doors too (the player walked round and round a
@@ -110,7 +120,8 @@ public static class NavigationBuilder
         var grid = new Vector3[(n + 1) * (n + 1)];
         for (int j = 0; j <= n; j++)
             for (int i = 0; i <= n; i++) grid[j * (n + 1) + i] = new Vector3(x0 + i * s, height(x0 + i * s, z0 + j * s), z0 + j * s);
-        float lowest = grid.Min(v => v.Y), highestGround = grid.Max(v => v.Y);
+        if (grid.All(v => float.IsNaN(v.Y))) throw new InvalidOperationException("there is no ground to walk on");
+        float lowest = grid.Where(v => !float.IsNaN(v.Y)).Min(v => v.Y), highestGround = grid.Where(v => !float.IsNaN(v.Y)).Max(v => v.Y);
         bool drop = highestGround - lowest > 50;
         float slopeLimit = MathF.Tan(steepest * MathF.PI / 180);
 
@@ -130,10 +141,60 @@ public static class NavigationBuilder
             return at;
         }
         var corners = new List<ushort[]>();
-        for (int j = 0; j < n; j++)
+        if (floors != null)
+        {
+            // A layer of cells for each floor: at each corner the heights one can stand at; a square made at a floor of its
+            // first corner with the nearest floor of each other corner within a step (none: no cell), its middle open.
+            var layers = new IReadOnlyList<float>[(n + 1) * (n + 1)];
+            for (int j = 0; j <= n; j++)
+                for (int i = 0; i <= n; i++) layers[j * (n + 1) + i] = floors(x0 + i * s, z0 + j * s);
+            float climb = s * slopeLimit;
+            var usedLayered = new Dictionary<long, ushort>();
+            ushort VL(int k, int l)
+            {
+                long key = ((long)k << 8) | (uint)l;
+                if (!usedLayered.TryGetValue(key, out ushort at))
+                {
+                    if (kept.Count >= ushort.MaxValue) throw new InvalidOperationException("too many navigation vertices");
+                    usedLayered[key] = at = (ushort)kept.Count;
+                    int i = k % (n + 1), j = k / (n + 1);
+                    kept.Add(new Vector3(x0 + i * s, layers[k][l], z0 + j * s));
+                }
+                return at;
+            }
+            int Nearest(int k, float h)
+            {
+                int best = -1;
+                for (int l = 0; l < layers[k].Count; l++)
+                    if (MathF.Abs(layers[k][l] - h) <= climb && (best < 0 || MathF.Abs(layers[k][l] - h) < MathF.Abs(layers[k][best] - h))) best = l;
+                return best;
+            }
+            for (int j = 0; j < n && corners.Count + 2 <= 0x7FFF; j++)
+                for (int i = 0; i < n && corners.Count + 2 <= 0x7FFF; i++)
+                {
+                    int ka = j * (n + 1) + i, kb = ka + 1, kc = (j + 1) * (n + 1) + i + 1, kd = (j + 1) * (n + 1) + i;
+                    for (int la = 0; la < layers[ka].Count; la++)
+                    {
+                        float h = layers[ka][la];
+                        if (drop && h <= lowest + 0.5f) continue;
+                        int lb = Nearest(kb, h), lc = Nearest(kc, h), ld = Nearest(kd, h);
+                        if (lb < 0 || lc < 0 || ld < 0) continue;
+                        float hb = layers[kb][lb], hc = layers[kc][lc], hd = layers[kd][ld];
+                        if (MathF.Abs(hb - hc) > climb || MathF.Abs(hd - hc) > climb) continue;
+                        if (blockedAt != null && blockedAt(x0 + (i + 0.5f) * s, z0 + (j + 0.5f) * s, (h + hb + hc + hd) / 4)) continue;
+                        if (corners.Count + 2 > 0x7FFF) break;
+                        ushort a = VL(ka, la), b = VL(kb, lb), c = VL(kc, lc), d = VL(kd, ld);
+                        corners.Add([a, c, b]);
+                        corners.Add([a, d, c]);
+                    }
+                }
+        }
+        else for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++)
             {
                 Vector3 pa = grid[j * (n + 1) + i], pb = grid[j * (n + 1) + i + 1], pc = grid[(j + 1) * (n + 1) + i + 1], pd = grid[(j + 1) * (n + 1) + i];
+                if (float.IsNaN(pa.Y) || float.IsNaN(pb.Y) || float.IsNaN(pc.Y) || float.IsNaN(pd.Y)) continue;
+                if (blocked != null && blocked(x0 + (i + 0.5f) * s, z0 + (j + 0.5f) * s)) continue;
                 float rise = MathF.Max(MathF.Max(MathF.Abs(pa.Y - pb.Y), MathF.Abs(pd.Y - pc.Y)), MathF.Max(MathF.Abs(pa.Y - pd.Y), MathF.Abs(pb.Y - pc.Y)));
                 if (rise > s * slopeLimit) continue;
                 if (drop && MathF.Max(MathF.Max(pa.Y, pb.Y), MathF.Max(pc.Y, pd.Y)) <= lowest + 0.5f) continue;

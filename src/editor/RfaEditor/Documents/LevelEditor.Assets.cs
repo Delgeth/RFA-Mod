@@ -172,6 +172,7 @@ public partial class LevelEditor : IAssetSource
     /// <summary>What a thing is drawn with in the zone, as one model in its own space (a turret's parts on one another); null if it has no model.</summary>
     Model3DGroup? IAssetSource.AssetPreview(AssetItem item)
     {
+        if (item.What is ObjectExample example) return ExamplePreview(example);
         IReadOnlyList<ObjectPart>? parts = item.What switch
         {
             ZoneObject obj => (previewModels ??= new ObjectModels(context.Assets, names, file => context.Assets.Model(file, archive, container))).Of(obj),

@@ -555,7 +555,11 @@ pre-game lines. The builder changes it:
   (where the view points, with four player starts round it) or **Use picked marker**.
   - Players start, and come back, at the starts attached to the current objective.
   - Defend: each objective has the building it defends (**Use picked building**: an `rfg_mover`)
-    and how far that building can be repaired.
+    and how far that building can be repaired. The marker goes on its building, as the game's maps
+    have theirs: in the middle of the building's model, a metre above the ground there, where the
+    objective's icon shows. Its player starts stay where they were. With a building picked, **New marker here** puts the
+    new marker on it straight away. **Build** puts every Defend marker back on its building, so one
+    whose building was moved follows it.
 - **Special enemies.** These are monoliths and tentacles that an area or round brings alive.
   - **Add monolith here** (small, medium or large) or **Add tentacle here** copies the game's own set
     where the view points and puts it in the area or round picked.
@@ -578,8 +582,17 @@ pre-game lines. The builder changes it:
   - **Add enemy spawn points** puts a ring of spawn points (how many, and how far out) round the
     middle of the objectives, on the ground and on the nav mesh. They are set up as the game's maps'
     are: the waves choose which enemies come.
-  - **Add leap nodes on buildings** puts wall leap nodes, where creepers jump to and climb, on every
-    building that has none. They follow the buildings' boxes, so check them in the view.
+  - **Put leap nodes on buildings** puts wall leap nodes, where creepers jump to and climb, on the
+    walls of every building's model, attached to the building. The leap nodes buildings already have
+    are taken out first, so pressing it again starts over.
+  - **Make nav mesh round and into buildings** makes the nav mesh again over the ground and the
+    buildings and props standing on it. Enemies go round walls, in through doorways, over floors and
+    onto roofs. Anywhere with 1.9 m clear overhead and no wall in the way counts. The NavMesh tool's
+    "made over the ground" (Shift + Regenerate) does the same. Saving writes it.
+- **When special enemies wake.** Monoliths and tentacles of the current area or round wake only as the
+  waves allow. The game's own waves allow tentacles from wave 11 and monoliths from wave 21. Set
+  **Tentacles wake from wave** and **Monoliths wake from wave** (0 keeps the game's waves), and how many
+  more each enemy group lets wake. RFA-Mod's loader does this for the level.
 - **Weapon spawns.** Weapons players find, a tier at a time as the waves go on. No map of the game's
   has one, so they are untested.
   1. **New weapon spawn here** adds the marker.
@@ -600,6 +613,11 @@ pre-game lines. The builder changes it:
   The setup is kept in `build\dlc07\infestation\<level>.json`.
 - **Build and test** builds, then exports the level to `user_maps\projects\`. Restart the game to play
   it, since tables and strings are read at start-up.
+- **Waves completed, games played, waves played.** Each custom Infestation level keeps its own, as the
+  game's maps do, in `user_maps\infestation_waves.txt`. The map select and lobby show the waves
+  completed, and they set the starting wave. The lobby's map select also shows each level's games
+  played and waves played (the game's own maps' too). The game's "Wave 10/20/30" achievements are only
+  for its own maps.
 
 ### Saving
 
