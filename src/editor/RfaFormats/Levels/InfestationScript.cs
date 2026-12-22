@@ -55,6 +55,7 @@ public static class InfestationScript
                               ?? throw Unexpected("it has no state machine named Gameplay");
         template.Owner = owner;
         if (setup.IsDefend) Defend(template, machine, setup);
+        else if (setup.IsExtermination) Exterminate(template, machine, setup, banner, level);
         else Survive(template, machine, setup, banner, level);
         // Both: the announcer's line as the round begins, and the waves to win.
         LogicState begin = State(machine, "Round begin");
@@ -66,7 +67,7 @@ public static class InfestationScript
                          ?? throw Unexpected("it has no way to its \"done\" state");
         LogicCall waves = done.Condition.Tests().FirstOrDefault(c => c.Function == "ec_variable_number_equal_to_greater_than")
                           ?? throw Unexpected("the way to \"done\" doesn't count the waves");
-        SetNumber(Argument(waves, 1), setup.MaxWaves);
+        SetNumber(Argument(waves, 1), setup.WaveCap);
         return template;
     }
 
@@ -204,22 +205,87 @@ public static class InfestationScript
         pick.Arguments[1] = LogicValue.OfVariable(round);
     }
 
-    /// <summary>Each round's (area's) special enemies: tm_obj01 and on, listed in tm_sets; tm_cur_array as big as the most.</summary>
-    static void SpecialTroops(LogicScript script, InfestationSetup setup)
+    /// <summary>
+    /// Extermination: a Survive script whose wave never ends by itself. RFA-Mod's loader runs the mode (Infestation
+    /// rebuilds the level after every wave and its scripts start again, so nothing of the mode can live here): it marks
+    /// the wave's hives, counts them down, knocks destroyed ones down again after the rebuild, and when the wave's hives
+    /// are all down passes the wave's objective, which ends the wave (see loader.cpp, infestation_extermination). Here:
+    /// one area a wave (its first hive's marker), the wave's own (from sf_mp_infestation_get_wave, as the script starts
+    /// again every wave); endless spawning, so the game ends a wave only when its objective is passed; and the script's
+    /// own "no enemies left" ways never taken.
+    /// </summary>
+    static void Exterminate(LogicScript script, LogicObject machine, InfestationSetup setup, string banner, string level)
     {
-        int n = setup.Rounds.Count;
+        // (the waves with hives only: one with none isn't played, as the loader counts them)
+        List<InfestationRound> waves = setup.HiveWaves;
+        int n = waves.Count;
+        LogicArray markers = ArrayNamed(script, "Obj markers");
+        markers.Most = n;
+        markers.Elements.Clear();
+        foreach (InfestationRound r in waves)
+            markers.Elements.Add(LogicValue.OfObject(r.Objectives.First(o => o.Building != ZoneObject.None).Marker));
+        LogicArray ids = ArrayNamed(script, "Obj IDs");
+        ids.Most = n;
+        ids.Elements.Clear();
+        SpecialTroops(script, waves);
+
+        // The banner while a wave is on.
+        LogicCall shown = State(machine, "Activate obj1").OnEnter.FirstOrDefault(c => c.Function == "sf_gf_gui_change_banner")
+                          ?? throw Unexpected("Activate obj1 shows no banner");
+        Text(shown, 0).Text = banner;
+        // Endless spawning: with it the game ends a wave when its objective is passed (0xA2EDD0), not when its groups run out.
+        Endless(State(machine, "Add objective"), true);
+
+        // The wave's area: (wave - 1) mod the waves, as the loader takes the wave's hives.
+        LogicState wait = State(machine, "Wait for wave");
+        int pickAt = wait.OnEnter.FindIndex(c => c.Function == "sf_lf_array_get_random_index");
+        if (pickAt < 0) throw Unexpected("Wait for wave picks no area");
+        int area = wait.OnEnter[pickAt].Result;
+        if (area < 0 || area >= script.Variables.Count) throw Unexpected("the area picked is kept nowhere");
+        wait.OnEnter.RemoveAt(pickAt);
+        wait.OnEnter.Insert(pickAt, Action("sf_mp_infestation_get_wave", area));
+        wait.OnEnter.Insert(pickAt + 1, Action("sf_vf_add_to_number", area, LogicValue.OfVariable(area), LogicValue.OfWhole(-1)));
+        wait.OnEnter.Insert(pickAt + 2, Action("sf_vf_mod_number", area, LogicValue.OfVariable(area), LogicValue.OfWhole(n)));
+
+        // The script's own end of a wave (no enemies left) never: the loader ends it, by the hives.
+        // (each test of it, either way round, becomes "never"; the rest of a condition stays as it was)
+        int never = 0;
+        LogicCondition Never(LogicCondition c)
+        {
+            if (c.Call != null)
+            {
+                if (c.Call.Function != "ec_mp_infestation_any_enemies_left") return c;
+                never++;
+                return LogicCondition.Test(LogicCall.NewTest("ec_always_false"));
+            }
+            if (c.Left != null) c.Left = Never(c.Left);
+            if (c.Right != null) c.Right = Never(c.Right);
+            return c;
+        }
+        foreach (LogicState st in machine.States)
+            foreach (LogicEdge e in st.Edges)
+                e.Condition = Never(e.Condition);
+        if (never == 0) throw Unexpected("no way of it tests for enemies left");
+    }
+
+    /// <summary>Each round's (area's) special enemies: tm_obj01 and on, listed in tm_sets; tm_cur_array as big as the most.</summary>
+    static void SpecialTroops(LogicScript script, InfestationSetup setup) => SpecialTroops(script, setup.Rounds);
+
+    static void SpecialTroops(LogicScript script, IReadOnlyList<InfestationRound> rounds)
+    {
+        int n = rounds.Count;
         var own = new Regex(@"^tm_obj\d+$", RegexOptions.IgnoreCase);
         script.Arrays.RemoveAll(a => own.IsMatch(a.Name.Text.Trim()));
         for (int i = 0; i < n; i++)
         {
-            List<uint> troops = setup.Rounds[i].SpecialTroops;
+            List<uint> troops = rounds[i].SpecialTroops;
             script.Arrays.Add(NewArray($"tm_obj{i + 1:00}", LogicValueType.Object, Math.Max(1, troops.Count), troops.Select(LogicValue.OfObject)));
         }
         LogicArray sets = ArrayNamed(script, "tm_sets");
         sets.Most = n;
         sets.Elements.Clear();
         for (int i = 0; i < n; i++) sets.Elements.Add(LogicValue.OfText($"tm_obj{i + 1:00}"));
-        ArrayNamed(script, "tm_cur_array").Most = Math.Max(1, setup.Rounds.Max(r => r.SpecialTroops.Count));
+        ArrayNamed(script, "tm_cur_array").Most = Math.Max(1, rounds.Max(r => r.SpecialTroops.Count));
     }
 
     static void Endless(LogicState state, bool endless)

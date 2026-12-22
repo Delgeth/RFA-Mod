@@ -2304,6 +2304,21 @@ void InstallInfestationLevels() {
 // row (0x9F43C0), its Filename at +0 (0x40 characters). All five are cdecl with a 6-byte prologue
 // (push ebp / mov ebp,esp / sub esp,N). rfa_infestation_level_stats(filename) gives the map select (our
 // ui_mp_map_select.lua) any level's games and waves played: the stock maps' from their stats (0x554BB0).
+// Forward declarations: infestation_extermination is defined after infestation_specials (below), the Lua
+// functions before it.
+namespace infestation_extermination {
+extern std::set<std::string> g_levels;
+int HiveTarget();
+int DestroyedCount();
+bool IsExterminationLevel(DWORD level);
+void ResetMatch(const char* why);
+void ReadFlags(const std::string* table);
+void EnsureRead();
+std::string IconOf(const std::string& level);
+bool Won();
+int WaveCountOf(const std::string& level);
+}
+
 namespace infestation_waves {
 
 struct TrackedLevel { DWORD level, gamesStat, wavesStat, totalStat; };
@@ -2460,6 +2475,68 @@ int __cdecl LuaInfestationLevelStats(lua_State* L) {
     return 2;
 }
 
+// rfa_is_extermination_level([filename]) -> true if the level's mp_levels row has RFA_Extermination True (no filename:
+// the level being played).
+int __cdecl LuaIsExterminationLevel(lua_State* L) {
+    if (rfa::game::lua_gettop(L) < 1) {
+        rfa::game::lua_pushboolean(L, infestation_extermination::IsExterminationLevel(infestation_waves::CurrentLevel()) ? 1 : 0);
+        return 1;
+    }
+    if (const char* file = rfa::game::lua_tolstring(L, 1, nullptr)) {
+        const std::string name = infestation_waves::Lowered(file, 0x40);
+        infestation_extermination::EnsureRead();
+        rfa::game::lua_pushboolean(L, infestation_extermination::g_levels.count(name) > 0 ? 1 : 0);
+        return 1;
+    }
+    rfa::game::lua_pushboolean(L, 0);
+    return 1;
+}
+
+// rfa_extermination_won() -> true when the level being played is Extermination and every hive is down (the scoreboard
+// then offers only the main menu: our ui_mp_postgame.lua).
+int __cdecl LuaExterminationWon(lua_State* L) {
+    rfa::game::lua_pushboolean(L, infestation_extermination::Won() ? 1 : 0);
+    return 1;
+}
+
+// rfa_level_icon(filename) -> the level's mode icon for the map list (its row's RFA_Icon, written by the editor), or nil.
+int __cdecl LuaLevelIcon(lua_State* L) {
+    if (const char* file = rfa::game::lua_tolstring(L, 1, nullptr)) {
+        const std::string icon = infestation_extermination::IconOf(infestation_waves::Lowered(file, 0x40));
+        if (!icon.empty()) {
+            rfa::game::lua_pushstring(L, icon.c_str());
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// rfa_extermination_hive_target() -> number of hives to destroy on the current Extermination level (0 if not Extermination).
+int __cdecl LuaExterminationHiveTarget(lua_State* L) {
+    rfa::game::lua_pushnumber(L, static_cast<double>(infestation_extermination::HiveTarget()));
+    return 1;
+}
+
+// rfa_extermination_hives_destroyed() -> number of hives destroyed so far in the Extermination match.
+int __cdecl LuaExterminationHivesDestroyed(lua_State* L) {
+    rfa::game::lua_pushnumber(L, static_cast<double>(infestation_extermination::DestroyedCount()));
+    return 1;
+}
+
+// rfa_extermination_wave_count(filename) -> an Extermination level's waves (those with hives; the map list shows that
+// many), or 0 for any other level.
+int __cdecl LuaExterminationWaveCount(lua_State* L) {
+    const char* file = rfa::game::lua_tolstring(L, 1, nullptr);
+    rfa::game::lua_pushnumber(L, file ? infestation_extermination::WaveCountOf(infestation_waves::Lowered(file, 0x40)) : 0);
+    return 1;
+}
+
+// rfa_extermination_reset() -> nothing: the next wave seen begins a new match (the scoreboard's quit and return to lobby).
+int __cdecl LuaExterminationReset(lua_State*) {
+    infestation_extermination::ResetMatch("the scoreboard left");
+    return 0;
+}
+
 // When an Infestation level's special enemies wake. Placed monoliths and tentacles that the round's script has named
 // (sf_mp_infestation_add_special_troop: 0xA34310 tentacles, list 0x26A89BC; 0xA343C0 monoliths, list 0x26A89E8; both
 // registered as the mode starts, 0xA2A1A0) wake only while the counts at 0x26A84CC (tentacles) and 0x26A84D8
@@ -2516,6 +2593,7 @@ void Read() {
         settings.monolithsPer = TagNumber(row, "RFA_Monoliths_Per_Group");
         g_settings[name] = settings;
     }
+    infestation_extermination::ReadFlags(table);
     rfa::Log("Infestation: %u level(s) say when their special enemies wake", static_cast<unsigned>(g_settings.size()));
 }
 
@@ -2546,6 +2624,549 @@ void __cdecl GroupBegun(DWORD group) {
 }
 
 }  // namespace infestation_specials
+
+// ---- Infestation: the enemy set (the lobby's Enemy Set: aliens or cultists) ------------------------------------------
+//
+// Infestation's waves are made of troops (mp_infestation_troops.xtbl, read as the mode starts by 0xA29190): each troop a
+// record of the pool 0x26A858C (first: 0x6F7490(0), next: 0xA35230(record), both thiscall on the pool), its name at +4
+// (0x20 characters), its squads a list at +0x24 (data, capacity, count; squads.xtbl's records, 0x50C350(name)), and
+// the waves' groups name their troops by record (0xA29700). Spawning reads the troop's squads, so a troop's squads put
+// in place before it spawns are what come. With the cultists chosen, the loader puts a cultist squad in place of each
+// troop's own every Infestation frame (the host spawns; the records are made again with the mode, so it is done again
+// then), and gives them back with the aliens chosen.
+// A level loads only the characters its spawn resource names (spawn_resource.xtbl; mp_levels' resource_reservation,
+// mp_infestation_base for the stock maps): the cultists' two (ch_mar_ass_warrior, ch_mar_ass_officer) are added to the
+// spawn resource of every Infestation level while the cultists are chosen, and taken out with the aliens (from the
+// lobby's Lua, before a level loads; a client must have chosen cultists too to show the host's). A resource is a record (0x75EC70(name)); its characters a list at +4
+// (data, capacity, count: 32 in the record itself), added to as 0x75ED30 adds (0x747300, thiscall on the list, once
+// each), the characters by name 0x88D170.
+// The choice: rfa_infestation_enemy_set([n]) (1 aliens, 2 cultists), kept in rfa_mods.ini [Infestation] EnemySet.
+namespace infestation_enemies {
+
+enum { Aliens = 1, Cultists = 2 };
+int g_set = Aliens;
+
+struct Swap { const char* troop; const char* squad; };
+// Each stock troop's cultist counterpart, by how hard it is; a troop not here (a mod's) gets the rifleman.
+const Swap kSwaps[] = {
+    {"01_creeper", "Cul_Shotgun"},           // weakest, up close
+    {"02_grunt_quill", "Cul_Assault_Rifle"},
+    {"03_grunt_ball", "Cul_Off_Nano"},
+    {"04_grunt_boom", "Cul_Grenade"},        // (causes destruction)
+    {"05_big_creeper", "Cul_AR_Run_Gun"},
+    {"07_amb_EPB", "Cul_Imploder"},
+    {"09_heavy_bomb", "Cul_Off_RPG"},
+    {"10_heavy_gambit", "Cul_Rifle"},
+    {"11_tank", "Cul_Off_RPG_Fast"},
+};
+const char* const kOtherSquad = "Cul_Assault_Rifle";
+const char* const kCharacters[] = {"ch_mar_ass_warrior", "ch_mar_ass_officer"};
+
+auto const SquadByName = reinterpret_cast<DWORD(__cdecl*)(const char*)>(0x50C350);
+auto const FirstTroop = reinterpret_cast<BYTE*(__thiscall*)(void*, int)>(0x6F7490);
+auto const NextTroop = reinterpret_cast<BYTE*(__thiscall*)(void*, BYTE*)>(0xA35230);
+auto const ResourceByName = reinterpret_cast<BYTE*(__cdecl*)(const char*)>(0x75EC70);
+auto const CharacterByName = reinterpret_cast<DWORD(__cdecl*)(const char*)>(0x88D170);
+auto const AddOnce = reinterpret_cast<int(__thiscall*)(void*, DWORD*)>(0x747300);
+void* const kTroops = reinterpret_cast<void*>(0x26A858C);
+
+std::map<std::string, std::vector<DWORD>> g_own;  // troop name -> its own squads (as the table gave them)
+std::map<std::string, DWORD> g_squads;            // squad name -> record (0 not found)
+std::map<std::string, std::vector<DWORD>> g_resourcesDone;  // spawn resources given the cultists' characters: those added
+bool g_codeChecked = false, g_codeOk = false;
+
+bool CodeOk() {
+    if (!g_codeChecked) {
+        g_codeChecked = true;
+        const BYTE troops[] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x6C, 0x02, 0x00, 0x00};  // 0xA29190, the troops' reading
+        const BYTE resource[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x38};                  // 0x75ED30, a resource's reading
+        g_codeOk = memcmp(reinterpret_cast<const void*>(0xA29190), troops, sizeof(troops)) == 0 &&
+                   memcmp(reinterpret_cast<const void*>(0x75ED30), resource, sizeof(resource)) == 0;
+        if (!g_codeOk) rfa::Log("Enemy set: Infestation's troops aren't as expected; the waves stay aliens");
+    }
+    return g_codeOk;
+}
+
+DWORD Squad(const char* name) {
+    auto found = g_squads.find(name);
+    if (found != g_squads.end()) return found->second;
+    const DWORD squad = SquadByName(name);
+    if (!squad) rfa::Log("Enemy set: squads.xtbl has no %s", name);
+    g_squads[name] = squad;
+    return squad;
+}
+
+DWORD CultistFor(const std::string& troop) {
+    for (const Swap& swap : kSwaps)
+        if (_stricmp(swap.troop, troop.c_str()) == 0) return Squad(swap.squad);
+    return Squad(kOtherSquad);
+}
+
+// The troops' squads as the set chosen says (every Infestation frame, on the host).
+void Step() {
+    if (g_set != Cultists && g_own.empty()) return;  // (never swapped: nothing to give back)
+    if (!CodeOk()) return;
+    int guard = 0;
+    for (BYTE* troop = FirstTroop(kTroops, 0); troop && guard < 256; troop = NextTroop(kTroops, troop), ++guard) {
+        DWORD* squads = *reinterpret_cast<DWORD**>(troop + 0x24);
+        const int count = *reinterpret_cast<const int*>(troop + 0x2C);
+        if (!squads || count < 1 || count > 64) continue;
+        char name[0x21];
+        memcpy(name, troop + 4, 0x20);
+        name[0x20] = '\0';
+        const DWORD cultist = CultistFor(name);
+        if (!cultist) continue;
+        std::vector<DWORD>& own = g_own[name];
+        const bool swapped = std::all_of(squads, squads + count, [&](DWORD s) { return s == cultist; });
+        if (!swapped) own.assign(squads, squads + count);  // the troop's own (a new record: the mode started again)
+        if (g_set == Cultists) {
+            if (!swapped) std::fill(squads, squads + count, cultist);
+        } else if (swapped && static_cast<int>(own.size()) == count) {
+            std::copy(own.begin(), own.end(), squads);
+        }
+    }
+}
+
+// The spawn resources of the Infestation levels (mp_levels' resource_reservation; the stock maps' mp_infestation_base).
+std::set<std::string> InfestationResources() {
+    std::set<std::string> names = {"mp_infestation_base"};
+    if (const std::string* table = MpLevelsTable()) {
+        size_t at = 0;
+        while ((at = table->find("<mp_level_list>", at)) != std::string::npos) {
+            const size_t end = table->find("</mp_level_list>", at);
+            if (end == std::string::npos) break;
+            const std::string name = infestation_specials::TagText(table->substr(at, end - at), "resource_reservation");
+            if (!name.empty()) names.insert(name);
+            at = end;
+        }
+    }
+    return names;
+}
+
+// The cultists' characters into those resources with the cultists chosen, and out of them again with the aliens (from
+// the lobby, before a level loads): an alien match loads only what the game's own does. (Kept in on every match, they
+// came with two failed allocations in the level's memory as new_shit loaded, 4.9 and 3.5 MB, seen 2026-12-22.)
+void EnsureResources() {
+    if (!CodeOk()) return;
+    const bool want = g_set == Cultists;
+    for (const std::string& name : InfestationResources()) {
+        if (want == (g_resourcesDone.count(name) > 0)) continue;
+        BYTE* resource = ResourceByName(name.c_str());
+        if (!resource) continue;  // (not read yet, or no such entry)
+        DWORD* const data = *reinterpret_cast<DWORD**>(resource + 4);
+        int& count = *reinterpret_cast<int*>(resource + 4 + 8);
+        std::string changed;
+        if (want) {
+            std::vector<DWORD> added;
+            bool all = true;
+            for (const char* character : kCharacters) {
+                DWORD found = CharacterByName(character);
+                if (!found) { all = false; continue; }
+                const int before = count;
+                if (AddOnce(resource + 4, &found) < 0) {
+                    rfa::Log("Enemy set: spawn resource %s is full; %s not added (cultists may not show on its levels)", name.c_str(), character);
+                    continue;
+                }
+                if (count != before) {  // (one the entry had already stays when the aliens are chosen again)
+                    added.push_back(found);
+                    changed += std::string(changed.empty() ? "" : ", ") + character;
+                }
+            }
+            if (!all) {  // (the characters aren't read yet: again next time)
+                for (DWORD c : added)
+                    for (int i = 0; data && i < count; ++i)
+                        if (data[i] == c) { for (int j = i; j + 1 < count; ++j) data[j] = data[j + 1]; --count; break; }
+                continue;
+            }
+            g_resourcesDone[name] = added;
+        } else {
+            for (DWORD c : g_resourcesDone[name])
+                for (int i = 0; data && i < count; ++i)
+                    if (data[i] == c) {
+                        for (int j = i; j + 1 < count; ++j) data[j] = data[j + 1];
+                        --count;
+                        changed += std::string(changed.empty() ? "" : ", ") + "a cultist character";
+                        break;
+                    }
+            g_resourcesDone.erase(name);
+        }
+        if (!changed.empty())
+            rfa::Log("Enemy set: spawn resource %s %s (%s)", name.c_str(), want ? "can spawn cultists" : "back to the game's own", changed.c_str());
+    }
+}
+
+void Set(int set) {
+    set = set == Cultists ? Cultists : Aliens;
+    if (set == g_set) return;
+    g_set = set;
+    WritePrivateProfileStringW(L"Infestation", L"EnemySet", std::to_wstring(set).c_str(), rfa::IniPath().c_str());
+    rfa::Log("Enemy set: %s", set == Cultists ? "cultists" : "aliens");
+}
+
+void Install() {
+    g_set = rfa::IniInt(L"Infestation", L"EnemySet", Aliens) == Cultists ? Cultists : Aliens;
+    if (g_set == Cultists) rfa::Log("Enemy set: cultists (rfa_mods.ini)");
+}
+
+}  // namespace infestation_enemies
+
+// rfa_infestation_enemy_set([n]) -> the lobby's enemy set (1 aliens, 2 cultists); with n, sets it (and keeps it). Also
+// makes sure the Infestation levels' spawn resources can spawn cultists (the lobby calls it before a level loads).
+int __cdecl LuaInfestationEnemySet(lua_State* L) {
+    if (rfa::game::lua_gettop(L) >= 1) infestation_enemies::Set(static_cast<int>(rfa::game::lua_tonumber(L, 1)));
+    infestation_enemies::EnsureResources();
+    rfa::game::lua_pushnumber(L, infestation_enemies::g_set);
+    return 1;
+}
+
+// ---- Infestation: Extermination ------------------------------------------------------------------------------------
+//
+// A level whose mp_levels row has RFA_Extermination True plays Extermination: each wave has its own hives (destructible
+// buildings, rfg_movers), and a wave ends when all of its hives are down, however many enemies are left; when every
+// hive is down the match is won. The game only knows Survive and Defend, so the level is a Survive map (one objective
+// area a wave, in order) with endless spawning, and everything of Extermination's own is here, in the loader:
+//
+//   Why the loader. Infestation rebuilds the level after every wave (state 4 the scoreboard, 5 and 6 the world restored,
+//   then state 0, the next wave: 0xA2B000), and its scripts start again with it: a count or a mark kept by the level's
+//   script, or a hive left down, doesn't outlast the wave. The loader's state does.
+//
+//   The frame. Infestation's per-frame step (0xA301C0, the mode's +0x24; cdecl, no arguments; hooked, the original first)
+//   runs Extermination's step on an Extermination level, on the host only (multiplayer [0x2685118] and 0x98FBD0, as the
+//   game's own checks; a client plays as the host's network says):
+//     - The match: the wave is [[0x26A84B4]] (from 1). A new match begins when the level changes, the wave goes back (or
+//       stays: a wave tried again), or jumps on by more than one, or Lua says so (rfa_extermination_reset, from the
+//       scoreboard's quit and return to lobby). A match begun at wave k counts the hives of the waves before k (of the
+//       first round of waves) as down.
+//     - Hives down: a hive is down once the world no longer has it, or 90% of it is gone (as the scripts'
+//       ec_object_link_percent_destroyed reads it, 0x929E40: 0x424350 the object by handle, thiscall on the world
+//       0x1870630; its vfunc +0xB4 the part destroyed). Once down, down for the match.
+//     - Rubble again: a hive that is down but stands again (the rebuild) is knocked down: damaged as sf_of_damage_direct
+//       damages a mover (0x9435D0: 0x8D4690 the mover, thiscall on the world; its vfunc +0xA4 (amount, 4, its position,
+//       the zero vector 0x2907738, 0, -1, 1.0, 0, 0, 0)) each frame until it is down; after 4 seconds of that, taken away
+//       (as sf_of_delete_object: 0x6D5450(object, 1), thiscall on the world).
+//     - Marks: the current wave's standing hives are marked for destruction as sf_of_highlight_objective marks
+//       (0x952A10: 0x914E90("destroy_large") the purpose, 0x914C30(handle, purpose, 0)); a hive's mark comes off when it is
+//       down (0x914D20(handle), as sf_of_remove_highlight). Marked again after each rebuild (a new object).
+//     - The wave's end: while the wave is on (Infestation state [0x110A7C0] 2) and all of its hives are down, its
+//       objective is passed as the game's own Mp_infestation_pass_objective passes it (0xA27BE0: the first active
+//       objective record, 0xA33800(marker, 1)); with endless spawning (the script sets it) the game then ends the wave as
+//       passed (0xA2EDD0: objectives passed, 0xA2CE80, so 0xA2B000(3)). If the wave is still on 3 seconds later (no
+//       objective was active), it is ended as the game ends a passed wave: [0x26A84B0] = [0x26A84B1] = 0, 0xA2B000(3, 0).
+//   Lua: rfa_is_extermination_level([file]), rfa_extermination_won(), rfa_extermination_hive_target(),
+//   rfa_extermination_hives_destroyed(), rfa_extermination_reset(), rfa_level_icon(file).
+// (Before this, 2026-12-21: the level's script counted and marked, and hooks on the scripts' conditions passed waves;
+// none of it outlasted the rebuild. Those hooks are gone.)
+
+namespace infestation_extermination {
+
+struct Level {
+    std::vector<std::vector<DWORD>> waves;  // each wave's hive buildings' handles (RFA_Extermination_Hive_Handles: ";" between waves)
+    std::vector<DWORD> hives;               // every hive once, in the order they first come
+    int WaveOf(DWORD hive) const {
+        for (size_t w = 0; w < waves.size(); ++w)
+            for (DWORD h : waves[w]) if (h == hive) return static_cast<int>(w);
+        return -1;
+    }
+};
+std::set<std::string> g_levels;             // level names whose mp_levels row has RFA_Extermination True
+std::map<std::string, Level> g_hives;       // those with hives named
+std::map<std::string, std::string> g_icons; // level name -> its mode icon in the map list (RFA_Icon)
+
+// The match
+std::string g_matchLevel;                   // the level of the match being played ("" none)
+int g_lastWave = 0;                         // the last wave seen in it
+std::set<DWORD> g_destroyed;                // its hives down
+bool g_allDown = false;
+int g_passedWave = 0;                       // the wave whose objective was passed (0 none)
+DWORD g_passedAt = 0;                       // when (GetTickCount)
+struct Standing { void* object = nullptr; DWORD since = 0; };
+std::map<DWORD, Standing> g_knocking;       // down hives standing again: since when they are being knocked down
+std::map<DWORD, void*> g_marked;            // hives marked, by the object marked
+std::map<DWORD, void*> g_takenAway;         // rebuilt hives taken away, by the object
+
+void EnsureRead() { infestation_specials::Read(); }
+
+const Level* LevelOf(const std::string& name) {
+    EnsureRead();
+    const auto found = g_hives.find(name);
+    return found == g_hives.end() ? nullptr : &found->second;
+}
+
+const Level* CurrentLevel() { return LevelOf(infestation_waves::NameOf(infestation_waves::CurrentLevel())); }
+
+bool IsExterminationLevel(DWORD level) {
+    if (level == 0) return false;
+    EnsureRead();
+    return g_levels.count(infestation_waves::NameOf(level)) > 0;
+}
+
+int HiveTarget() {
+    const Level* level = CurrentLevel();
+    return level ? static_cast<int>(level->hives.size()) : 0;
+}
+
+int DestroyedCount() { return CurrentLevel() ? static_cast<int>(g_destroyed.size()) : 0; }
+
+bool Won() {
+    const Level* level = CurrentLevel();
+    return level && !level->hives.empty() && g_matchLevel == infestation_waves::NameOf(infestation_waves::CurrentLevel()) && g_allDown;
+}
+
+void ResetMatch(const char* why) {
+    if (!g_matchLevel.empty() || !g_destroyed.empty()) rfa::Log("Extermination: a new match (%s)", why);
+    g_matchLevel.clear();
+    g_lastWave = 0;
+    g_destroyed.clear();
+    g_allDown = false;
+    g_passedWave = 0;
+    g_knocking.clear();
+    g_marked.clear();
+    g_takenAway.clear();
+}
+
+// ---- The game's functions
+using ObjectFn = void*(__thiscall*)(void* world, DWORD handle);
+using MoverFn = void*(__thiscall*)(void* world, void* object);
+using DeleteFn = void(__thiscall*)(void* world, void* object, int flags);
+using PartFn = float(__thiscall*)(void* object);
+using DamageFn = void(__thiscall*)(void* mover, float amount, int type, const float* at, const float* direction, int a, int b,
+                                   float scale, int c, int d, int e);
+using PurposeFn = int(__cdecl*)(const char* purpose);
+using MarkFn = void(__cdecl*)(DWORD handle, int purpose, int flags);
+using UnmarkFn = void(__cdecl*)(DWORD handle);
+using PassFn = void(__cdecl*)();
+using StateFn = void(__cdecl*)(int state, char forced);
+using BoolFn = bool(__cdecl*)();
+const auto ObjectOf = reinterpret_cast<ObjectFn>(0x424350);
+const auto MoverOf = reinterpret_cast<MoverFn>(0x8D4690);
+const auto DeleteObject = reinterpret_cast<DeleteFn>(0x6D5450);
+const auto PurposeOf = reinterpret_cast<PurposeFn>(0x914E90);
+const auto Mark = reinterpret_cast<MarkFn>(0x914C30);
+const auto Unmark = reinterpret_cast<UnmarkFn>(0x914D20);
+const auto PassObjective = reinterpret_cast<PassFn>(0xA27BE0);
+const auto SetInfestationState = reinterpret_cast<StateFn>(0xA2B000);
+const auto IsHost = reinterpret_cast<BoolFn>(0x98FBD0);
+void* const kWorld = reinterpret_cast<void*>(0x1870630);
+const float* const kZero = reinterpret_cast<const float*>(0x2907738);
+
+float PartGone(void* object) {
+    const auto part = reinterpret_cast<PartFn>((*reinterpret_cast<void***>(object))[0xB4 / 4]);
+    return part(object);
+}
+
+bool Host() { return *reinterpret_cast<const char*>(0x2685118) == 0 || IsHost(); }
+
+int InfestationState() { return *reinterpret_cast<const int*>(0x110A7C0); }
+
+int WaveNumber() {
+    const int* record = *reinterpret_cast<int* const*>(0x26A84B4);
+    return record ? *record : 0;
+}
+
+// ---- The step
+
+void Unmarked(DWORD hive) {
+    const auto marked = g_marked.find(hive);
+    if (marked == g_marked.end()) return;
+    if (ObjectOf(kWorld, hive) == marked->second) Unmark(hive);
+    g_marked.erase(marked);
+}
+
+// A down hive standing again (the rebuild): knocked down to rubble, else (after 4 s) taken away.
+void KnockDown(DWORD hive, void* object) {
+    const DWORD now = GetTickCount();
+    Standing& standing = g_knocking[hive];
+    if (standing.object != object) {
+        standing = {object, now};
+        rfa::Log("Extermination: hive %08lX stood again (the level rebuilt after the wave); knocking it down", hive);
+    }
+    if (now - standing.since > 4000) {
+        if (g_takenAway[hive] != object) {
+            g_takenAway[hive] = object;
+            DeleteObject(kWorld, object, 1);
+            rfa::Log("Extermination: hive %08lX wouldn't fall; taken away", hive);
+        }
+        return;
+    }
+    if (void* mover = MoverOf(kWorld, object)) {
+        const auto damage = reinterpret_cast<DamageFn>((*reinterpret_cast<void***>(mover))[0xA4 / 4]);
+        damage(mover, 1.0e6f, 4, reinterpret_cast<const float*>(static_cast<BYTE*>(mover) + 4), kZero, 0, -1, 1.0f, 0, 0, 0);
+    }
+}
+
+void Step() {
+    const DWORD levelRecord = infestation_waves::CurrentLevel();
+    const std::string name = levelRecord ? infestation_waves::NameOf(levelRecord) : std::string();
+    const Level* level = name.empty() ? nullptr : LevelOf(name);
+    if (!level || level->hives.empty()) {
+        if (!g_matchLevel.empty() && g_matchLevel != name) ResetMatch("another level");
+        return;
+    }
+    // Never by running out of enemies: endless spawning on ([0x26A84B3], set by the script function at 0x956830 through
+    // 0xA33D30 and cleared as the mode starts, 0xA2AE90; read by the wave's start 0xA2C6E0 and its step 0xA2EDD0). Seen
+    // off in game 2026-12-22 (read live during wave 4 of new_shit): every wave ended once its enemies were gone, and wave
+    // 3, whose hive took longer, ended with it standing. Set in the countdown and the wave.
+    if (InfestationState() == 1 || InfestationState() == 2) *reinterpret_cast<BYTE*>(0x26A84B3) = 1;
+
+    const int wave = WaveNumber();
+    if (wave < 1) return;  // (between waves, the record is gone)
+
+    // The match
+    if (g_matchLevel != name) ResetMatch("the level");
+    else if (wave < g_lastWave) ResetMatch("an earlier wave");
+    else if (wave > g_lastWave + 1 && g_lastWave > 0) ResetMatch("a later wave");
+    if (g_matchLevel.empty()) {
+        g_matchLevel = name;
+        g_lastWave = wave;
+        const int before = std::min<int>(wave - 1, static_cast<int>(level->waves.size()));
+        for (int w = 0; w < before; ++w)
+            for (DWORD hive : level->waves[w]) g_destroyed.insert(hive);
+        rfa::Log("Extermination: %s from wave %d: %u hive(s) in %u wave(s)%s", name.c_str(), wave, static_cast<unsigned>(level->hives.size()),
+                 static_cast<unsigned>(level->waves.size()), before > 0 ? ", the waves before it counted as done" : "");
+    }
+    if (wave != g_lastWave) {
+        if (g_passedWave != g_lastWave)
+            rfa::Log("Extermination: wave %d ended without its hives all down (the game ended it); its hives stay for the next wave", g_lastWave);
+        g_lastWave = wave;
+        g_marked.clear();  // (a new wave: the level was made again, its objects new)
+    }
+
+
+    // The wave's hives: the first group (in order) with a hive still standing, so a wave the game ended early doesn't
+    // leave its group behind (the next waves had found their groups already down and passed at once). All down: the
+    // wave's own by number.
+    const size_t waves = level->waves.size();
+    size_t group = static_cast<size_t>(wave - 1) % waves;
+    for (size_t w = 0; w < waves; ++w)
+        if (std::any_of(level->waves[w].begin(), level->waves[w].end(), [](DWORD h) { return g_destroyed.count(h) == 0; })) {
+            group = w;
+            break;
+        }
+    const std::vector<DWORD>& current = level->waves[group];
+    const std::set<DWORD> currentSet(current.begin(), current.end());
+
+    // Which hives are down; the rest of the current wave's marked; down ones standing again knocked down.
+    for (DWORD hive : level->hives) {
+        void* object = ObjectOf(kWorld, hive);
+        const bool down = !object || PartGone(object) >= 0.9f;
+        if (g_destroyed.count(hive)) {
+            Unmarked(hive);
+            if (!down) KnockDown(hive, object);
+            else g_knocking.erase(hive);
+            continue;
+        }
+        if (down) {
+            g_destroyed.insert(hive);
+            Unmarked(hive);
+            rfa::Log("Extermination: hive %08lX down (%u of %u; wave %d)", hive, static_cast<unsigned>(g_destroyed.size()),
+                     static_cast<unsigned>(level->hives.size()), wave);
+            continue;
+        }
+        if (currentSet.count(hive) && g_marked[hive] != object) {
+            g_marked[hive] = object;
+            static int destroyLarge = -1;
+            if (destroyLarge == -1) destroyLarge = PurposeOf("destroy_large");
+            if (destroyLarge != -1) Mark(hive, destroyLarge, 0);
+        }
+    }
+    if (!g_allDown && g_destroyed.size() >= level->hives.size()) {
+        g_allDown = true;
+        rfa::Log("Extermination: every hive is down; the match is won");
+    }
+
+    // The wave's end: its hives all down.
+    bool waveDone = true;
+    for (DWORD hive : current) if (!g_destroyed.count(hive)) { waveDone = false; break; }
+    if (!waveDone || InfestationState() != 2) return;
+    const DWORD now = GetTickCount();
+    if (g_passedWave != wave) {
+        g_passedWave = wave;
+        g_passedAt = now;
+        rfa::Log("Extermination: wave %d's hives are all down; its objective passed", wave);
+        PassObjective();
+    } else if (now - g_passedAt > 3000) {
+        g_passedAt = now;
+        rfa::Log("Extermination: wave %d still on (no objective active?); ended as passed", wave);
+        *reinterpret_cast<BYTE*>(0x26A84B0) = 0;
+        *reinterpret_cast<BYTE*>(0x26A84B1) = 0;
+        SetInfestationState(3, 0);
+    }
+}
+
+using FrameFn = void(__cdecl*)();
+FrameFn g_frame = nullptr;
+
+void __cdecl FrameHook() {
+    g_frame();
+    if (!Host()) return;
+    infestation_enemies::Step();  // (every Infestation level: the troops as the lobby's enemy set says)
+    Step();
+}
+
+void ReadFlags(const std::string* table) {
+    if (!table) return;
+    g_levels.clear();
+    g_hives.clear();
+    g_icons.clear();
+    size_t at = 0;
+    while ((at = table->find("<mp_level_list>", at)) != std::string::npos) {
+        const size_t end = table->find("</mp_level_list>", at);
+        if (end == std::string::npos) break;
+        const std::string row = table->substr(at, end - at);
+        at = end;
+        const std::string name = infestation_waves::Lowered(infestation_specials::TagText(row, "Filename").c_str(), 0x40);
+        if (name.empty()) continue;
+        const std::string icon = infestation_specials::TagText(row, "RFA_Icon");
+        if (!icon.empty() && _stricmp(icon.c_str(), "None") != 0) g_icons[name] = icon;
+        // (the editor writes RFA_Extermination False on every level it builds: only True is Extermination)
+        if (_stricmp(infestation_specials::TagText(row, "RFA_Extermination").c_str(), "True") != 0) continue;
+        g_levels.insert(name);
+        Level level;
+        const std::string list = infestation_specials::TagText(row, "RFA_Extermination_Hive_Handles");
+        level.waves.emplace_back();
+        for (size_t i = 0; i < list.size();) {
+            if (list[i] == ';') { level.waves.emplace_back(); ++i; continue; }
+            if (!isxdigit(static_cast<unsigned char>(list[i]))) { ++i; continue; }
+            size_t j = i;
+            while (j < list.size() && isxdigit(static_cast<unsigned char>(list[j]))) ++j;
+            const DWORD handle = static_cast<DWORD>(strtoul(list.substr(i, j - i).c_str(), nullptr, 16));
+            level.waves.back().push_back(handle);
+            if (std::find(level.hives.begin(), level.hives.end(), handle) == level.hives.end()) level.hives.push_back(handle);
+            i = j;
+        }
+        // (a wave with no hives would never end: its waves are only those with hives)
+        level.waves.erase(std::remove_if(level.waves.begin(), level.waves.end(), [](const std::vector<DWORD>& w) { return w.empty(); }),
+                          level.waves.end());
+        if (level.hives.empty())
+            rfa::Log("Extermination: %s names no hives (build it again in the editor); it plays as Survive", name.c_str());
+        else g_hives[name] = level;
+    }
+    rfa::Log("Extermination: %u level(s), %u with hives", static_cast<unsigned>(g_levels.size()), static_cast<unsigned>(g_hives.size()));
+}
+
+int WaveCountOf(const std::string& level) {
+    const Level* found = LevelOf(level);
+    return found ? static_cast<int>(found->waves.size()) : 0;
+}
+
+std::string IconOf(const std::string& level) {
+    EnsureRead();
+    const auto found = g_icons.find(level);
+    return found == g_icons.end() ? std::string() : found->second;
+}
+
+void Install() {
+    const BYTE frame[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24};  // push ebp / mov ebp,esp / sub esp,24h (then calls: not copied)
+    if (memcmp(reinterpret_cast<const void*>(0xA301C0), frame, sizeof(frame)) != 0) {
+        rfa::Log("Extermination: Infestation's frame (0x00A301C0) isn't as expected; Extermination levels play as Survive");
+        return;
+    }
+    g_frame = reinterpret_cast<FrameFn>(rfa::HookFunction(0xA301C0, sizeof(frame), reinterpret_cast<const void*>(&FrameHook)));
+    rfa::Log(g_frame ? "Extermination: hives end the waves on Extermination levels" : "Extermination: hooking Infestation's frame failed");
+}
+
+}  // namespace infestation_extermination
+
 
 void InstallInfestationSpecials() {
     const BYTE expected[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x8B, 0x45, 0x08, 0xA3, 0xB8, 0x84, 0x6A, 0x02};
@@ -2579,6 +3200,221 @@ void InstallInfestationWaves() {
     else
         rfa::Log("Infestation: hooking the level stats failed (%d %d %d %d %d)", g_mask != nullptr, g_wasDone != nullptr,
                  g_passed != nullptr, g_gameBegun != nullptr, g_waveOver != nullptr);
+}
+
+// RFG's Wrecking Crew modes on Ruin (RFA's Wrecking Crew). Ruin runs a match through states 0..0xC ([0x10F83FC]; the
+// frame 0x510B90, the changes 0x50F550) with the chosen mode's entry in a table of two at 0x10F8400 (0x88 bytes each:
+// [0x10F8574] 0 Total Chaos, 1 Free Play): +0x18 the round's time in ms (state 6; Total Chaos 0x514420: the map's
+// total_chaos_round_time_ms, map record +0x20), +0x3C each frame of states 6..8 (Total Chaos 0x513BE0: the bonus
+// multiplier, the bonus time at the map's score target +0x24 adding +0x28 ms through 0x512850, the par +0x38 message).
+// The score is 0x512760, the timer the object at 0x12F3B08 (0x512850 adds ms to it), the line the HUD shows the vint
+// text at 0x12F5510 (0x122 bytes, written by 0xC4EDC0 as for "bonus time awarded"). The exo spawn nodes' chance is 0 in
+// a Ruin match while 0x512820 says the exo is locked (always, but in Free Play with the exo unlocked: 0x802130).
+// A variant (rfa_ruin_variant, set by the Wrecking Crew menu) plays on Total Chaos with its own rules:
+//   Walker: the map's exos come (its exo spawn nodes at their own chance) and the round is a minute longer.
+//   Rampage: ten levels; each has a score to reach (the map's par x level / 8), and reaching it adds 20 s; the round
+//            starts at 45 s. As RFG's ("Rampage: Level %d").
+// A variant's score doesn't go into the map's Total Chaos high score (the stat set at 0x510029): its best (and
+// Rampage's best level) is kept in user_maps\ruin_variants.txt.
+namespace ruin_variants {
+
+enum Variant { None = 0, Walker = 1, Rampage = 2 };
+int g_variant = None;
+constexpr int kRampageLevels = 10, kRampageStartMs = 45000, kRampageLevelMs = 20000, kWalkerExtraMs = 60000;
+int g_level = 0;  // the Rampage level being played (1..10; 11 when all are done)
+
+int Mode() { return *reinterpret_cast<const int*>(0x10F8574); }
+int State() { return *reinterpret_cast<const int*>(0x10F83FC); }
+bool Active(int variant) { return g_variant == variant && Mode() == 0; }
+
+using IntFn = int(__cdecl*)();
+using FrameFn = void(__cdecl*)();
+using MapFn = BYTE*(__cdecl*)();
+using NameFn = const char*(__cdecl*)(int);
+using AddTimeFn = void(__cdecl*)(int);
+using EncodeFn = void(__cdecl*)(BYTE*, unsigned, const wchar_t*);
+using SetStatFn = void(__cdecl*)(DWORD, int);
+using ExoLockedFn = char(__cdecl*)();
+const auto CurrentScore = reinterpret_cast<IntFn>(0x512760);
+const auto CurrentMap = reinterpret_cast<MapFn>(0x511A20);
+const auto MapName = reinterpret_cast<NameFn>(0x511B20);
+const auto AddTime = reinterpret_cast<AddTimeFn>(0x512850);
+const auto EncodeText = reinterpret_cast<EncodeFn>(0xC4EDC0);
+const auto SetStat = reinterpret_cast<SetStatFn>(0x554690);
+IntFn g_roundTime = nullptr;
+FrameFn g_frame = nullptr;
+ExoLockedFn g_exoLocked = nullptr;
+
+void Say(const wchar_t* text) { EncodeText(reinterpret_cast<BYTE*>(0x12F5510), 0x122, text); }
+
+int Par() {
+    const BYTE* map = CurrentMap();
+    const int par = map ? *reinterpret_cast<const int*>(map + 0x38) : 0;
+    return par > 0 ? par : 1000000;
+}
+
+int Target(int level) {
+    const long long target = static_cast<long long>(Par()) * level / 8;
+    return target > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int>(target);
+}
+
+// ---- Bests: "<map> <variant> <score> <level>" a line.
+struct Best { int score = 0, level = 0; };
+std::map<std::string, Best> g_bests;  // by "<map> <variant>"
+bool g_read = false;
+
+std::wstring FileOf() { return rfa::RootDir() + L"\\user_maps\\ruin_variants.txt"; }
+
+void Read() {
+    if (g_read) return;
+    g_read = true;
+    std::ifstream file(FileOf());
+    std::string line;
+    while (std::getline(file, line)) {
+        char name[0x41] = {};
+        int variant = 0, score = 0, level = 0;
+        if (sscanf(line.c_str(), "%64s %d %d %d", name, &variant, &score, &level) < 3) continue;
+        Best& best = g_bests[infestation_waves::Lowered(name, 0x40) + " " + std::to_string(variant)];
+        best.score = score;
+        best.level = level;
+    }
+}
+
+void Write() {
+    const std::wstring path = FileOf(), temp = path + L".new";
+    CreateDirectoryW((rfa::RootDir() + L"\\user_maps").c_str(), nullptr);
+    {
+        std::ofstream file(temp, std::ios::trunc);
+        if (!file) { rfa::Log("Ruin: user_maps\\ruin_variants.txt couldn't be written"); return; }
+        for (const auto& [key, best] : g_bests) file << key << ' ' << best.score << ' ' << best.level << '\n';
+    }
+    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        rfa::Log("Ruin: user_maps\\ruin_variants.txt couldn't be replaced (error %lu)", GetLastError());
+}
+
+Best BestOf(const std::string& map, int variant) {
+    Read();
+    const auto found = g_bests.find(infestation_waves::Lowered(map.c_str(), 0x40) + " " + std::to_string(variant));
+    return found == g_bests.end() ? Best{} : found->second;
+}
+
+std::string CurrentMapName() {
+    const char* name = MapName(*reinterpret_cast<const int*>(0x10F857C));
+    return name ? infestation_waves::Lowered(name, 0x40) : std::string();
+}
+
+// ---- The hooks
+
+int __cdecl RoundTime() {
+    const int ms = g_roundTime();
+    if (Active(Rampage)) {
+        g_level = 1;
+        wchar_t text[96];
+        swprintf_s(text, L"RAMPAGE LEVEL 1: SCORE %d", Target(1));
+        Say(text);
+        rfa::Log("Ruin: Rampage on %s (par %d): level 1 of %d, %d s", CurrentMapName().c_str(), Par(), kRampageLevels, kRampageStartMs / 1000);
+        return kRampageStartMs;
+    }
+    g_level = 0;
+    if (Active(Walker)) {
+        Say(L"WALKER: GET IN AN EXO");
+        rfa::Log("Ruin: Walker on %s: its exos come, %d s", CurrentMapName().c_str(), (ms + kWalkerExtraMs) / 1000);
+        return ms + kWalkerExtraMs;
+    }
+    return ms;
+}
+
+void __cdecl Frame() {
+    g_frame();
+    if (!Active(Rampage) || State() != 7 || g_level < 1 || g_level > kRampageLevels) return;
+    if (CurrentScore() < Target(g_level)) return;
+    wchar_t text[96];
+    if (g_level == kRampageLevels) {
+        swprintf_s(text, L"RAMPAGE COMPLETE: ALL %d LEVELS", kRampageLevels);
+        Say(text);
+        g_level = kRampageLevels + 1;
+        rfa::Log("Ruin: Rampage complete");
+        return;
+    }
+    ++g_level;
+    AddTime(kRampageLevelMs);
+    swprintf_s(text, L"RAMPAGE LEVEL %d: SCORE %d  +%d s", g_level, Target(g_level), kRampageLevelMs / 1000);
+    Say(text);
+    rfa::Log("Ruin: Rampage level %d", g_level);
+}
+
+char __cdecl ExoLocked() {
+    if (Active(Walker)) return 0;
+    return g_exoLocked();
+}
+
+// At the match's end (0x510029, in place of the stat set): a variant's score is its own best, not Total Chaos's.
+void __cdecl HighScore(DWORD stat, int score) {
+    if (g_variant == None || Mode() != 0) {
+        SetStat(stat, score);
+        return;
+    }
+    const std::string map = CurrentMapName();
+    if (map.empty()) return;
+    Read();
+    Best& best = g_bests[map + " " + std::to_string(g_variant)];
+    const int level = g_variant == Rampage ? std::min(std::max(g_level - 1, 0), kRampageLevels) : 0;  // (levels done)
+    const bool better = score > best.score || level > best.level;
+    best.score = std::max(best.score, score);
+    best.level = std::max(best.level, level);
+    if (better) Write();
+    rfa::Log("Ruin: %s on %s ended: %d%s%s", g_variant == Walker ? "Walker" : "Rampage", map.c_str(), score,
+             g_variant == Rampage ? (", levels done " + std::to_string(level)).c_str() : "", better ? " (a best)" : "");
+}
+
+}  // namespace ruin_variants
+
+// rfa_ruin_variant([n]) -> the variant the next Total Chaos match plays (0 none, 1 Walker, 2 Rampage); with n, sets it.
+int __cdecl LuaRuinVariant(lua_State* L) {
+    using namespace ruin_variants;
+    if (rfa::game::lua_gettop(L) >= 1) {
+        const int variant = static_cast<int>(rfa::game::lua_tonumber(L, 1));
+        const int before = g_variant;
+        g_variant = variant == Walker || variant == Rampage ? variant : None;
+        if (g_variant != before) rfa::Log("Ruin: next match %s", g_variant == Walker ? "Walker" : g_variant == Rampage ? "Rampage" : "as the game's");
+    }
+    rfa::game::lua_pushnumber(L, g_variant);
+    return 1;
+}
+
+// rfa_ruin_variant_best(map file name, variant) -> best score, best Rampage levels done (0, 0 if never played).
+int __cdecl LuaRuinVariantBest(lua_State* L) {
+    const char* map = rfa::game::lua_tolstring(L, 1, nullptr);
+    const int variant = static_cast<int>(rfa::game::lua_tonumber(L, 2));
+    const ruin_variants::Best best = map ? ruin_variants::BestOf(map, variant) : ruin_variants::Best{};
+    rfa::game::lua_pushnumber(L, best.score);
+    rfa::game::lua_pushnumber(L, best.level);
+    return 2;
+}
+
+void InstallRuinVariants() {
+    using namespace ruin_variants;
+    auto* chaos = reinterpret_cast<DWORD*>(0x10F8400);  // Total Chaos's entry
+    const BYTE exo[] = {0x55, 0x8B, 0xEC, 0x83, 0x3D, 0x74, 0x85, 0x0F, 0x01, 0x01};
+    const BYTE stat[] = {0xE8, 0x62, 0x46, 0x04, 0x00};
+    if (chaos[0x18 / 4] != 0x514420 || chaos[0x3C / 4] != 0x513BE0 || memcmp(reinterpret_cast<const void*>(0x512820), exo, sizeof(exo)) != 0 ||
+        memcmp(reinterpret_cast<const void*>(0x510029), stat, sizeof(stat)) != 0) {
+        rfa::Log("Ruin: the game's Total Chaos isn't as expected; no Walker or Rampage");
+        return;
+    }
+    g_exoLocked = reinterpret_cast<ExoLockedFn>(rfa::HookFunction(0x512820, sizeof(exo), reinterpret_cast<const void*>(&ExoLocked)));
+    if (!g_exoLocked) { rfa::Log("Ruin: hooking the exo lock failed; no Walker or Rampage"); return; }
+    g_roundTime = reinterpret_cast<IntFn>(chaos[0x18 / 4]);
+    g_frame = reinterpret_cast<FrameFn>(chaos[0x3C / 4]);
+    const DWORD roundTime = reinterpret_cast<DWORD>(&RoundTime), frame = reinterpret_cast<DWORD>(&Frame);
+    BYTE call[5];
+    MakeCall(call, 0x510029, reinterpret_cast<const void*>(&HighScore));
+    if (!rfa::PatchCode(&chaos[0x18 / 4], &roundTime, 4) || !rfa::PatchCode(&chaos[0x3C / 4], &frame, 4) ||
+        !rfa::PatchCode(reinterpret_cast<void*>(0x510029), call, sizeof(call))) {
+        rfa::Log("Ruin: patching Total Chaos failed; Walker and Rampage may not work");
+        return;
+    }
+    rfa::Log("Ruin: Walker and Rampage can be played (Wrecking Crew's mode list)");
 }
 
 // The frame's listener step (0x540F50, at 0x541E37) reads the local player (0x8B92D0) and uses his position without a
@@ -2695,6 +3531,9 @@ void InstallCustomMissions() {
     InstallInfestationLevels();
     InstallInfestationWaves();
     InstallInfestationSpecials();
+    infestation_extermination::Install();
+    infestation_enemies::Install();
+    InstallRuinVariants();
     InstallNoPlayerGuard();
     InstallPlayerNotes();
     BYTE steam[5];  // mov edx,[eax+18h] / call edx  ->  call PackInstalled
@@ -3804,6 +4643,16 @@ void __cdecl RegisterLuaFunctions(lua_State* L) {
     lua_register(L, "rfa_text_state", LuaTextState);
     lua_register(L, "rfa_text_end", LuaTextEnd);
     lua_register(L, "rfa_infestation_level_stats", LuaInfestationLevelStats);
+    lua_register(L, "rfa_is_extermination_level", LuaIsExterminationLevel);
+    lua_register(L, "rfa_level_icon", LuaLevelIcon);
+    lua_register(L, "rfa_extermination_won", LuaExterminationWon);
+    lua_register(L, "rfa_extermination_hive_target", LuaExterminationHiveTarget);
+    lua_register(L, "rfa_extermination_hives_destroyed", LuaExterminationHivesDestroyed);
+    lua_register(L, "rfa_extermination_reset", LuaExterminationReset);
+    lua_register(L, "rfa_extermination_wave_count", LuaExterminationWaveCount);
+    lua_register(L, "rfa_infestation_enemy_set", LuaInfestationEnemySet);
+    lua_register(L, "rfa_ruin_variant", LuaRuinVariant);
+    lua_register(L, "rfa_ruin_variant_best", LuaRuinVariantBest);
     rfa::Log("Added rfa_get_setting, rfa_set_setting, rfa_log and the level editor's functions to the game's menu Lua");
     WatchLuaErrors();
     rfa::Log("Lua script errors go to this log (\"Lua error: ...\")");
@@ -3996,6 +4845,19 @@ extern "C" __declspec(dllexport) void __cdecl RFALoader_Log(const char* line, un
     EnterCriticalSection(&g_logQueueLock);
     g_logQueue.append(line, length);
     LeaveCriticalSection(&g_logQueueLock);
+}
+
+// Exported so menus.cpp can draw the Extermination HUD counter.
+extern "C" __declspec(dllexport) int __cdecl RFALoader_ExterminationHiveTarget() {
+    return infestation_extermination::HiveTarget();
+}
+
+extern "C" __declspec(dllexport) int __cdecl RFALoader_ExterminationHivesDestroyed() {
+    return infestation_extermination::DestroyedCount();
+}
+
+extern "C" __declspec(dllexport) int __cdecl RFALoader_IsExterminationLevel() {
+    return infestation_extermination::IsExterminationLevel(infestation_waves::CurrentLevel()) ? 1 : 0;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {

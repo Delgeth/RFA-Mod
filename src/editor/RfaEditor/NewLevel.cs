@@ -42,7 +42,7 @@ namespace RfaEditor;
 /// Infestation's levels keep theirs; its zone group, 1_c0807, names its zone and the game finds it
 /// there). The game reads its tables and strings at start-up.
 /// </summary>
-sealed class NewLevel
+sealed partial class NewLevel
 {
     /// <summary>
     /// Which mode it's for: Ruin's or Infestation's map list, or a custom mission's level (Mission: loaded as Ruin's

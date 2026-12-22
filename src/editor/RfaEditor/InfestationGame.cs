@@ -43,7 +43,7 @@ static class InfestationGame
     /// <summary>The level's script for a setup, as the handler's buffer.</summary>
     public static byte[] Script(Workspace workspace, InfestationSetup setup, string level)
     {
-        uint owner = setup.Rounds[0].Objectives[0].Marker;
+        uint owner = setup.FirstMarker;
         LogicScript script = InfestationScript.Build(Template(workspace, setup.Kind), setup, owner, level);
         return script.Write();
     }
@@ -72,6 +72,10 @@ static class InfestationGame
         // mp_levels.xtbl
         string levels = Encoding.Latin1.GetString(workspace.Read(Tables, "mp_levels.xtbl"));
         if (Row(levels, "mp_level_list", "Filename", level) == null) throw new InvalidDataException($"mp_levels.xtbl has no row for {level}: make the level with New level (Infestation)");
+        var hives = setup.IsExtermination
+            ? setup.Rounds.SelectMany(r => r.Objectives).Select(o => o.Building).Where(b => b != ZoneObject.None).Distinct().ToList()
+            : [];
+        int hiveCount = hives.Count;
         var changes = new (string Tag, string Text)[]
         {
             ("resource_reservation", InfestationSetup.SpawnResources),
@@ -84,6 +88,16 @@ static class InfestationGame
             ("RFA_Tentacles_Per_Group", setup.TentaclesPerGroup.ToString(System.Globalization.CultureInfo.InvariantCulture)),
             ("RFA_Monoliths_From_Wave", setup.MonolithsFromWave.ToString(System.Globalization.CultureInfo.InvariantCulture)),
             ("RFA_Monoliths_Per_Group", setup.MonolithsPerGroup.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            // (read by RFA-Mod's loader, not the game: Extermination game type and hive target)
+            ("RFA_Extermination", setup.IsExtermination ? "True" : "False"),
+            ("RFA_Extermination_Hives", hiveCount.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            // (the hive buildings' handles: the loader counts a hive when the game destroys the object it names)
+            // (each wave's, ";" between waves: a wave is passed when all of its hives are down)
+            ("RFA_Extermination_Hive_Handles", hives.Count > 0
+                ? string.Join(";", setup.HiveWaves.Select(r => string.Join(" ", r.Objectives.Select(o => o.Building).Where(b => b != ZoneObject.None).Select(h => h.ToString("X8")))))
+                : "None"),
+            // (the map list's icon for the level: the pre-game screen's)
+            ("RFA_Icon", setup.Icon.Trim().Length > 0 || setup.IsExtermination ? setup.IconOrDefault : "None"),
         };
         var missing = new List<string>();
         foreach (var (tag, text) in changes)
@@ -92,7 +106,7 @@ static class InfestationGame
             else missing.Add(tag);
         }
         workspace.WriteOverride(Tables, "mp_levels.xtbl", Encoding.Latin1.GetBytes(levels));
-        said.Add($"mp_levels.xtbl: {level}'s row ({(setup.IsDefend ? "defend" : "survive")}, spawn resources {InfestationSetup.SpawnResources}, music {setup.Music})" +
+        said.Add($"mp_levels.xtbl: {level}'s row ({(setup.IsDefend ? "defend" : setup.IsExtermination ? "extermination" : "survive")}, spawn resources {InfestationSetup.SpawnResources}, music {setup.Music})" +
                  (missing.Count > 0 ? $"; it has no {string.Join(", ", missing)}" : ""));
 
         // rf4_mp_pregame.xtbl
@@ -102,18 +116,28 @@ static class InfestationGame
                       ?? throw new InvalidDataException("rf4_mp_pregame.xtbl has no row for mp_inf06 to copy");
         foreach (var (tag, text) in new[] { ("display_1", tags.Line1), ("display_2", tags.Line2), ("display_3", tags.Line3) })
             pregame = WithRowTag(pregame, "pregame", "Name", level, tag, text) ?? pregame;
-        string icon = setup.IsDefend
-            ? "<icon_id>map_icon_defend</icon_id><short_name>MP_ICON_DEFEND_SHORT</short_name><long_name>MP_ICON_DEFEND_LONG</long_name>"
-            : "<icon_id>map_icon_kill</icon_id><short_name>MP_ICON_SURVIVE_SHORT</short_name><long_name>MP_ICON_SURVIVE_LONG</long_name>";
+        // The icon and its two names: the mode's name above it, and (Extermination) the level's own line describing the mode in
+        // the box under it (a string of the level's, so each level can say its own).
+        string modeLong = InfestationSetup.StringPrefix(level) + "_MODE_LONG";
+        (string iconId, string shortName, string longName) iconInfo = setup.IsDefend
+            ? (setup.IconOrDefault, "MP_ICON_DEFEND_SHORT", "MP_ICON_DEFEND_LONG")
+            : setup.IsExtermination
+            ? (setup.IconOrDefault, "MP_ICON_EXTERMINATE_SHORT", modeLong)
+            : (setup.IconOrDefault, "MP_ICON_SURVIVE_SHORT", "MP_ICON_SURVIVE_LONG");
+        string icon = $"<icon_id>{iconInfo.iconId}</icon_id><short_name>{iconInfo.shortName}</short_name><long_name>{iconInfo.longName}</long_name>";
         pregame = WithRowBlock(pregame, "pregame", "Name", level, "icon_info", $"<icon_info><icon>{icon}</icon></icon_info>") ?? pregame;
         workspace.WriteOverride(Tables, "rf4_mp_pregame.xtbl", Encoding.Latin1.GetBytes(pregame));
-        said.Add($"rf4_mp_pregame.xtbl: its pre-game lines and the {(setup.IsDefend ? "defend" : "survive")} icon");
+        said.Add($"rf4_mp_pregame.xtbl: its pre-game lines and the {(setup.IsDefend ? "defend" : setup.IsExtermination ? "extermination" : "survive")} icon ({iconInfo.iconId})");
 
         // The strings, in every language.
         var strings = new List<(string Tag, string Text)>
         {
             (tags.Line1, setup.Line1), (tags.Line2, setup.Line2), (tags.Line3, setup.Line3),
             (tags.Banner, setup.Line1.ToUpperInvariant()), (tags.Description, setup.Description),
+            (iconInfo.shortName, setup.IsDefend ? "Defend" : setup.IsExtermination ? "EXTERMINATION" : "Survive"),
+            (iconInfo.longName, setup.IsDefend ? "Defend Objective"
+                                : setup.IsExtermination ? (setup.ModeDescription.Trim().Length > 0 ? setup.ModeDescription.Trim() : "Destroy every alien hive")
+                                : "Survival"),
         };
         if (setup.AreaBanners)
             for (int i = 0; i < setup.Rounds.Count; i++)

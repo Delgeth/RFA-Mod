@@ -40,6 +40,10 @@ public sealed class InfestationSetup
     public string Line3 { get; set; } = "";
     /// <summary>The level's description in the lobby (mp_levels Description).</summary>
     public string Description { get; set; } = "";
+    /// <summary>The mode's icon on the pre-game screen and in the map list ("" for the kind's own: see <see cref="Icons"/>).</summary>
+    public string Icon { get; set; } = "";
+    /// <summary>Extermination: the line under the icon on the pre-game screen (its long name), describing the mode.</summary>
+    public string ModeDescription { get; set; } = "Destroy every alien hive";
     /// <summary>The order of the areas or rounds: as the game's maps (Survive at random, Defend in order), or else.</summary>
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public InfestationOrder Order { get; set; } = InfestationOrder.AsTheGames;
@@ -66,6 +70,21 @@ public sealed class InfestationSetup
     public static readonly string[] Announcers =
         ["", "mp_map_alpha", "mp_map_bravo", "mp_map_charlie", "mp_map_delta", "mp_map_echo", "mp_map_foxtrot", "mp_map_golf", "mp_map_hotel"];
     public static readonly string[] Musics = ["MP_Alpha", "MP_Bravo", "MP_Charlie", "MP_Delta", "MP_Echo", "MP_Foxtrot", "MP_Golf", "MP_Hotel"];
+
+    /// <summary>
+    /// Icons the pre-game screen and the map list can show for the mode (the game's map icons, from its tables and
+    /// interface scripts); "" for the kind's own (Survive map_icon_kill, Defend map_icon_defend, Extermination
+    /// map_icon_destroy). Only the first few are certainly loaded on those screens (the game's MP interface uses them).
+    /// </summary>
+    public static readonly string[] Icons =
+    [
+        "", "map_icon_destroy", "map_icon_skull", "map_icon_kill", "map_icon_defend", "map_icon_repair",
+        "map_icon_monolith", "map_icon_tentacle", "map_icon_demo", "map_icon_raid", "map_icon_objective", "map_icon_bad",
+        "map_icon_generator", "map_icon_tank",
+    ];
+
+    /// <summary>The icon the kind shows when <see cref="Icon"/> is "".</summary>
+    public string IconOrDefault => Icon.Trim().Length > 0 ? Icon.Trim() : IsDefend ? "map_icon_defend" : IsExtermination ? "map_icon_destroy" : "map_icon_kill";
 
     /// <summary>The spawn resources every Infestation level must use: a level's own copy reloads its slot after the player is made, destroying him.</summary>
     public const string SpawnResources = "mp_infestation_base";
@@ -104,6 +123,22 @@ public sealed class InfestationSetup
     }
 
     public bool IsDefend => Kind == InfestationKind.Defend;
+    /// <summary>Extermination: destroy multiple alien hives, survive as many waves as possible.</summary>
+    public bool IsExtermination => Kind == InfestationKind.Extermination;
+
+    /// <summary>Extermination's waves: the rounds with at least one hive (a building), in order; one with none isn't played or counted.</summary>
+    [JsonIgnore]
+    public List<InfestationRound> HiveWaves => Rounds.Where(r => r.Objectives.Any(o => o.Building != ZoneObject.None)).ToList();
+
+    /// <summary>The waves the level has: Extermination's waves with hives, else the waves to win.</summary>
+    [JsonIgnore]
+    public int WaveCap => IsExtermination ? HiveWaves.Count : MaxWaves;
+
+    /// <summary>The marker the script hangs from: the first area's or round's (Extermination: the first wave with a hive's).</summary>
+    [JsonIgnore]
+    public uint FirstMarker => IsExtermination
+        ? HiveWaves[0].Objectives.First(o => o.Building != ZoneObject.None).Marker
+        : Rounds[0].Objectives[0].Marker;
 
     /// <summary>
     /// The first part of the level's own string tags (MP_&lt;LEVEL&gt;_DISPLAY_1 and so on). The game's script keeps a
@@ -119,8 +154,8 @@ public sealed class InfestationSetup
     /// <summary>The string tag of a Survive area's own banner (shown while it is the wave's objective): MP_&lt;LEVEL&gt;_AREA_N_UC.</summary>
     public static string AreaBannerTag(string level, int area) => $"{StringPrefix(level)}_AREA_{area + 1}_UC";
 
-    /// <summary>Whether a Survive area has a banner of its own (else the level's, line 1).</summary>
-    public bool AreaBanners => !IsDefend && Rounds.Any(r => r.Banner.Trim().Length > 0);
+    /// <summary>Whether a Survive area has a banner of its own (else the level's, line 1). Extermination has none.</summary>
+    public bool AreaBanners => Kind == InfestationKind.Survive && Rounds.Any(r => r.Banner.Trim().Length > 0);
 
     /// <summary>The level's own string tags: the pre-game lines, the banner (line 1 in capitals) and the description.</summary>
     public static (string Line1, string Line2, string Line3, string Banner, string Description) Tags(string level)
@@ -136,6 +171,26 @@ public sealed class InfestationSetup
     /// <summary>What stops it being built, or null.</summary>
     public string? Problem()
     {
+        if (IsExtermination)
+        {
+            // (only waves with hives count: one with none isn't played, and the level's waves are those with hives)
+            var counted = HiveWaves;
+            if (counted.Count == 0) return "it has no wave with a hive: give a wave an objective and its hive (a building)";
+            if (counted.Count > MostRounds) return $"it has {counted.Count} waves with hives; at most {MostRounds}";
+            for (int i = 0; i < counted.Count; i++)
+            {
+                InfestationRound r = counted[i];
+                string which = $"wave {i + 1}";
+                if (r.Objectives.Count > MostPerRound) return $"{which} has {r.Objectives.Count} hives; at most {MostPerRound}";
+                if (r.Objectives.Any(o => o.Building == ZoneObject.None)) return $"{which} has an objective with no hive (pick its building, or remove it)";
+                if (r.Objectives.Any(o => o.Marker == ZoneObject.None)) return $"{which} has a hive with no objective marker (player starts)";
+                if (r.SpecialTroops.Count > MostPerRound) return $"{which} has {r.SpecialTroops.Count} special enemies; at most {MostPerRound}";
+            }
+            var hiveMarkers = counted.SelectMany(r => r.Objectives).Select(o => o.Marker).ToList();
+            if (hiveMarkers.Distinct().Count() != hiveMarkers.Count) return "two hives use the same objective marker";
+            if (MaxWaves is < 1 or > 99) return "the waves to survive are outside 1 to 99";
+            return null;
+        }
         if (Rounds.Count == 0) return IsDefend ? "it has no rounds: add one, with an objective and its building" : "it has no objective areas: add one";
         if (Rounds.Count > MostRounds) return $"it has {Rounds.Count} {(IsDefend ? "rounds" : "areas")}; at most {MostRounds}";
         for (int i = 0; i < Rounds.Count; i++)
@@ -162,12 +217,12 @@ public sealed class InfestationSetup
     }
 }
 
-public enum InfestationKind { Survive, Defend }
+public enum InfestationKind { Survive, Defend, Extermination }
 
-/// <summary>The order of the areas (Survive) or rounds (Defend): as the game's maps of the kind, one after another, or at random.</summary>
+/// <summary>The order of the areas (Survive), rounds (Defend) or waves (Extermination): as the game's maps of the kind, one after another, or at random.</summary>
 public enum InfestationOrder { AsTheGames, InOrder, AtRandom }
 
-/// <summary>A Survive area (one objective) or a Defend round (its objectives), and the special enemies it brings.</summary>
+/// <summary>A Survive area (one objective), a Defend round (its objectives) or an Extermination wave (its hives), and the special enemies it brings.</summary>
 public sealed class InfestationRound
 {
     public List<InfestationObjective> Objectives { get; set; } = [];

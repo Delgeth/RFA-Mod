@@ -45,6 +45,8 @@ interface IInfestationLevel
     float? InfestationGroundAt(float x, float z);
     /// <summary>Makes the nav mesh again over the ground, round the chunks standing on it; what happened, for the builder to say.</summary>
     string InfestationNavMeshRoundChunks();
+    /// <summary>One of the game's interface textures (a map icon), for a preview; null if it can't be found.</summary>
+    System.Windows.Media.Imaging.BitmapSource? InfestationTexture(string name);
 }
 
 /// <summary>
@@ -71,7 +73,8 @@ sealed class InfestationBuilder : Window
     bool changed;
 
     readonly RadioButton survive = new() { Content = "Survive", Margin = new Thickness(0, 0, 14, 0) };
-    readonly RadioButton defend = new() { Content = "Defend" };
+    readonly RadioButton defend = new() { Content = "Defend", Margin = new Thickness(0, 0, 14, 0) };
+    readonly RadioButton exterminate = new() { Content = "Extermination" };
     readonly TextBlock kindNote = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.75, Margin = new Thickness(0, 4, 0, 8) };
     readonly ListBox rounds = new() { Height = 150 };
     readonly TextBlock roundsTitle = new() { FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) };
@@ -83,6 +86,11 @@ sealed class InfestationBuilder : Window
     readonly CheckBox endless = new() { Content = "Endless enemies while a wave is on", Margin = new Thickness(0, 6, 0, 0) };
     readonly ComboBox announcer = new() { Width = 170 };
     readonly ComboBox music = new() { Width = 170 };
+    readonly ComboBox icon = new() { Width = 170 };
+    readonly System.Windows.Controls.Image iconPreview = new() { Width = 40, Height = 40, Margin = new Thickness(8, 0, 0, 0), Stretch = Stretch.Uniform };
+    readonly Border iconBox = new() { Width = 48, Height = 48, Margin = new Thickness(8, 0, 0, 0), Background = new SolidColorBrush(Color.FromRgb(0x14, 0x14, 0x18)),
+                                      CornerRadius = new CornerRadius(4), BorderThickness = new Thickness(1), BorderBrush = new SolidColorBrush(Color.FromRgb(0x50, 0x50, 0x58)) };
+    readonly TextBox modeDescription = new() { Width = 320 };
     readonly TextBox line1 = new(), line2 = new(), line3 = new(), description = new() { TextWrapping = TextWrapping.Wrap, AcceptsReturn = false };
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85, Margin = new Thickness(0, 8, 0, 0) };
     readonly TextBox areaBanner = new() { Width = 260, Margin = new Thickness(6, 0, 0, 0) };
@@ -160,10 +168,12 @@ sealed class InfestationBuilder : Window
         var kinds = new StackPanel { Orientation = Orientation.Horizontal };
         kinds.Children.Add(survive);
         kinds.Children.Add(defend);
+        kinds.Children.Add(exterminate);
         page.Children.Add(kinds);
         page.Children.Add(kindNote);
         survive.Checked += (_, _) => SetKind(InfestationKind.Survive);
         defend.Checked += (_, _) => SetKind(InfestationKind.Defend);
+        exterminate.Checked += (_, _) => SetKind(InfestationKind.Extermination);
 
         // The areas or rounds
         var middle = new Grid();
@@ -283,6 +293,27 @@ sealed class InfestationBuilder : Window
             setup.Music = m;
             Changed();
         };
+        foreach (string i in InfestationSetup.Icons) icon.Items.Add(i.Length == 0 ? "(the mode's own)" : i);
+        iconPreview.Margin = new Thickness(0);
+        iconBox.Child = iconPreview;
+        page.Children.Add(MakeRow(new TextBlock { Text = "Mode icon", Width = 150, VerticalAlignment = VerticalAlignment.Center }, icon, iconBox,
+                              new TextBlock { Text = "Under it", Margin = new Thickness(16, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center }, modeDescription));
+        icon.ToolTip = "The icon on the pre-game screen and in the map list. The game's map icons; map_icon_destroy, _skull, _kill, _defend and _repair " +
+                       "are the ones its multiplayer screens use, so they surely show; the others may not be loaded there (try them).";
+        modeDescription.ToolTip = "Extermination: the line in the box under the icon on the pre-game screen, describing the mode";
+        icon.SelectionChanged += (_, _) =>
+        {
+            if (filling || icon.SelectedIndex < 0) return;
+            setup.Icon = InfestationSetup.Icons[icon.SelectedIndex];
+            ShowIcon();
+            Changed();
+        };
+        modeDescription.TextChanged += (_, _) =>
+        {
+            if (filling) return;
+            setup.ModeDescription = modeDescription.Text;
+            Changed();
+        };
         page.Children.Add(Heading("Enemy spawn points and leap nodes"));
         page.Children.Add(MakeRow(
             new TextBlock { Text = "Spawn points", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) }, spawnCount,
@@ -390,21 +421,46 @@ sealed class InfestationBuilder : Window
 
     // ---- Showing the setup ---------------------------------------------------------------------------------------------
 
+    /// <summary>The picked icon (or the mode's own) in the box beside the picker; "?" if the game's files don't have it.</summary>
+    void ShowIcon()
+    {
+        string name = setup.IconOrDefault;
+        var picture = level.InfestationTexture(name);
+        iconPreview.Source = picture;
+        iconBox.ToolTip = picture != null ? $"{name} ({picture.PixelWidth} x {picture.PixelHeight})" : $"{name}: not found in the game's textures";
+        iconBox.Opacity = picture != null ? 1 : 0.4;
+    }
+
     void Fill()
     {
         filling = true;
-        survive.IsChecked = !setup.IsDefend;
-        defend.IsChecked = setup.IsDefend;
+        survive.IsChecked = setup.Kind == InfestationKind.Survive;
+        defend.IsChecked = setup.Kind == InfestationKind.Defend;
+        exterminate.IsChecked = setup.Kind == InfestationKind.Extermination;
         kindNote.Text = setup.IsDefend
             ? "Defend (as Alpha, Bravo, Charlie, Echo): rounds of buildings to keep standing, one round after another (round = wave, cycling). " +
               "A wave is passed when its enemies are dead while a building stands; players repair them. Tentacles take part."
+            : setup.IsExtermination
+            ? "Extermination: destroy the alien hives. The waves come in order, each with its hives to destroy, and enemies keep coming " +
+              "(endless spawning, always) until the wave's hives are all down: that ends the wave. Its hives are marked during it; ones " +
+              "destroyed stay rubble in later waves (the game rebuilds the level after each wave; RFA-Mod's loader knocks them down again). " +
+              "When every hive is down the match is won: the scoreboard (hives destroyed, no kills), then only the main menu. Hives are " +
+              "destructible buildings (rfg_movers) placed on the level; tentacles take part."
             : "Survive (as Delta, Foxtrot, Golf, Hotel): each wave one of the areas below is the objective, picked at random; " +
               "a wave is passed when its enemies are dead. Tentacles are ignored unless an area brings one.";
-        roundsTitle.Text = setup.IsDefend ? "Rounds (in order)" : "Areas (one at random each wave)";
-        waves.Text = setup.MaxWaves.ToString(CultureInfo.InvariantCulture);
-        endless.IsChecked = setup.EndlessSpawning;
+        roundsTitle.Text = setup.IsDefend ? "Rounds (in order)" : setup.IsExtermination ? "Waves (hives to destroy)" : "Areas (one at random each wave)";
+        // (Extermination: its waves are those with hives; the box shows how many, and can't be changed)
+        waves.Text = setup.WaveCap.ToString(CultureInfo.InvariantCulture);
+        waves.IsEnabled = !setup.IsExtermination;
+        waves.ToolTip = setup.IsExtermination ? "Extermination: the waves with hives (a wave with none isn't played or counted)" : null;
+        endless.IsChecked = setup.EndlessSpawning || setup.IsExtermination;
+        endless.IsEnabled = !setup.IsExtermination;  // (Extermination: always)
         announcer.SelectedIndex = Math.Max(0, Array.IndexOf(InfestationSetup.Announcers, setup.Announcer));
         music.SelectedItem = InfestationSetup.Musics.Contains(setup.Music) ? setup.Music : InfestationSetup.Musics[5];
+        icon.SelectedIndex = Math.Max(0, Array.IndexOf(InfestationSetup.Icons, setup.Icon.Trim()));
+        ShowIcon();
+        modeDescription.Text = setup.ModeDescription;
+        modeDescription.IsEnabled = setup.IsExtermination;
         line1.Text = setup.Line1;
         line2.Text = setup.Line2;
         line3.Text = setup.Line3;
@@ -439,7 +495,7 @@ sealed class InfestationBuilder : Window
         for (int i = 0; i < setup.Rounds.Count; i++)
         {
             InfestationRound r = setup.Rounds[i];
-            rounds.Items.Add($"{(setup.IsDefend ? "Round" : "Area")} {i + 1}: {r.Objectives.Count} objective(s), {r.SpecialTroops.Count} special");
+            rounds.Items.Add($"{(setup.IsDefend ? "Round" : setup.IsExtermination ? "Wave" : "Area")} {i + 1}: {r.Objectives.Count} objective(s), {r.SpecialTroops.Count} special");
         }
         rounds.SelectedIndex = setup.Rounds.Count == 0 ? -1 : Math.Clamp(pick, 0, setup.Rounds.Count - 1);
         filling = false;
@@ -462,7 +518,7 @@ sealed class InfestationBuilder : Window
             objectives.SelectedIndex = r.Objectives.Count == 0 ? -1 : Math.Clamp(was, 0, r.Objectives.Count - 1);
         }
         areaBanner.Text = Round?.Banner ?? "";
-        areaBanner.IsEnabled = !setup.IsDefend && Round != null;
+        areaBanner.IsEnabled = setup.Kind == InfestationKind.Survive && Round != null;
         filling = false;
         FillObjective();
     }
@@ -484,6 +540,10 @@ sealed class InfestationBuilder : Window
             text += o.Building == ZoneObject.None ? ", no building yet"
                     : Find(o.Building) is { } b ? $", defends {InfestationZones.Describe(b, level.InfestationClassName)}, repair to {o.RepairCap * 100:0}%"
                     : $", building {o.Building:X8} (not in the level!)";
+        else if (setup.IsExtermination)
+            text += o.Building == ZoneObject.None ? ", no hive yet"
+                    : Find(o.Building) is { } b ? $", hive {InfestationZones.Describe(b, level.InfestationClassName)}"
+                    : $", hive {o.Building:X8} (not in the level!)";
         return text;
     }
 
@@ -513,7 +573,7 @@ sealed class InfestationBuilder : Window
     {
         if (filling || setup.Kind == kind) return;
         setup.Kind = kind;
-        // Survive has one objective per area: a Defend round of several becomes several areas.
+        // Survive has one objective per area: a Defend round or Extermination wave of several becomes several areas.
         if (kind == InfestationKind.Survive)
         {
             var areas = new List<InfestationRound>();
@@ -524,6 +584,14 @@ sealed class InfestationBuilder : Window
                     areas.Add(new InfestationRound { Objectives = [r.Objectives[i]], SpecialTroops = i == 0 ? r.SpecialTroops : [.. r.SpecialTroops] });
             }
             setup.Rounds = areas;
+        }
+        // Extermination keeps its waves as-is (each wave's objectives are the hives to destroy).
+        // Default pre-game lines: mode name on line 2, mode description on line 3.
+        if (kind == InfestationKind.Extermination)
+        {
+            if (setup.Line2.Trim().Length == 0) setup.Line2 = "Extermination";
+            if (setup.Line3.Trim().Length == 0)
+                setup.Line3 = "Destroy all alien hives. Each wave has hives to destroy; the wave is passed when all its hives are down.";
         }
         Changed();
         Fill();
@@ -570,12 +638,12 @@ sealed class InfestationBuilder : Window
     void AddObjective(uint marker)
     {
         if (RoundToAddTo() is not { } r) return;
-        if (setup.Rounds.Any(x => x.Objectives.Any(o => o.Marker == marker)) && !setup.IsDefend)
+        if (setup.Rounds.Any(x => x.Objectives.Any(o => o.Marker == marker)) && setup.Kind == InfestationKind.Survive)
         {
             Say($"The marker {marker:X8} is already an area's objective.");
             return;
         }
-        if (!setup.IsDefend && r.Objectives.Count > 0)
+        if (setup.Kind == InfestationKind.Survive && r.Objectives.Count > 0)
         {
             // Survive: one objective per area; another goes into an area of its own.
             if (setup.Rounds.Count >= InfestationSetup.MostRounds) { Say($"At most {InfestationSetup.MostRounds} areas."); return; }
@@ -615,9 +683,10 @@ sealed class InfestationBuilder : Window
             Say("The level has no marker to copy: add a multi_object_marker with + first (marker_type \"Infestation objective\"), then Use picked marker.");
             return;
         }
-        // Defend, with a building picked: the marker goes on it, and the building is its objective's.
-        ZoneObject? building = setup.IsDefend && level.InfestationPicked is { } picked && InfestationZones.IsBuilding(picked) ? picked : null;
-        if (building != null) Stick(marker, building);
+        // Defend, with a building picked: the marker goes on it. Extermination, with a building picked: the building is the hive to destroy;
+        // the marker (and player starts) stay where the view points, not on the hive.
+        ZoneObject? building = (setup.IsDefend || setup.IsExtermination) && level.InfestationPicked is { } picked && InfestationZones.IsBuilding(picked) ? picked : null;
+        if (building != null && setup.IsDefend) Stick(marker, building);
         level.InfestationZoneChanged(added);
         level.InfestationPick(marker);
         Say($"A new objective marker ({marker.Handle:X8}) at {Where(marker.Placement.Position)}" +
@@ -628,7 +697,7 @@ sealed class InfestationBuilder : Window
             objective.Building = building.Handle;
             Changed();
             FillRound();
-            Say($"A new objective marker ({marker.Handle:X8}) on the building {building.Handle:X8}, its player starts where the view points.");
+            Say($"A new objective marker ({marker.Handle:X8}) with the {(setup.IsDefend ? "building" : "hive")} {building.Handle:X8}, its player starts where the view points.");
         }
     }
 
@@ -657,7 +726,7 @@ sealed class InfestationBuilder : Window
 
     void UsePickedBuilding()
     {
-        if (!setup.IsDefend) { Say("Buildings are for Defend levels."); return; }
+        if (!setup.IsDefend && !setup.IsExtermination) { Say("Buildings are for Defend and Extermination levels."); return; }
         if (Objective is not { } o) { Say("Pick an objective in the list first."); return; }
         if (level.InfestationPicked is not { } picked || !InfestationZones.IsBuilding(picked))
         {
@@ -665,7 +734,7 @@ sealed class InfestationBuilder : Window
             return;
         }
         o.Building = picked.Handle;
-        StickMarker(o, picked);
+        if (setup.IsDefend) StickMarker(o, picked);
         Changed();
         FillRound();
     }
@@ -753,7 +822,7 @@ sealed class InfestationBuilder : Window
         FillRounds(setup.Rounds.IndexOf(r));
         Say(living.Count == 0
             ? $"Added the game's {rigName}, but nothing of it is a monolith's stump or a tentacle to bring alive."
-            : $"Added the game's {rigName}; {added} of its special enemies in {(setup.IsDefend ? "round" : "area")} {setup.Rounds.IndexOf(r) + 1}. Saving brings its models in.");
+            : $"Added the game's {rigName}; {added} of its special enemies in {(setup.IsDefend ? "round" : setup.IsExtermination ? "wave" : "area")} {setup.Rounds.IndexOf(r) + 1}. Saving brings its models in.");
     }
 
     void AddSpawnRing()
@@ -941,7 +1010,7 @@ sealed class InfestationBuilder : Window
         }
         List<string> found = RunChecks();
         int problems = found.Count(l => l.StartsWith('!'));
-        Say($"Built ({(setup.IsDefend ? "Defend" : "Survive")}, {setup.Rounds.Count} {(setup.IsDefend ? "round(s)" : "area(s)")}). " +
+        Say($"Built ({(setup.IsDefend ? "Defend" : setup.IsExtermination ? "Extermination" : "Survive")}, {setup.Rounds.Count} {(setup.IsDefend ? "round(s)" : setup.IsExtermination ? "wave(s)" : "area(s)")}). " +
             (problems > 0 ? $"The checks found {problems} problem(s): see Checks. " : "") +
             (test ? "Exporting it to user_maps\\projects\\..." : "Export the level (or Build and test) to play it; restart the game for its rows and strings."));
         foreach (string line in log) level.InfestationLog("  " + line);

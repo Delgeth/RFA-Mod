@@ -1806,6 +1806,9 @@ public partial class LevelEditor
         ShowReticle(ReticleLook.Free, null);
         // B: up a level in the chunk browser, or closes the list; X closes it.
         if (pressed.HasFlag(PadButtons.B) && chunkPath.Count > 0) { ChunkFolderUp(); return; }
+        // D-pad left and right: the last or next section.
+        if (pressed.HasFlag(PadButtons.DpadLeft)) { StepAddSection(-1); return; }
+        if (pressed.HasFlag(PadButtons.DpadRight)) { StepAddSection(1); return; }
         if (pressed.HasFlag(PadButtons.B) || pressed.HasFlag(PadButtons.X)) { AddPopup.IsOpen = false; ViewArea.Focus(); return; }
         if (pressed.HasFlag(PadButtons.A) && AddList.SelectedItem is ListBoxItem { Tag: { } chosen })
         {

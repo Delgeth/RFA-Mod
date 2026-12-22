@@ -321,9 +321,21 @@ static class LevelExport
             string? archive = OwnArchive(workspace, level);
             if (!Check(owner, level, archive != null, content)) return 1;
             LevelMenu? menu = WithTableRows(workspace, content, archive != null ? MenuOf(workspace, level) : null);
-            Answers? answers = AskExport(owner, root, level, archive != null, menu?.Mode, workspace.OverridesFolder, workspace.GameFolder);
+            // A map's name in the game's menus is its title: the window starts with it, and a title changed there renames it.
+            string? menuName = archive != null && menu?.Mode != null ? NewLevel.MenuName(workspace, level) : null;
+            Answers? answers = AskExport(owner, root, level, archive != null, menu?.Mode, workspace.OverridesFolder, workspace.GameFolder, menuName);
             if (answers == null) return 1;
             LevelInfo details = answers.Info;
+            string title = details.Title.Best().Trim();
+            if (menuName != null && !title.Equals(menuName, StringComparison.Ordinal) && NewLevel.MenuNameProblem(title) == null)
+            {
+                foreach (string line in NewLevel.Rename(workspace, level, title))
+                {
+                    EditorLog.Write($"Export level {level}: renamed: {line}");
+                    log?.Invoke($"Export level: {level} renamed: {line}");
+                }
+                menu = WithTableRows(workspace, content, MenuOf(workspace, level));  // (its strings as they are now)
+            }
             Dictionary<string, byte[]>? replacements = archive != null ? answers.Replacements : null;
             string fileName = PackfileName(details, archive != null ? Path.GetFileName(archive) : null);
             // To test: straight into user_maps\projects\ (it loads last, so it wins over an installed copy), no file to save.
@@ -381,12 +393,13 @@ static class LevelExport
     /// More options its id, its settings file and which of your overrides go with it. Null if cancelled.
     /// </summary>
     public static Answers? AskExport(Window? owner, string root, string levelName, bool own, string? listedMode,
-                                     string overridesFolder, string gameFolder)
+                                     string overridesFolder, string gameFolder, string? menuName = null)
     {
         string detailsFile = DetailsFile(root, levelName);
         Details details;
         try { details = File.Exists(detailsFile) ? JsonSerializer.Deserialize<Details>(File.ReadAllText(detailsFile), DetailsJson) ?? new() : new(); }
         catch (Exception ex) when (ex is IOException or JsonException) { details = new(); }
+        if (menuName != null) details.Title = menuName;  // (a map's title is its name in the game's menus)
         if (details.Title.Length == 0) details.Title = levelName;
         if (!details.Id.Contains('.')) details.Id = LevelInfo.IdFrom(details.Author, details.Title);
         details.Version = SemVersion.FromLoose(details.Version).ToString();
@@ -435,7 +448,9 @@ static class LevelExport
             return box;
         }
         Grid grid = NewGrid();
-        TextBox title = Field(grid, "Title", details.Title, "The name players see");
+        TextBox title = Field(grid, "Title", details.Title, menuName != null
+            ? "The name players see, in the launcher and in the game's map list (changing it here renames the map, as Rename level does)"
+            : "The name players see");
         TextBox author = Field(grid, "Author", details.Author, "Your name");
         TextBox version = Field(grid, "Version", details.Version, "1.0.0 to start; give each update a higher one (1.1.0, 2.0.0)");
         TextBox description = Field(grid, "Description", details.Description, "A line or two (optional)", tall: true);
@@ -524,6 +539,7 @@ static class LevelExport
                 MadeWith = "RFA-Mod editor",
             };
             if (info.Problem() is { } wrong) { problem.Text = wrong; return; }
+            if (menuName != null && NewLevel.MenuNameProblem(title.Text) is { } badName) { problem.Text = "Title: " + badName; return; }
             if (own)
                 try { ReadSettings(root, levelName); }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { problem.Text = ex.Message; return; }

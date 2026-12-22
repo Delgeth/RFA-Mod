@@ -1076,62 +1076,20 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     {
         AddList.Items.Clear();
         ShowAddPath();
+        ShowAddTabs();
         if (chunkPath.Count > 0)
         {
             // In the chunk browser: only chunks.
             FillChunkBrowser(filter);
             return;
         }
-        var kinds = zone.Objects
-            .GroupBy(o => (Class: names.Class(o.ClassHash), Label: Label(o).StartsWith('#') ? "" : Label(o)))
-            .Select(g => (g.Key.Class, g.Key.Label, Example: g.First(), Count: g.Count(), Kind: KindOf(g.First())))
-            .Where(k => filter.Length == 0 || k.Class.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-                        k.Label.Contains(filter, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(k => ObjectKind.All.IndexOf(k.Kind)).ThenBy(k => k.Label.Length == 0 ? k.Class : k.Label, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (kinds.Count > 0) AddList.Items.Add(AddListHeading("COPY ONE OF THIS FILE'S"));
-        foreach (var (className, label, example, count, kind) in kinds)
-            AddList.Items.Add(AddListRow(kind, label.Length > 0 ? label : className, label.Length > 0 ? className : null, count.ToString("N0"),
-                                         $"{className}: {count:N0} in this file. A copy of one is added where the middle of the view points.", example));
-
-        // An invisible wall (see LevelEditor.Barriers.cs).
-        if (barrierFile != null && (filter.Length == 0 || "invisible wall barrier collision".Contains(filter, StringComparison.OrdinalIgnoreCase)))
+        FillAddSection(addSection, filter);
+        // Searching one section and nothing there: everything that matches.
+        if (filter.Length > 0 && addSection != AddSection.All && !AddListHasChoices())
         {
-            AddList.Items.Add(AddListHeading("INVISIBLE WALL"));
-            AddList.Items.Add(AddListRow(ObjectKind.Regions, "Invisible wall", "invisible_barrier", "",
-                                         "A wall the player can't go through and nobody sees: a box 10 m wide, 10 m high and 1 m thick, standing where the " +
-                                         "middle of the view points (its bb resizes it). It goes into the zone's terrain file on saving.", new BarrierChoice()));
+            AddList.Items.Add(AddListNote($"Nothing in {AddSections.First(x => x.Section == addSection).Title} is called that; from everything:"));
+            FillAddSection(AddSection.All, filter);
         }
-
-        // Any chunk of the game's (or the Guerrilla world's): buildings and props from every level, to browse (see LevelEditor.ChunkBrowser.cs).
-        FillChunkBrowser(filter);
-
-        if (context.Assets.ZoneSchema is not { } schema) return;
-        bool Matches(SchemaClass type) => filter.Length == 0 || type.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-                                          type.Description?.Contains(filter, StringComparison.OrdinalIgnoreCase) == true;
-        var classes = schema.Classes.Where(c => c.CantMake == null && Matches(c))
-            .Select(c => (Class: c, Kind: ObjectKind.Of(c.ZoneClassNames[0], false), Title: c.Description is { Length: > 0 } title ? title : c.Name))
-            .OrderBy(c => ObjectKind.All.IndexOf(c.Kind)).ThenBy(c => c.Title, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (classes.Count > 0) AddList.Items.Add(AddListHeading("NEW, FROM THE GAME'S SCHEMA"));
-        foreach (var (type, kind, title) in classes)
-            AddList.Items.Add(AddListRow(kind, title, title != type.Name ? type.Name : null, type.InTheGame ? "" : "unused",
-                                         $"A new {type.Name}{(type.Description != null ? $" ({type.Description})" : "")}, with every property the schema's " +
-                                         "default, added where the middle of the view points." +
-                                         (type.InTheGame ? "" : "\nNone of the game's levels have one, so the game may do nothing with it."), type));
-        var cant = schema.Classes.Where(c => c.CantMake != null && Matches(c)).ToList();
-        if (cant.Count > 0)
-        {
-            var note = new ListBoxItem
-            {
-                IsEnabled = false, Focusable = false,
-                Content = new TextBlock { Text = $"{cant.Count} more can't be made from the schema alone (hover to see why)", FontSize = 11, Foreground = Theme.Brush("DimTextBrush") },
-                ToolTip = string.Join("\n", cant.Select(c => $"{c.Name}: {c.CantMake}")),
-            };
-            ToolTipService.SetShowOnDisabled(note, true);
-            AddList.Items.Add(note);
-        }
-        AddExampleRows(filter);
     }
 
     static ListBoxItem AddListHeading(string text) => new()
@@ -1167,6 +1125,7 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
     void OnAddListKey(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && AddList.SelectedItem is ListBoxItem { Tag: { } chosen }) AddFromList(chosen);
+        else if (e.Key == Key.Tab) StepAddSection(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : 1);
         else if (e.Key == Key.Back && (sender != AddFilterBox || AddFilterBox.Text.Length == 0) && chunkPath.Count > 0) ChunkFolderUp();
         else if (e.Key == Key.Down && sender == AddFilterBox && AddList.Items.Count > 0)
         {
@@ -1187,6 +1146,13 @@ public partial class LevelEditor : UserControl, IEditorDocument, IReleasable
             OpenChunkFolder(folder);  // a group of chunks: into it
             return;
         }
+        if (chosen is ShowUnusedChoice)
+        {
+            showUnusedClasses = !showUnusedClasses;
+            FillAddList(AddFilterBox.Text.Trim());
+            return;
+        }
+        RememberAdded(chosen);
         AddPopup.IsOpen = false;
         Vector3 at = PointAhead();
         if (chosen is ZoneObject example) AddCopy(example, at, "Add");

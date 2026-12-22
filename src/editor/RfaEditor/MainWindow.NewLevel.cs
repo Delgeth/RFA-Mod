@@ -232,8 +232,20 @@ public partial class MainWindow
         var skies = NewLevel.Skies(workspace);
         var sky = new ComboBox { ItemsSource = skies, SelectedIndex = Math.Max(0, skies.FindIndex(s => s.Equals(NewLevel.DefaultSky, StringComparison.OrdinalIgnoreCase))),
                                  IsEditable = true, MaxDropDownHeight = 400 };
-        void GroundChoices() => groundSize.IsEnabled = template.IsEnabled = ground.SelectedIndex == 0;
+        var sources = NewLevel.LevelsToStartFrom(workspace);
+        var startFrom = new ComboBox { ItemsSource = new[] { "Nothing (a new level)" }.Concat(sources.Select(l => l + ": everything in it, Infestation set up on top")).ToList(),
+                                       SelectedIndex = 0, MaxDropDownHeight = 400 };
+        bool FromMap() => mode.SelectedIndex == (int)NewLevel.Mode.Infestation && startFrom.SelectedIndex > 0;
+        void GroundChoices()
+        {
+            startFrom.IsEnabled = mode.SelectedIndex == (int)NewLevel.Mode.Infestation;
+            ground.IsEnabled = sky.IsEnabled = !FromMap();
+            groundSize.IsEnabled = template.IsEnabled = ground.SelectedIndex == 0 && !FromMap();
+        }
         ground.SelectionChanged += (_, _) => GroundChoices();
+        mode.SelectionChanged += (_, _) => GroundChoices();
+        startFrom.SelectionChanged += (_, _) => GroundChoices();
+        GroundChoices();
         var picture = new TextBox { IsReadOnly = true, Text = "" };
         var browse = new Button { Content = "Choose...", Margin = new Thickness(6, 0, 0, 0), MinWidth = 70 };
         var clear = new Button { Content = "None", Margin = new Thickness(6, 0, 0, 0), MinWidth = 50 };
@@ -251,6 +263,9 @@ public partial class MainWindow
         pictureRow.Children.Add(picture);
         form.Row("Mode", mode, "Which mode's map list it is in; Custom mission: a level for the mission builder, in no map list, with a starter mission " +
                                "played from the main menu's CUSTOM MISSIONS");
+        form.Row("Start from", startFrom, "Infestation: a new level, or one of the game's Ruin or Infestation maps made into one under the new name: " +
+                                          "its ground, buildings, props, lights and environment kept, an objective, the players' starts and enemy spawns " +
+                                          "added (a Ruin map's), then the Infestation setup on top. Ground and sky are then the map's");
         form.Row("File name", fileName, "The level's file name (its archive, <name>.vpp_pc): lower case letters, digits and _");
         form.Row("Name in the menu", displayName, "What the map list shows (every language)");
         form.Row("Ground", ground, "New: ground made from nothing (flat, in the middle of the zone). None: no ground at all: " +
@@ -263,7 +278,7 @@ public partial class MainWindow
                                                 "its middle kept. None: a title card with its name");
         form.Row("", new TextBlock
         {
-            Text = "Everything in it is new: its zone and objects (player starts, the mode's spawns and markers, the intro camera, the sky's box), its ground, " +
+            Text = "Started from nothing, everything in it is new: its zone and objects (player starts, the mode's spawns and markers, the intro camera, the sky's box), its ground, " +
                    "navigation, stitch list, map list row, strings, pictures and spawn resources.",
             TextWrapping = TextWrapping.Wrap, Opacity = 0.75, Width = 300,
         });
@@ -274,7 +289,7 @@ public partial class MainWindow
         string shown = displayName.Text.Trim();
         bool noGround = ground.SelectedIndex == 1;
         string start = template.SelectedItem as string ?? "";
-        if (!noGround && start.Length == 0) { Log("New level: the game has no level with ground textures to paint the ground with."); return; }
+        if (!noGround && start.Length == 0 && !FromMap()) { Log("New level: the game has no level with ground textures to paint the ground with."); return; }
         if (!Regex.IsMatch(name, "^[a-z][a-z0-9_]{1,30}$")) { Log("New level: the file name has to be lower case letters, digits and _ (2 to 31, a letter first)."); return; }
         if (shown.Length == 0) shown = name;
         var chosenMode = (NewLevel.Mode)Math.Max(0, mode.SelectedIndex);
@@ -287,20 +302,22 @@ public partial class MainWindow
             replace = true;
         }
         string chosenSky = string.IsNullOrWhiteSpace(sky.Text) ? NewLevel.DefaultSky : sky.Text.Trim();
+        string? fromMap = chosenMode == NewLevel.Mode.Infestation && startFrom.SelectedIndex > 0 ? sources[startFrom.SelectedIndex - 1] : null;
         await MakeNewLevel(chosenMode, start, name, shown, picture.Text.Length > 0 ? picture.Text : null, replace, noGround,
-                           sizes[Math.Max(0, groundSize.SelectedIndex)], chosenSky);
+                           sizes[Math.Max(0, groundSize.SelectedIndex)], chosenSky, fromMap);
     }
 
     /// <summary>Makes a new level and opens it (New level's dialog, or the game's menu): see <see cref="NewLevel.Make"/>.</summary>
     async Task MakeNewLevel(NewLevel.Mode chosenMode, string start, string name, string shown, string? picture, bool replace, bool noGround,
-                            int size, string chosenSky)
+                            int size, string chosenSky, string? fromMap = null)
     {
         Mouse.OverrideCursor = Cursors.Wait;
         try
         {
             var maker = new NewLevel(workspace, context.Assets);
-            List<string> report = maker.Make(chosenMode, start, name, shown, picture, replace, noGround, size, chosenSky);
-            Log($"New level {name} ({chosenMode}):");
+            List<string> report = fromMap != null ? maker.MakeFrom(fromMap, name, shown, picture, replace)
+                                                  : maker.Make(chosenMode, start, name, shown, picture, replace, noGround, size, chosenSky);
+            Log($"New level {name} ({chosenMode}{(fromMap != null ? ", from " + fromMap : "")}):");
             foreach (string line in report) Log("  " + line);
             if (chosenMode == NewLevel.Mode.Mission)
                 foreach (string line in MissionBuilder.StartLevelMissions(workspace.GameFolder, name, shown, maker.PlayerStart, maker.Middle,
@@ -377,6 +394,68 @@ public partial class MainWindow
         RefreshOverrideMarks();
         BuildTree();
         _ = BuildSearchIndexAsync();
+    }
+
+    // ---- Rename level ------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Rename level (top bar): a new name in the game's menus for a Ruin or Infestation map made with New level (its
+    /// name strings, see <see cref="NewLevel.Rename"/>). Its file name, which the game finds it by, stays; Export level
+    /// takes the name as the level's title.
+    /// </summary>
+    void OnRenameLevel(object sender, RoutedEventArgs e)
+    {
+        List<NewLevel.MadeLevel> made = NewLevel.Made(workspace).Where(m => m.Mode != null).ToList();
+        if (made.Count == 0)
+        {
+            Log("Rename level: there are no Ruin or Infestation maps made with New level (a mission's level has no name in the menus).");
+            return;
+        }
+        string? open = OpenTabs("level:").Select(t => System.Text.RegularExpressions.Regex.Match(t.Key, @"([^\\]+)\.vpp_pc$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                                         .Where(m => m.Success).Select(m => m.Groups[1].Value).FirstOrDefault();
+        Window window = Dialog("Rename level");
+        var form = new DialogForm(360);
+        var list = new ListBox { ItemsSource = made, Height = 160 };
+        list.SelectedIndex = Math.Max(0, open == null ? 0 : made.FindIndex(m => m.Name.Equals(open, StringComparison.OrdinalIgnoreCase)));
+        form.Row("Level", list, "The Ruin and Infestation maps made with New level");
+        var name = new TextBox();
+        form.Row("Name", name, "Its name in the game's map list and menus (every language), and its title when exported. Its file name stays");
+        var problem = new TextBlock { Foreground = System.Windows.Media.Brushes.OrangeRed, TextWrapping = TextWrapping.Wrap, Width = 360 };
+        form.Row("", problem);
+        form.Row("", new TextBlock
+        {
+            Text = "The game reads the names as it starts: restart it to see the new one. The level's file name, which the game and the editor find it by, doesn't change.",
+            TextWrapping = TextWrapping.Wrap, Opacity = 0.75, Width = 360,
+        });
+        void ShowName()
+        {
+            if (list.SelectedItem is NewLevel.MadeLevel level) name.Text = NewLevel.MenuName(workspace, level.Name) ?? level.Name;
+            name.SelectAll();
+        }
+        list.SelectionChanged += (_, _) => ShowName();
+        ShowName();
+        name.TextChanged += (_, _) => problem.Text = NewLevel.MenuNameProblem(name.Text) ?? "";
+        form.Buttons(window, "Rename");
+        name.Focus();
+        if (window.ShowDialog() != true || list.SelectedItem is not NewLevel.MadeLevel chosen) return;
+        if (NewLevel.MenuNameProblem(name.Text) is { } bad)
+        {
+            Log($"Rename level: {bad}");
+            return;
+        }
+        try
+        {
+            string before = NewLevel.MenuName(workspace, chosen.Name) ?? chosen.Name;
+            Log($"Renamed level {chosen.Name} from \"{before}\" to \"{name.Text.Trim()}\":");
+            foreach (string line in NewLevel.Rename(workspace, chosen.Name, name.Text)) Log("  " + line);
+            Log("  The game reads the names as it starts: restart it. Export level takes the new name as its title.");
+            EditorLog.Write($"Rename level {chosen.Name}: \"{before}\" -> \"{name.Text.Trim()}\"");
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            Log($"Rename level: {chosen.Name} couldn't be renamed: {ex.Message}");
+        }
+        RefreshOverrideMarks();
     }
 
     // ---- Export level ------------------------------------------------------------------------------

@@ -91,23 +91,26 @@
                         <Popup x:Name="AddPopup" PlacementTarget="{Binding ElementName=AddButton}" Placement="Bottom" StaysOpen="False"
                                AllowsTransparency="True" VerticalOffset="4">
                             <Border Background="{StaticResource PanelHeaderBrush}" BorderBrush="{StaticResource StrongBorderBrush}" BorderThickness="1"
-                                    CornerRadius="8" Padding="8" Width="440">
+                                    CornerRadius="8" Padding="8" Width="520">
                                 <DockPanel>
                                     <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource DimTextBrush}" Margin="0,0,0,6"
-                                               Text="Added where the middle of the view points: a copy of one of this file's objects (its model is already in the zone, so the game can show it), or a new object of a class from the game's schema, with its defaults." />
+                                               Text="Added where the middle of the view points. Tab: next section."
+                                               ToolTip="A copy of one of this level's objects, any of the game's chunks or level geometry pieces, a copy of one of the game's sets (logic handlers, roads, rigs, monoliths, tentacles), or a new object of a class from the game's schema, with its defaults" />
                                     <Grid DockPanel.Dock="Top" Margin="0,0,0,6">
                                         <TextBox x:Name="AddFilterBox" Padding="28,4,4,4" TextChanged="OnAddFilterChanged" PreviewKeyDown="OnAddListKey" />
                                         <TextBlock Text="{x:Static local:Icons.Search}" Style="{StaticResource Icon}" FontSize="14" HorizontalAlignment="Left"
                                                    Margin="9,0,0,0" Foreground="{StaticResource DimTextBrush}" IsHitTestVisible="False" />
                                         <TextBlock x:Name="AddFilterHint" Text="Find by name or kind" Style="{StaticResource HintText}" Margin="31,0,0,0" />
                                     </Grid>
+                                    <!-- The sections: All, Recent, This level, Chunks, Game's sets, New object (LevelEditor.AddSections.cs) -->
+                                    <WrapPanel x:Name="AddTabs" DockPanel.Dock="Top" />
                                     <!-- Where the chunk browser is: Back, and the groups chosen so far (each with x to take it away) -->
                                     <DockPanel x:Name="AddPathBar" DockPanel.Dock="Top" Margin="0,0,0,6" Visibility="Collapsed">
                                         <Button x:Name="AddBackButton" DockPanel.Dock="Left" Content="◂ Back" Padding="8,2" Margin="0,0,6,0" Click="OnAddBackClicked"
                                                 ToolTip="Up one level (Backspace in an empty Find box; B on a controller)" />
                                         <WrapPanel x:Name="AddPath" VerticalAlignment="Center" />
                                     </DockPanel>
-                                    <ListBox x:Name="AddList" Height="400" PreviewMouseLeftButtonUp="OnAddListClicked" PreviewKeyDown="OnAddListKey" />
+                                    <ListBox x:Name="AddList" Height="440" PreviewMouseLeftButtonUp="OnAddListClicked" PreviewKeyDown="OnAddListKey" />
                                 </DockPanel>
                             </Border>
                         </Popup>

@@ -85,13 +85,23 @@ public static class InfestationZones
                 ZoneObject marker = Find(objective.Marker, "the objective marker");
                 if (!IsObjectiveMarker(marker)) throw new InvalidDataException($"{marker.Handle:X8} isn't an \"{ObjectiveType}\" marker");
                 if ((marker.Flags & 1) == 0) { marker.Flags |= 1; flagged++; }
-                if (!setup.IsDefend) continue;
-                ZoneObject building = Find(objective.Building, "the building");
-                if (building.ClassHash != RfgMoverClass) throw new InvalidDataException($"the building {building.Handle:X8} isn't an rfg_mover");
-                if (stick(marker, building)) stuck++;
-                byte[] cap = BitConverter.GetBytes(objective.RepairCap);
-                if (marker.Property("max_repair_pct") is { } have) { if (!have.Value.AsSpan().SequenceEqual(cap)) { have.SetValue(cap); repairs++; } }
-                else { marker.AddProperty(ZoneProperty.ValueType, NameHashes.PropertyHash("max_repair_pct"), cap); repairs++; }
+                if (setup.IsDefend || setup.IsExtermination)
+                {
+                    ZoneObject building = Find(objective.Building, "the building");
+                    if (building.ClassHash != RfgMoverClass) throw new InvalidDataException($"the building {building.Handle:X8} isn't an rfg_mover");
+                    if (setup.IsDefend)
+                    {
+                        if (stick(marker, building)) stuck++;
+                        byte[] cap = BitConverter.GetBytes(objective.RepairCap);
+                        if (marker.Property("max_repair_pct") is { } have) { if (!have.Value.AsSpan().SequenceEqual(cap)) { have.SetValue(cap); repairs++; } }
+                        else { marker.AddProperty(ZoneProperty.ValueType, NameHashes.PropertyHash("max_repair_pct"), cap); repairs++; }
+                    }
+                    else if (setup.IsExtermination)
+                    {
+                        // Extermination: stick the marker on the hive so players can see what to destroy.
+                        if (stick(marker, building)) stuck++;
+                    }
+                }
             }
             foreach (uint troop in round.SpecialTroops)
                 if (SpecialTroopKind(Find(troop, "the special enemy")) == null)
@@ -101,7 +111,7 @@ public static class InfestationZones
         if (repairs > 0) said.Add($"{repairs} repair limit(s) set");
         if (stuck > 0) said.Add($"{stuck} objective marker(s) put on their buildings");
 
-        ZoneObject owner = Find(setup.Rounds[0].Objectives[0].Marker, "the objective marker");
+        ZoneObject owner = Find(setup.FirstMarker, "the objective marker");
         ZoneObject? handler = InfestationScript.GameplayHandler(zone);
         if (handler == null)
         {
@@ -471,7 +481,7 @@ public static class InfestationZones
         var said = new List<string>();
         var byHandle = zone.Objects.GroupBy(o => o.Handle).ToDictionary(g => g.Key, g => g.First());
         if (setup.Problem() is { } problem) said.Add("! " + problem);
-        string Which(int i) => setup.IsDefend ? $"round {i + 1}" : $"area {i + 1}";
+        string Which(int i) => setup.IsDefend ? $"round {i + 1}" : setup.IsExtermination ? $"wave {i + 1}" : $"area {i + 1}";
 
         // Scripts of monoliths and tentacles (and any other) naming objects the level hasn't: a copy made before the
         // editor renamed every handle in a script still names the game's level's objects, and a monolith's never rises.
@@ -497,11 +507,11 @@ public static class InfestationZones
                 int starts = StartsOf(zone, marker).Count;
                 if (starts == 0) said.Add($"! {Which(i)}: no player starts hang from its marker {o.Marker:X8} (players start and come back there): Add 4 player starts");
                 else if (starts < 4) said.Add($"{Which(i)}: only {starts} player start(s) at {o.Marker:X8}, for up to four players");
-                if (setup.IsDefend)
+                if (setup.IsDefend || setup.IsExtermination)
                 {
-                    if (!byHandle.TryGetValue(o.Building, out ZoneObject? building)) said.Add($"! {Which(i)}: its building {o.Building:X8} isn't in the level");
+                    if (!byHandle.TryGetValue(o.Building, out ZoneObject? building)) said.Add($"! {Which(i)}: its hive {o.Building:X8} isn't in the level");
                     else if (!IsBuilding(building)) said.Add($"! {Which(i)}: {o.Building:X8} isn't a building that can be destroyed (an rfg_mover with a model)");
-                    else if (DistanceToBox(marker.Placement.Position, building) > 1)
+                    else if ((setup.IsDefend || setup.IsExtermination) && DistanceToBox(marker.Placement.Position, building) > 1)
                         said.Add($"{Which(i)}: its marker {o.Marker:X8} is {DistanceToBox(marker.Placement.Position, building):0} m from its building {o.Building:X8} (Build puts it on the building)");
                 }
             }
@@ -516,7 +526,7 @@ public static class InfestationZones
             if (!byHandle.TryGetValue(t.Parent, out ZoneObject? rig) || rig.ClassHash != AnimRigClass)
                 said.Add($"! tentacle {t.Handle:X8} doesn't hang from an animated rig (the game drops it)");
         foreach (ZoneObject troop in zone.Objects.Where(o => SpecialTroopKind(o) != null && !inRounds.Contains(o.Handle)))
-            said.Add($"{SpecialTroopKind(troop)} {troop.Handle:X8} is in no {(setup.IsDefend ? "round" : "area")}: it never comes alive");
+            said.Add($"{SpecialTroopKind(troop)} {troop.Handle:X8} is in no {(setup.IsDefend ? "round" : setup.IsExtermination ? "wave" : "area")}: it never comes alive");
 
         // Enemies' ways about.
         bool hasNav = navNearest(Vector3.Zero) != null;

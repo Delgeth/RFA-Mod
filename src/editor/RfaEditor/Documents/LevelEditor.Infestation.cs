@@ -87,6 +87,59 @@ public partial class LevelEditor : IInfestationLevel
         return surface is double y ? (float)y : GroundHeight(x, z);
     }
 
+    // The interface's icons (map_icon_destroy and the rest) aren't textures of their own: each is a part of a bitmap sheet
+    // (misc.vpp_pc's bitmap_sheets.xtbl: the sheet's Name, a texture of that name in the interface's texture files, such as
+    // ui_bms_maps.tga in interface-maps.cpeg_pc; each image's Name, StartX, StartY, ImageWidth, ImageHeight in it).
+    Dictionary<string, (string Sheet, int X, int Y, int W, int H)>? bitmapSheetImages;
+
+    System.Windows.Media.Imaging.BitmapSource? IInfestationLevel.InfestationTexture(string name)
+    {
+        const string Interface = @"build\pc\cache\interface.vpp_pc";
+        if (SheetImage(name) is var (sheet, x, y, w, h) &&
+            (context.Assets.Texture(sheet + ".tga", Interface, null, 4096, alpha: true) ?? context.Assets.Texture(sheet, Interface, null, 4096, alpha: true))
+            is { } whole)
+        {
+            try
+            {
+                var rect = new Int32Rect(x, y, Math.Min(w, whole.PixelWidth - x), Math.Min(h, whole.PixelHeight - y));
+                if (rect.Width > 0 && rect.Height > 0)
+                {
+                    var part = new System.Windows.Media.Imaging.CroppedBitmap(whole, rect);
+                    part.Freeze();
+                    return part;
+                }
+            }
+            catch (ArgumentException) { }
+        }
+        return context.Assets.Texture(name, Interface, null, 128, alpha: true)
+               ?? context.Assets.Texture(name + ".tga", Interface, null, 128, alpha: true);
+    }
+
+    /// <summary>Where an interface image is on its bitmap sheet (bitmap_sheets.xtbl), or null.</summary>
+    (string Sheet, int X, int Y, int W, int H)? SheetImage(string name)
+    {
+        if (bitmapSheetImages == null)
+        {
+            var images = new Dictionary<string, (string, int, int, int, int)>(StringComparer.OrdinalIgnoreCase);
+            if (context.Assets.ReadFile("bitmap_sheets.xtbl", @"build\pc\cache\misc.vpp_pc", null) is var (bytes, _, _))
+            {
+                string table = System.Text.Encoding.Latin1.GetString(bytes);
+                foreach (string sheetText in System.Text.RegularExpressions.Regex.Split(table, "<BitmapSheets>").Skip(1))
+                {
+                    var sheetName = System.Text.RegularExpressions.Regex.Match(sheetText, @"<Name>([^<]*)</Name>");
+                    if (!sheetName.Success) continue;
+                    foreach (System.Text.RegularExpressions.Match image in System.Text.RegularExpressions.Regex.Matches(sheetText,
+                                 @"<Properties>\s*<Name>([^<]*)</Name>\s*<StartX>(\d+)</StartX>\s*<StartY>(\d+)</StartY>\s*<ImageWidth>(\d+)</ImageWidth>\s*<ImageHeight>(\d+)</ImageHeight>"))
+                        images.TryAdd(image.Groups[1].Value.Trim(), (sheetName.Groups[1].Value.Trim(), int.Parse(image.Groups[2].Value),
+                            int.Parse(image.Groups[3].Value), int.Parse(image.Groups[4].Value), int.Parse(image.Groups[5].Value)));
+                }
+            }
+            if (images.Count == 0) return null;  // (the game's files aren't indexed yet: again next time)
+            bitmapSheetImages = images;
+        }
+        return bitmapSheetImages.TryGetValue(name, out var found) ? found : null;
+    }
+
     string IInfestationLevel.InfestationNavMeshRoundChunks()
     {
         if (!EnsureNavMeshInternal()) return "The nav mesh couldn't be read (see the log).";

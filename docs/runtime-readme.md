@@ -30,6 +30,25 @@ modes' map lists). Delete it to remove it. Nothing else changes.
   are under **CUSTOM MISSIONS** in the game's main menu. Restart the game after adding one.
 - The format is RFAL 2: [docs/rfal-2.md](https://github.com/FragsAreUs/RFA-Mod/blob/main/docs/rfal-2.md).
 
+## Ruin modes
+
+Wrecking Crew's mode list has two more modes, from Red Faction: Guerrilla's Wrecking Crew. Both are played like
+Total Chaos:
+
+- **WALKER**: the map's exos come to its exo spawn points, and the round is a minute longer.
+- **RAMPAGE**: ten levels. Each level has a score to reach, and reaching it adds 20 seconds. The round starts at
+  45 seconds.
+
+Their best scores, and Rampage's best level, are kept in `user_maps\ruin_variants.txt`. They don't count toward
+the map's Total Chaos high score.
+
+## Infestation enemy set
+
+The host's lobby has **ENEMY SET** under Starting Wave: **ALIENS** (the game's) or **CULTISTS**. With cultists,
+each kind of alien in the waves is replaced by a cultist of about the same strength: shotguns and rifles for the
+creepers and grunts, grenade launchers, nano rifles, imploders and rockets for the bigger ones. The choice is kept
+in `rfa_mods.ini` (`[Infestation] EnemySet`).
+
 ## Uninstall
 
 Delete the files this folder added to the game's folder, and clear the launch options if you set them. Nothing of

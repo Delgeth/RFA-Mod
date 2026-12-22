@@ -362,7 +362,8 @@ orange and closed in while holding one.
   (or the one the reticle is on) 15°.
 - **X** on an object duplicates it and puts the copy in your hand. **X** on nothing opens the
   **Add** list: the **D-pad** or **left stick** scroll it, **LB** / **RB** a page at a time, **A** goes
-  into a folder of chunks or adds the choice in your hand, **B** goes back up (or closes it). (Finding a chunk by name still needs the keyboard.)
+  into a folder of chunks or adds the choice in your hand, **B** goes back up (or closes it), and
+  **D-pad left / right** change section. (Finding a chunk by name still needs the keyboard.)
 - **Y** deletes the object the reticle is on (or the one held).
 - **B** (holding nothing) switches to the terrain sculptor, and back.
 - **D-pad up** turns Snap on and off, the **left stick pressed** turns Magnets on and off, **D-pad
@@ -455,7 +456,19 @@ has the brush's choices while you sculpt.
     radius and speed limit; links and a rig's children as handles in hex (add or take out as many
     as you like); numbers as numbers; any other packed data (a logic handler's script, a road's
     points) as its bytes in hex, with the text in it on hover.
-- **Add** (+ in the toolbar, or Edit > Add) lists one of each kind of object the file has (a crate, a light, a
+- **Add** (+ in the toolbar, or Edit > Add) has sections along its top. **Tab** and **Shift+Tab**
+  move between them:
+  - **All** shows everything.
+  - **Recent** shows what you added lately in this run of the editor, newest first. All lists
+    these first too.
+  - **This level** shows copies of the file's objects and the invisible wall.
+  - **Chunks** is the chunk browser.
+  - **Game's sets** shows copies of the game's logic handlers, roads, rigs, monoliths and tentacles.
+  - **New object** shows the schema's classes. The classes no level uses are hidden behind a
+    *Show* row at the end. Searching still finds them.
+
+  The editor remembers the section you were last in. If nothing in a section matches what you
+  type, the list searches everything. In more detail, it lists one of each kind of object the file has (a crate, a light, a
   squad spawn, a building piece, ...), with a Find box. Pick one to add a copy where the middle of
   the view points. Below them are **new objects** of every class in the game's schema that can be
   made from it alone (lights, spawns, triggers, effects, items, ...): a new one gets every
@@ -543,7 +556,18 @@ has the brush's choices while you sculpt.
 
 **Game > Infestation...** sets how one of your Infestation levels (made with New level) plays.
 New level gives every Infestation level a working start: one objective, Survive, with its own
-pre-game lines. The builder changes it:
+pre-game lines. The builder changes it.
+
+**Making one from a game map.** In New level, choose Infestation, then a map under **Start from**.
+Any Ruin or Infestation map works. The new level keeps everything in that map: its ground,
+buildings, props, lights, environment and navigation. It gets its own name. A Ruin map also gets
+Infestation's parts. The objective goes at the player start nearest the middle of the others. The
+four starts nearest it become the players' starts. The eight farthest become enemy spawns, and the
+other starts are taken out. Move any of them afterwards, as with any level. Ground and sky can't be
+chosen, as they are the map's. Only maps of one zone can be used for now. Campaign levels and the
+Guerrilla world have several zones, so they can't be used yet.
+
+The builder:
 
 - **Survive or Defend.**
   - **Survive** works like Delta, Foxtrot, Golf and Hotel. Each wave, one of your areas is picked at

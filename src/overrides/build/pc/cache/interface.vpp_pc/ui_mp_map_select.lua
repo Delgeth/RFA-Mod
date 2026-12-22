@@ -109,7 +109,7 @@ function ui_mp_map_select_init()
 		rf4_map_select_set_mp_map_filename( Data[current_map_data_idx].map_filename )
 		Map_text:set_text( Data[current_map_data_idx].map_description )
 		ui_mp_map_select_update_waves( Data[current_map_data_idx].map_filename )
-		ui_mp_map_select_update_mode_type( Data[current_map_data_idx].is_defend_objective )
+		ui_mp_map_select_update_mode_type( Data[current_map_data_idx].is_defend_objective, Data[current_map_data_idx].map_filename )
 	end
 	
 	local max_rows = 9
@@ -194,8 +194,26 @@ function ui_mp_map_select_update_waves( map_filename )
 	
 	Waves_completed = {}
 	vint_dataresponder_request("map_select_waves_completed_responder", "ui_mp_map_select_populate_waves_completed")
+	-- RFA-Mod: an Extermination level has as many waves as it has waves with hives
+	local wave_cap = 0
+	if rfa_extermination_wave_count ~= nil and map_filename ~= nil then
+		wave_cap = rfa_extermination_wave_count(map_filename) or 0
+		if wave_cap > 0 and wave_cap < #Waves_completed then
+			local capped = {}
+			for i = 1, wave_cap do
+				capped[i] = Waves_completed[i]
+			end
+			Waves_completed = capped
+		end
+	end
 	Wave_table:draw_items(false, false, false)
 	Wave_table:set_items( Waves_completed )
+	if wave_cap > 0 and Wave_table.wave_data ~= nil then
+		-- (the chips past its waves hidden: the table always draws 30)
+		for i = wave_cap + 1, Wave_table.wave_data.num_chips do
+			Wave_table.wave_data.chips[i]:set_property("visible", false)
+		end
+	end
 	ui_mp_map_select_update_level_stats( map_filename )
 	
 end
@@ -238,8 +256,13 @@ function ui_mp_map_select_update_score( high_score, par_score )
 	vint_set_property(vint_object_find("par_value"), "text_tag", add_commas_to_int(par_score))
 end
 
-function ui_mp_map_select_update_mode_type( is_defend_objective )
-	if is_defend_objective then
+function ui_mp_map_select_update_mode_type( is_defend_objective, map_filename )
+	if rfa_is_extermination_level and rfa_is_extermination_level(map_filename) then
+		-- RFA-Mod: Extermination, destroy all hives to pass each wave.
+		vint_set_property(vint_object_find("type_icon"), "image", "map_icon_destroy" )
+		vint_set_property(vint_object_find("type_icon"), "tint", 200,100,0 )
+		vint_set_property(vint_object_find("type_label"), "text_tag", "MP_ICON_EXTERMINATE_SHORT" )
+	elseif is_defend_objective then
 		vint_set_property(vint_object_find("type_icon"), "image", "map_icon_defend" )
 		vint_set_property(vint_object_find("type_icon"), "tint", 100,200,100 )
 		vint_set_property(vint_object_find("type_label"), "text_tag", "MP_ICON_DEFEND_SHORT" )
@@ -247,6 +270,13 @@ function ui_mp_map_select_update_mode_type( is_defend_objective )
 		vint_set_property(vint_object_find("type_icon"), "image", "map_icon_skull" )
 		vint_set_property(vint_object_find("type_icon"), "tint", 230,0,0 )
 		vint_set_property(vint_object_find("type_label"), "text_tag", "MP_ICON_SURVIVE_SHORT" )
+	end
+	-- RFA-Mod: a level's own mode icon (the Infestation builder's Mode icon: its row's RFA_Icon).
+	if rfa_level_icon then
+		local own_icon = rfa_level_icon(map_filename)
+		if own_icon ~= nil and own_icon ~= "" then
+			vint_set_property(vint_object_find("type_icon"), "image", own_icon )
+		end
 	end
 end
 
@@ -263,7 +293,7 @@ function ui_mp_map_select_nav_up(event, acceleration)
 			rf4_map_select_set_mp_map_filename( Data[current_idx].map_filename )
 			Map_text:set_text( Data[current_idx].map_description )
 			ui_mp_map_select_update_waves( Data[current_idx].map_filename )
-			ui_mp_map_select_update_mode_type( Data[current_idx].is_defend_objective )
+			ui_mp_map_select_update_mode_type( Data[current_idx].is_defend_objective, Data[current_idx].map_filename )
 		end
 		ui_mp_map_select_set_image("")
 	end
@@ -286,7 +316,7 @@ function ui_mp_map_select_nav_down(event, acceleration)
 			rf4_map_select_set_mp_map_filename( Data[current_idx].map_filename )
 			Map_text:set_text( Data[current_idx].map_description )
 			ui_mp_map_select_update_waves( Data[current_idx].map_filename )
-			ui_mp_map_select_update_mode_type( Data[current_idx].is_defend_objective )
+			ui_mp_map_select_update_mode_type( Data[current_idx].is_defend_objective, Data[current_idx].map_filename )
 		end
 		ui_mp_map_select_set_image("")
 	end
@@ -418,7 +448,7 @@ function ui_mp_map_select_mouse_move(event, target_handle)
 					rf4_map_select_set_mp_map_filename( Data[new_index].map_filename )
 					Map_text:set_text( Data[new_index].map_description )
 					ui_mp_map_select_update_waves( Data[new_index].map_filename )
-					ui_mp_map_select_update_mode_type( Data[new_index].is_defend_objective )
+					ui_mp_map_select_update_mode_type( Data[new_index].is_defend_objective, Data[new_index].map_filename )
 				end
 				ui_mp_map_select_set_image("")
 			end
