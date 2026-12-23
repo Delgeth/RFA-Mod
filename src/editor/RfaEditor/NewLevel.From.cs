@@ -37,7 +37,7 @@ sealed partial class NewLevel
     /// Makes an Infestation level from the game's map <paramref name="source"/> (see the file's summary); returns what was
     /// done, or throws InvalidDataException saying why it couldn't be.
     /// </summary>
-    public List<string> MakeFrom(string source, string name, string displayName, string? picture, bool replace = false)
+    public List<string> MakeFrom(string source, string name, string displayName, string? picture, bool replace = false, bool anarchy = false)
     {
         const Mode mode = Mode.Infestation;
         string newArchive = Cache + name + ".vpp_pc";
@@ -104,7 +104,7 @@ sealed partial class NewLevel
         string resources = AddToMode(mode, template, name, displayName, picture);
 
         // ---- Its zones: the map's, made Infestation's.
-        var (zone, persistent) = InfestationZonesFrom(schema, sourceZone, sourcePersistent, from, name, resources);
+        var (zone, persistent) = InfestationZonesFrom(schema, sourceZone, sourcePersistent, from, name, resources, anarchy);
         (zone, persistent) = WithInfestation(zone, persistent, name, displayName);
 
         // ---- The asset list: the zone's primitives at its new size; ns_base its files and its zone.
@@ -182,7 +182,8 @@ sealed partial class NewLevel
     /// The map's zone and persistent zone made an Infestation map's (see the file's summary): its zone object naming the new
     /// terrain and <paramref name="resources"/>; an objective, the players' starts and enemy spawns if it has no objective.
     /// </summary>
-    (byte[] Zone, byte[] Persistent) InfestationZonesFrom(ZoneSchema schema, byte[] zoneBytes, byte[]? persistentBytes, string from, string name, string resources)
+    (byte[] Zone, byte[] Persistent) InfestationZonesFrom(ZoneSchema schema, byte[] zoneBytes, byte[]? persistentBytes, string from, string name, string resources,
+                                                          bool anarchy = false)
     {
         ZoneFile zone = ZoneFile.Read(zoneBytes);
         ZoneFile? oldPersistent = persistentBytes != null ? ZoneFile.Read(persistentBytes) : null;
@@ -243,6 +244,27 @@ sealed partial class NewLevel
                 start.Flags |= 1;
                 zone.Attach(start, objective);
             }
+        // Anarchy (free-for-all, the loader's): a map of one start (every Ruin map) gets three more close round it, 2.5 m
+        // out at its height, so the players don't come back on top of each other. Spread starts were tried (beside the
+        // map's props, dep146) and put players and bots in walls and out of bounds: the bots now come where the players
+        // have been (the loader's trail), so the starts stay where the map's start is.
+        if (anarchy)
+        {
+            var placed = zone.Objects.Where(o => o.ClassHash == InfestationZones.PlayerStartClass).ToList();
+            Vector3 home = placed.Count > 0 ? placed[0].Placement.Position : middle;
+            int added = 0;
+            for (int i = 0; placed.Count + added < 4 && i < 3; i++)
+            {
+                float angle = MathF.PI * 2 * (i + 1) / 4;
+                Vector3 at = home + new Vector3(MathF.Cos(angle) * 2.5f, 0, MathF.Sin(angle) * 2.5f);
+                ZoneObject start = Add("player_start", at, ("mp_team", "Guerilla"), ("respawn", true), ("initial_spawn", true), ("mission_info", "none"));
+                start.Flags |= 1;
+                FaceTowards(start, middle);
+                zone.Attach(start, objective);
+                added++;
+            }
+            report.Add($"Anarchy: {added} more respawn start(s) round its start ({placed.Count + added} in all)");
+        }
         // The rest: enemy spawns at the farthest (the old starts taken out).
         var others = starts.Except(players).ToList();
         if (others.Count > 0) zone.Remove(others);

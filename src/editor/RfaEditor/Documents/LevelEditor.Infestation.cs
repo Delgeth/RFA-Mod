@@ -140,6 +140,20 @@ public partial class LevelEditor : IInfestationLevel
         return bitmapSheetImages.TryGetValue(name, out var found) ? found : null;
     }
 
+    /// <summary>Whether the level is drawn (its scene made), so its buildings can be read for a nav mesh.</summary>
+    internal bool SceneReady => IsLoaded && scene != null;
+
+    /// <summary>
+    /// Anarchy's Ruin maps (MainWindow.MakeAnarchyRuinMapsIfAsked): the nav mesh made round, into and onto its buildings
+    /// (as Game > Infestation... does), then the level saved; what was done.
+    /// </summary>
+    internal string AnarchyNavMeshAndSave()
+    {
+        string said = ((IInfestationLevel)this).InfestationNavMeshRoundChunks();
+        bool saved = Save();
+        return said + (saved ? " Saved." : " It couldn't be saved.");
+    }
+
     string IInfestationLevel.InfestationNavMeshRoundChunks()
     {
         if (!EnsureNavMeshInternal()) return "The nav mesh couldn't be read (see the log).";

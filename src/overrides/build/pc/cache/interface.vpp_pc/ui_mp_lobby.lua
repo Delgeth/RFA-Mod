@@ -14,6 +14,15 @@ ID_LIGHTING				= 10
 ID_INVITE_TO_PARTY		= 11
 ID_INVITE_PARTY_TO_GAME = 12
 ID_ENEMY_SET			= 13	-- RFA-Mod
+ID_RFA_TIME_LIMIT		= 14	-- RFA-Mod: Anarchy
+ID_RFA_KILL_LIMIT		= 15	-- RFA-Mod: Anarchy
+ID_RFA_BOT_COUNT		= 16	-- RFA-Mod: Anarchy
+ID_RFA_WEAPON			= 17	-- RFA-Mod: Anarchy
+ID_RFA_MATCH_OPTIONS	= 18	-- RFA-Mod: Anarchy
+ID_RFA_RESPAWN_TIME		= 19	-- RFA-Mod: Anarchy
+ID_RFA_COMPASS			= 20	-- RFA-Mod: Anarchy
+ID_RFA_CAMOS			= 21	-- RFA-Mod: Anarchy
+ID_RFA_CAMO_ITEM		= 200	-- RFA-Mod: Anarchy's CAMOS, 200 + the camo (the loader's rfa_anarchy_camo; 200 none)
 
 -- Tiers
 MP_LOBBY_ROOT_TIER	= 1	-- Must match the initial value in rfg_ui_globals
@@ -21,6 +30,8 @@ FIND_GAME_TIER			= 2
 HOST_GAME_TIER			= 3	-- Tiers starting here will show the lobby module and level image
 CLIENT_GAME_TIER		= 4
 MP_OPTIONS_TIER		= 5
+RFA_MATCH_OPTIONS_TIER	= 6	-- RFA-Mod: Anarchy's MATCH OPTIONS
+RFA_CAMOS_TIER			= 7	-- RFA-Mod: Anarchy's CAMOS
 
 ------------------------
 -- Internal Constants --
@@ -112,6 +123,77 @@ Mp_lobby_options_data = {
 		options = {"ALIENS", "CULTISTS"},
 		current_value = 1,
 		id = ID_ENEMY_SET,
+	},
+	-- RFA-Mod: Anarchy's limits (the loader's rfa_anarchy_settings, as the match starts)
+	rfa_time_limit = {
+		type = TYPE_SLIDER,
+		label = "TIME LIMIT",
+		min = 1,
+		max = 30,
+		limit = 30,
+		step = 1,
+		current_value = 10,
+		display = "minutes",
+		id = ID_RFA_TIME_LIMIT,
+	},
+	rfa_kill_limit = {
+		type = TYPE_SLIDER,
+		label = "KILL LIMIT",
+		min = 5,
+		max = 50,
+		limit = 50,
+		step = 5,
+		current_value = 15,
+		id = ID_RFA_KILL_LIMIT,
+	},
+	-- RFA-Mod: Anarchy's respawn time (the players' and the bots')
+	rfa_respawn_time = {
+		type = TYPE_SLIDER,
+		label = "RESPAWN TIME",
+		min = 1,
+		max = 15,
+		limit = 15,
+		step = 1,
+		current_value = 5,
+		display = "seconds",
+		id = ID_RFA_RESPAWN_TIME,
+	},
+	-- RFA-Mod: Anarchy's compass (the HUD's strip at the top of the screen)
+	rfa_compass = {
+		type = TYPE_TOGGLE,
+		label = "COMPASS",
+		options = {"ON", "OFF"},
+		current_value = 1,
+		id = ID_RFA_COMPASS,
+	},
+	-- RFA-Mod: Anarchy's bots (they fill the player slots) and the weapon everyone's given (the loader's kWeapons)
+	rfa_bot_count = {
+		type = TYPE_SLIDER,
+		label = "BOTS",
+		min = 0,
+		max = 24,
+		limit = 24,
+		step = 1,
+		current_value = 0,	-- (off unless chosen)
+		id = ID_RFA_BOT_COUNT,
+	},
+	rfa_match_options = {
+		type = TYPE_BUTTON,
+		label = "MATCH OPTIONS",
+		id = ID_RFA_MATCH_OPTIONS,
+	},
+	-- RFA-Mod: Anarchy's weapon camos (cosmetic, bought with Anarchy's salvage; each player's own)
+	rfa_camos = {
+		type = TYPE_BUTTON,
+		label = "CAMOS",
+		id = ID_RFA_CAMOS,
+	},
+	rfa_weapon = {
+		type = TYPE_TOGGLE,
+		label = "WEAPON",
+		options = {"STANDARD", "MAGNET GUN", "RAIL DRIVER", "NANO RIFLE", "PLASMA THROWER", "ROCKET LAUNCHER", "SHOTGUN", "SLEDGEHAMMER", "CHARGE CANNON", "SINGULARITY"},
+		current_value = 1,
+		id = ID_RFA_WEAPON,
 	},
 	invite_to_party = {
 		type = TYPE_BUTTON,
@@ -270,16 +352,7 @@ function ui_mp_lobby_init()
 	end
 	Mp_lobby_hint_bar = Vdo_hint_bar:new("hint_bar", 0, hint_doc_handle)
 	
-	local salvage_amount = get_local_player_salvage()
-	local salvage_obj = Vdo_base_object:new("salvage_amount")
-	salvage_obj:set_text(add_commas_to_int(salvage_amount))
-	local salvage_bg = Vdo_base_object:new("salvage_bg")
-	local salvage_tech_1 = Vdo_base_object:new("techno_text1")
-	local salvage_tech_2 = Vdo_base_object:new("techno_text2")
-	local salvage_w,salvage_h = salvage_obj:get_property("screen_size")
-	salvage_bg:set_property("screen_size",salvage_w + 48, 40)
-	salvage_tech_1:set_anchor(-1*(salvage_w + 50),-10)
-	salvage_tech_2:set_anchor(-1*(salvage_w + 50),13)
+	ui_mp_lobby_rfa_show_salvage()	-- RFA-Mod: (the stock lines, in a function)
 	
 	Map_group = Vdo_base_object:new("map_group")
 	Map_group:set_visible(false)
@@ -325,10 +398,13 @@ function ui_mp_lobby_init()
 
 	-- Call the mode
 	Mode = mp_is_syslink() and MODE_SYSLINK or MODE_ONLINE
+	ui_mp_lobby_rfa_restore()	-- RFA-Mod: Anarchy's MATCH OPTIONS as they were
 	invoke_mode_callback("init")
 	
 	-- Start the player list watch thread
 	Player_list_watch_thread = thread_new("ui_mp_lobby_watch_player_list")
+	-- (always: a player who joins an Anarchy lobby online gets Anarchy turned on only once he's in, after this)
+	Rfa_bot_slots_thread = thread_new("ui_mp_lobby_rfa_bot_slots")
 	
 	vint_dataitem_add_subscription("lobby_level_image_item", "update", "ui_mp_lobby_level_image_update")
 	vint_dataitem_add_subscription("lobby_module_item", "update", "ui_mp_lobby_module_update")
@@ -365,6 +441,11 @@ function ui_mp_lobby_cleanup()
 
 	thread_kill(Player_list_watch_thread)
 	thread_kill(MP_lobby_online_wait_for_platform_ui_to_close_thread_id)
+	thread_kill(Rfa_bot_slots_thread)
+	Rfa_bot_slots_thread = INVALID_THREAD_HANDLE
+	if Mp_player_list ~= nil and Mp_player_list.rfa_set_bots ~= nil then
+		Mp_player_list:rfa_set_bots({})
+	end
 end
 
 function ui_mp_lobby_button_a(event, acceleration)
@@ -781,7 +862,7 @@ function ui_mp_lobby_set_current_menu_data(data, current_option, tier, width, ma
 			Reversed_out = false
 			Client_group:set_visible(mp_is_host() == false)
 			Map_group:set_visible(true)
-			Wave_table:set_visible(true)
+			Wave_table:set_visible(not ui_mp_lobby_rfa_anarchy())	-- RFA-Mod: Anarchy has no waves
 		end
 	else
 		Scrolling_texts[1]:run_text(text1_string, 0.001, true, 5)
@@ -923,6 +1004,190 @@ function ui_mp_lobby_rfa_add_enemy_set(list)
 	return list
 end
 
+-- RFA-Mod: Anarchy (main menu > Multiplayer > Anarchy; the loader's rfa_anarchy) plays in this lobby with its own list:
+-- the map, the time and kill limits, upgrades (the nano abilities), customization, options and start.
+function ui_mp_lobby_rfa_anarchy()
+	return rfa_anarchy ~= nil and rfa_anarchy() == 1
+end
+
+function ui_mp_lobby_rfa_anarchy_list()
+	-- (the game's difficulty: how hard the bots hit and how well they aim)
+	Mp_lobby_options_data.difficulty.label = "BOT DIFFICULTY"
+	Mp_lobby_options_data.mission.label = "MAP SELECT"
+	return {
+		Mp_lobby_options_data.mission,
+		Mp_lobby_options_data.rfa_match_options,
+		Mp_lobby_options_data.rfa_camos,
+		Mp_lobby_options_data.customization,
+		Mp_lobby_options_data.options,
+		Mp_lobby_options_data.start_game,
+	}
+end
+
+-- RFA-Mod: the salvage at the top right (the stock lobby's own lines): in Anarchy, Anarchy's own balance
+-- (rfa_anarchy_progress), not Infestation's.
+function ui_mp_lobby_rfa_show_salvage()
+	local salvage_amount = get_local_player_salvage()
+	if ui_mp_lobby_rfa_anarchy() and rfa_anarchy_progress ~= nil then
+		local level, into, need, balance = rfa_anarchy_progress()
+		salvage_amount = balance
+	end
+	local salvage_obj = Vdo_base_object:new("salvage_amount")
+	salvage_obj:set_text(add_commas_to_int(salvage_amount))
+	local salvage_bg = Vdo_base_object:new("salvage_bg")
+	local salvage_tech_1 = Vdo_base_object:new("techno_text1")
+	local salvage_tech_2 = Vdo_base_object:new("techno_text2")
+	local salvage_w,salvage_h = salvage_obj:get_property("screen_size")
+	salvage_bg:set_property("screen_size",salvage_w + 48, 40)
+	salvage_tech_1:set_anchor(-1*(salvage_w + 50),-10)
+	salvage_tech_2:set_anchor(-1*(salvage_w + 50),13)
+end
+
+-- RFA-Mod: Anarchy's CAMOS (its own tier, RFA_CAMOS_TIER): NONE and each camo (the loader's rfa_anarchy_camo) with its
+-- price, OWNED or EQUIPPED. Selecting one buys it if it isn't owned (and equips it), else equips it; with too little
+-- salvage nothing happens. A camo paints every weapon the player holds; the guns as seen in third person take it only as
+-- the game starts (the loader's rfa_anarchy_camo says when a restart is due), the held weapon's close textures from the
+-- next map loaded. Each player has his own.
+function ui_mp_lobby_rfa_camos_list()
+	local list = {}
+	local name, price, owned, equipped, count = rfa_anarchy_camo(0)
+	for camo = 0, count do
+		local restart
+		name, price, owned, equipped, count, restart = rfa_anarchy_camo(camo)
+		local state = add_commas_to_int(price) .. " SALVAGE"
+		if equipped and restart then
+			state = "EQUIPPED (RESTART THE GAME)"	-- (the guns as seen in third person take it as the game starts)
+		elseif equipped then
+			state = "EQUIPPED"
+		elseif owned then
+			state = "OWNED"
+		end
+		if camo == 0 and not equipped then
+			state = ""
+		end
+		list[#list + 1] = { type = TYPE_BUTTON, label = name .. "   " .. state, id = ID_RFA_CAMO_ITEM + camo }
+	end
+	return list
+end
+
+function ui_mp_lobby_rfa_camos_open()
+	if rfa_anarchy_camo == nil then
+		return
+	end
+	play_ui_sound( "INT_SELECT" )
+	ui_mp_lobby_set_current_menu_data(ui_mp_lobby_rfa_camos_list(), 1, RFA_CAMOS_TIER)
+end
+
+-- RFA-Mod: a CAMOS line selected (selected_id: ID_RFA_CAMO_ITEM + the camo).
+function ui_mp_lobby_rfa_camos_select(selected_id)
+	local camo = selected_id - ID_RFA_CAMO_ITEM
+	if rfa_anarchy_camo == nil then
+		return
+	end
+	local name, price, owned = rfa_anarchy_camo(camo)
+	if owned then
+		rfa_anarchy_camo_equip(camo)
+		play_ui_sound( "INT_SELECT" )
+	elseif rfa_anarchy_camo_buy(camo) == "bought" then
+		play_ui_sound( "INT_SELECT" )
+		ui_mp_lobby_rfa_show_salvage()
+	else
+		play_ui_sound( "INT_BACK" )	-- (too little salvage)
+	end
+	ui_mp_lobby_set_current_menu_data(ui_mp_lobby_rfa_camos_list(), camo + 1, RFA_CAMOS_TIER)
+end
+
+-- RFA-Mod: Anarchy's MATCH OPTIONS (its own tier, RFA_MATCH_OPTIONS_TIER): the limits, the bots and the weapon.
+function ui_mp_lobby_rfa_match_options_list()
+	return {
+		Mp_lobby_options_data.rfa_time_limit,
+		Mp_lobby_options_data.rfa_kill_limit,
+		Mp_lobby_options_data.rfa_respawn_time,
+		Mp_lobby_options_data.rfa_compass,
+		Mp_lobby_options_data.rfa_bot_count,
+		Mp_lobby_options_data.difficulty,
+		Mp_lobby_options_data.rfa_weapon,
+	}
+end
+
+-- RFA-Mod: the limits to the loader as the match starts.
+function ui_mp_lobby_rfa_anarchy_start()
+	if ui_mp_lobby_rfa_anarchy() and rfa_anarchy_settings ~= nil then
+		rfa_anarchy_settings(Mp_lobby_options_data.rfa_time_limit.current_value, Mp_lobby_options_data.rfa_kill_limit.current_value,
+			Mp_lobby_options_data.rfa_bot_count.current_value, Mp_lobby_options_data.rfa_weapon.current_value - 1,
+			Mp_lobby_options_data.difficulty.current_value - 1,
+			Mp_lobby_options_data.rfa_respawn_time.current_value, Mp_lobby_options_data.rfa_compass.current_value == 1 and 1 or 0)
+	end
+end
+
+-- RFA-Mod: Anarchy's bots fill the player slots under the player (vdo_player_list's rfa_set_bots), as many as BOTS says.
+Rfa_bot_slots_thread = INVALID_THREAD_HANDLE
+
+-- RFA-Mod: the host's settings always reach the other players: the host's lobby gives its choices to the loader every
+-- moment (it puts them in the lobby's data, or on the LAN, as they change and again every few seconds), and a joiner's
+-- lobby takes them from it (rfa_anarchy_sync), so its MATCH OPTIONS and bot slots (ui_mp_lobby_rfa_bot_slots, just
+-- after) show the host's.
+function ui_mp_lobby_rfa_sync()
+	if not ui_mp_lobby_rfa_anarchy() or rfa_anarchy_sync == nil then
+		return
+	end
+	local host = mp_is_host()
+	if host then
+		ui_mp_lobby_rfa_anarchy_start()
+	end
+	local client, minutes, kills, bots, weapon, difficulty, respawn, compass = rfa_anarchy_sync(host)
+	if client then
+		ui_mp_lobby_rfa_take_settings(minutes, kills, bots, weapon, difficulty, respawn, compass)
+		ui_mp_lobby_rfa_client_info()
+	end
+end
+
+function ui_mp_lobby_rfa_take_settings(minutes, kills, bots, weapon, difficulty, respawn, compass)
+	local data = Mp_lobby_options_data
+	data.rfa_time_limit.current_value = minutes
+	data.rfa_kill_limit.current_value = kills
+	data.rfa_bot_count.current_value = bots
+	data.rfa_weapon.current_value = weapon + 1
+	data.difficulty.current_value = difficulty + 1
+	data.rfa_respawn_time.current_value = respawn
+	if compass then
+		data.rfa_compass.current_value = 1
+	else
+		data.rfa_compass.current_value = 2
+	end
+end
+
+-- RFA-Mod: the lobby's script runs again whenever the lobby comes back (from a player's card, the options, ...), and its
+-- options start over from their defaults: so Anarchy's MATCH OPTIONS are taken back from the loader, which keeps the
+-- last ones chosen (the host's own; a joiner's, the host's).
+function ui_mp_lobby_rfa_restore()
+	if not ui_mp_lobby_rfa_anarchy() or rfa_anarchy_sync == nil then
+		return
+	end
+	local client, minutes, kills, bots, weapon, difficulty, respawn, compass = rfa_anarchy_sync(mp_is_host())
+	ui_mp_lobby_rfa_take_settings(minutes, kills, bots, weapon, difficulty, respawn, compass)
+end
+
+function ui_mp_lobby_rfa_bot_slots()
+	local shown = -1
+	while true do
+		ui_mp_lobby_rfa_sync()
+		if ui_mp_lobby_rfa_anarchy() and rfa_anarchy_bot ~= nil and Mp_player_list ~= nil and Mp_player_list.rfa_set_bots ~= nil then
+			local count = Mp_lobby_options_data.rfa_bot_count.current_value
+			if count ~= shown then
+				local bots = {}
+				for i = 1, count do
+					local name, portrait = rfa_anarchy_bot(i)
+					bots[i] = {name = name, portrait = portrait}
+				end
+				Mp_player_list:rfa_set_bots(bots)
+				shown = count
+			end
+		end
+		delay(0.2)
+	end
+end
+
 -- RFA-Mod: the host picked an enemy set: the loader swaps the waves' troops for it.
 function ui_mp_lobby_rfa_enemy_set_chosen()
 	if rfa_infestation_enemy_set ~= nil then
@@ -961,8 +1226,33 @@ function ui_mp_lobby_get_basic_settings()
 	end
 end
 
+-- RFA-Mod: the chosen map's preview picture, under the map's name (the game sends it, streamed in, through
+-- lobby_level_image_item, but the stock lobby showed none): a bitmap of the document's (salvage_bg's) cloned into
+-- map_group and given the picture.
+local Rfa_level_image = nil
+
 function ui_mp_lobby_level_image_update(di_h, event_type)
-	
+	local image = vint_dataitem_get(di_h)
+	if image == nil or image == "" then
+		if Rfa_level_image ~= nil then
+			Rfa_level_image:set_visible(false)
+		end
+		return
+	end
+	if Rfa_level_image == nil then
+		local map_group = Vdo_base_object:new("map_group")
+		local template = Vdo_base_object:new("salvage_bg")
+		if map_group.handle == 0 or template.handle == 0 then
+			return
+		end
+		Rfa_level_image = Vdo_base_object:clone(template.handle, map_group.handle)
+	end
+	Rfa_level_image:set_image(image)
+	Rfa_level_image:set_color(255, 255, 255)
+	Rfa_level_image:set_alpha(1)
+	Rfa_level_image:set_anchor(220, 119)	-- (under the map's name: placed by a screenshot, 2026-12-22)
+	Rfa_level_image:set_screen_size(220, 97)
+	Rfa_level_image:set_visible(true)
 end
 
 function ui_mp_lobby_module_update(di_h, event_type)
@@ -984,7 +1274,7 @@ function ui_mp_lobby_module_update(di_h, event_type)
 
 	local in_a_lobby = multi_in_a_lobby()
 
-	Wave_table:set_visible(level ~= "" and in_a_lobby)
+	Wave_table:set_visible(level ~= "" and in_a_lobby and not ui_mp_lobby_rfa_anarchy())	-- RFA-Mod: Anarchy has no waves
 	Map_group:set_visible(level ~= "" and in_a_lobby)
 	
 	-- For the client, update the non-interactive widget
@@ -992,6 +1282,23 @@ function ui_mp_lobby_module_update(di_h, event_type)
 	Client_difficulty_text:set_text(difficulty)
 	Client_wave_text:set_text(starting_wave + 1)	-- Code values start at 0
 	Client_group:set_visible(in_a_lobby and (mp_is_host() == false))
+	ui_mp_lobby_rfa_client_info()
+end
+
+-- RFA-Mod: a joiner's lobby shows Anarchy's settings, not Infestation's: BOT DIFFICULTY for the difficulty, and the
+-- host's kill limit where the starting wave was.
+function ui_mp_lobby_rfa_client_info()
+	if not ui_mp_lobby_rfa_anarchy() or mp_is_host() then
+		return
+	end
+	Vdo_base_object:new("difficulty_label"):set_text("BOT DIFFICULTY")
+	Vdo_base_object:new("wave_label"):set_text("KILL LIMIT")
+	local kills = Mp_lobby_options_data.rfa_kill_limit.current_value
+	if kills == nil or kills <= 0 then
+		Client_wave_text:set_text("NONE")
+	else
+		Client_wave_text:set_text("" .. kills)
+	end
 end
 
 function ui_mp_lobby_host_migrated(became_host)
@@ -1048,7 +1355,7 @@ function ui_mp_lobby_show_client_group(visible)
 end
 
 function ui_mp_lobby_show_wave_table(visible)
-	Wave_table:set_visible(visible)
+	Wave_table:set_visible(visible and not ui_mp_lobby_rfa_anarchy())	-- RFA-Mod: Anarchy has no waves
 	Map_group:set_visible(visible)
 end
 

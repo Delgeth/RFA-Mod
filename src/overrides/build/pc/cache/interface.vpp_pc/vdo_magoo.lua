@@ -94,6 +94,9 @@ function Vdo_magoo:init()
 	vdo_magoo_rfa_stop_hive_thread()
 	Rfa_hive_magoo = self
 	Rfa_hive_thread = thread_new("vdo_magoo_rfa_hive_thread") or false
+	-- RFA-Mod: Anarchy's pickup line, under the crosshairs
+	vdo_magoo_rfa_stop_pickup_thread()
+	Rfa_pickup_thread = thread_new("vdo_magoo_rfa_pickup_thread") or false
 end
 
 function Vdo_magoo:cleanup()
@@ -102,7 +105,181 @@ function Vdo_magoo:cleanup()
 	-- RFA-Mod: and the hives counter's
 	if Rfa_hive_magoo == self then
 		vdo_magoo_rfa_stop_hive_thread()
+		vdo_magoo_rfa_stop_pickup_thread()
 		Rfa_hive_magoo = false
+	end
+end
+
+-- RFA-Mod: Anarchy's pickup line. Anarchy's kill feed shows kills only; ammo, weapon pickups and the HUD's other
+-- messages (the loader's rfa_anarchy_pickup: the latest, and how long ago in ms) show just under the crosshairs instead,
+-- for RFA_PICKUP_MS (fading out over the last RFA_PICKUP_FADE_MS), on a copy of the HUD's reload prompt (ui_hud's
+-- "reload_message") in its reticule group ("reticule_grp", which sits on the crosshairs).
+Rfa_pickup_thread = false
+Rfa_pickup_line = false
+local RFA_PICKUP_MS = 2500
+local RFA_KILL_XP_MS = 1500	-- RFA-Mod: how long a kill's XP shows
+local RFA_PICKUP_FADE_MS = 500
+local RFA_PICKUP_BELOW = 120
+
+function vdo_magoo_rfa_stop_pickup_thread()
+	if Rfa_pickup_thread ~= false and Rfa_pickup_thread ~= nil and Rfa_pickup_thread ~= INVALID_THREAD_HANDLE then
+		thread_kill(Rfa_pickup_thread)
+	end
+	Rfa_pickup_thread = false
+	if Rfa_pickup_line ~= false and Rfa_pickup_line ~= nil and Rfa_pickup_line ~= 0 then
+		vint_set_property(Rfa_pickup_line, "visible", false)
+	end
+end
+
+function vdo_magoo_rfa_pickup_line()
+	if Rfa_pickup_line ~= false and Rfa_pickup_line ~= nil and Rfa_pickup_line ~= 0 then
+		return Rfa_pickup_line
+	end
+	local hud = vint_document_find("ui_hud")
+	if hud == nil or hud == 0 then
+		return false
+	end
+	local prompt = vint_object_find("reload_message", 0, hud)
+	local group = vint_object_find("reticule_grp", 0, hud)
+	if prompt == nil or prompt == 0 or group == nil or group == 0 then
+		return false
+	end
+	local line = vint_object_clone(prompt, group)
+	if line == nil or line == 0 then
+		return false
+	end
+	Rfa_pickup_line = line
+	vint_set_property(line, "visible", false)
+	return line
+end
+
+-- RFA-Mod: in Anarchy the game's own respawn countdown (ui_hud's "ruin_countdown": "RESPAWN IN..." and the number, with
+-- its blips) stays hidden: it came only once the death camera was over, so it showed for a moment after the respawn,
+-- and its blips didn't match the countdown that shows (the loader's, on the subtitle line, with blips of its own).
+-- ui_hud's countdown update (ui_hud_countdown_update) is wrapped once the HUD's there (again if the HUD's script ran
+-- again), and the countdown's hidden as well each tick.
+Rfa_hud_countdown_original = false
+
+function vdo_magoo_rfa_hud_countdown(di_h, event_type)
+	if vdo_magoo_rfa_is_anarchy() then
+		vdo_magoo_rfa_hide_hud_countdown()
+		return
+	end
+	if Rfa_hud_countdown_original ~= false then
+		Rfa_hud_countdown_original(di_h, event_type)
+	end
+end
+
+function vdo_magoo_rfa_hide_hud_countdown()
+	local hud = vint_document_find("ui_hud")
+	if hud == nil or hud == 0 then
+		return
+	end
+	local countdown = vint_object_find("ruin_countdown", 0, hud)
+	if countdown ~= nil and countdown ~= 0 then
+		vint_set_property(countdown, "visible", false)
+	end
+end
+
+function vdo_magoo_rfa_wrap_hud_countdown()
+	local hud = vint_document_find("ui_hud")
+	if hud == nil or hud == 0 then
+		return	-- (no HUD: its function isn't there either, and reading a global never set is an error)
+	end
+	if ui_hud_countdown_update ~= vdo_magoo_rfa_hud_countdown then
+		Rfa_hud_countdown_original = ui_hud_countdown_update
+		ui_hud_countdown_update = vdo_magoo_rfa_hud_countdown
+	end
+end
+
+-- RFA-Mod: no lives and no teammates' cards in Anarchy: ui_hud's MP_health (its "mp_lives_group", the LIVES count, and
+-- "mp_health_grp", the other players' portraits and health) stays hidden. ui_hud_mp_health_apply_update shows them as
+-- the game updates them, so it's wrapped (as the countdown's is), and they're hidden each tick as well.
+Rfa_hud_mp_health_original = false
+
+function vdo_magoo_rfa_hide_mp_health()
+	local hud = vint_document_find("ui_hud")
+	if hud == nil or hud == 0 then
+		return
+	end
+	for i, name in ipairs({"mp_lives_group", "mp_health_grp"}) do
+		local object = vint_object_find(name, 0, hud)
+		if object ~= nil and object ~= 0 then
+			vint_set_property(object, "visible", false)
+		end
+	end
+end
+
+function vdo_magoo_rfa_hud_mp_health(data)
+	if Rfa_hud_mp_health_original ~= false then
+		Rfa_hud_mp_health_original(data)
+	end
+	if vdo_magoo_rfa_is_anarchy() then
+		vdo_magoo_rfa_hide_mp_health()
+	end
+end
+
+function vdo_magoo_rfa_wrap_hud_mp_health()
+	local hud = vint_document_find("ui_hud")
+	if hud == nil or hud == 0 then
+		return
+	end
+	if ui_hud_mp_health_apply_update ~= vdo_magoo_rfa_hud_mp_health then
+		Rfa_hud_mp_health_original = ui_hud_mp_health_apply_update
+		ui_hud_mp_health_apply_update = vdo_magoo_rfa_hud_mp_health
+	end
+end
+
+function vdo_magoo_rfa_pickup_thread()
+	local shown = ""
+	while true do
+		delay(0.1)
+		vdo_magoo_rfa_wrap_hud_countdown()
+		vdo_magoo_rfa_wrap_hud_mp_health()
+		if vdo_magoo_rfa_is_anarchy() then
+			vdo_magoo_rfa_hide_hud_countdown()
+			vdo_magoo_rfa_hide_mp_health()
+		end
+		local line = false
+		if rfa_anarchy_pickup ~= nil and vdo_magoo_rfa_is_anarchy() then
+			line = vdo_magoo_rfa_pickup_line()
+		end
+		if line ~= false then
+			local text, age = rfa_anarchy_pickup()
+			if rfa_anarchy_kill_xp ~= nil then
+				-- (a kill takes the line for a moment: the XP it gave, "+100 XP", in blue)
+				local xp, xp_age = rfa_anarchy_kill_xp()
+				if xp ~= nil and xp > 0 and xp_age ~= nil and xp_age >= 0 and xp_age < RFA_KILL_XP_MS then
+					text = "[color:#3C8CFF]+" .. xp .. " XP"
+					age = xp_age + RFA_PICKUP_MS - RFA_KILL_XP_MS	-- (its fade at its own end)
+				end
+			end
+			if rfa_anarchy_progress ~= nil then
+				-- (a level gained in the match takes the line for a while: "LEVEL UP!", in blue)
+				local level, into, need, salvage, up_age, up_to = rfa_anarchy_progress()
+				if up_age ~= nil and up_age >= 0 and up_age < RFA_PICKUP_MS then
+					text = "[color:#3C8CFF]LEVEL UP!   LEVEL " .. up_to
+					age = up_age
+				end
+			end
+			if text ~= nil and text ~= "" and age ~= nil and age >= 0 and age < RFA_PICKUP_MS then
+				if text ~= shown then
+					shown = text
+					vint_set_property(line, "text_tag", text)
+					local w, h = vint_get_property(line, "screen_size")
+					vint_set_property(line, "anchor", -(w or 0) / 2, RFA_PICKUP_BELOW)	-- (centred, under the crosshairs)
+				end
+				local alpha = 1
+				if age > RFA_PICKUP_MS - RFA_PICKUP_FADE_MS then
+					alpha = (RFA_PICKUP_MS - age) / RFA_PICKUP_FADE_MS
+				end
+				vint_set_property(line, "alpha", alpha)
+				vint_set_property(line, "visible", true)
+			else
+				shown = ""
+				vint_set_property(line, "visible", false)
+			end
+		end
 	end
 end
 
@@ -144,11 +321,93 @@ function Vdo_magoo:rfa_draw_hives()
 	self.icon_objects[RFA_HIVE_LINE]:draw(destroyed, target, "map_icon_destroy", "HIVES DESTROYED")
 end
 
+-- RFA-Mod: Anarchy (the loader's rfa_anarchy_hud): the same line shows the player's kills of the kill limit, and the
+-- time left after its label.
+function vdo_magoo_rfa_is_anarchy()
+	if rfa_anarchy_hud == nil then
+		return false
+	end
+	local playing = rfa_anarchy_hud()
+	return playing == true
+end
+
+function Vdo_magoo:rfa_draw_anarchy()
+	local playing, kills, limit, seconds = rfa_anarchy_hud()
+	self:set_visible(true)	-- (no objective keeps the magoo up in Anarchy: it's up for the round timer)
+	-- Only Anarchy's: the kills line (widget 1) and the round timer (the text line); Infestation's other lines, meters
+	-- and its timer line off (they showed "5/6 DEFAULT" and a stray meter, dep136)
+	for i = 1, NUM_WIDGETS do
+		self.stat_objects[i]:set_visible(false)
+		if i ~= RFA_HIVE_LINE then
+			self.icon_objects[i]:set_visible(false)
+		end
+	end
+	self.icon_objects[RFA_HIVE_LINE]:set_visible(true)
+	local grp_x, grp_y = self.magoo_updates_grp:get_property("anchor")
+	self.magoo_updates_grp:set_property("anchor", grp_x, 515)
+	self.icon_objects[RFA_HIVE_LINE]:draw(kills, limit, "map_icon_skull", "KILLS")	-- (a skull: kills)
+	local timer_line = Vdo_magoo_line:new("magoo_line_2", self.handle)
+	timer_line:set_visible(false)
+	local text_line = Vdo_magoo_line:new("magoo_line_1", self.handle)
+	local respawn = -1
+	if rfa_anarchy_respawn ~= nil then
+		respawn = rfa_anarchy_respawn()
+	end
+	vdo_magoo_rfa_respawn_countdown(respawn)
+	if seconds ~= nil and seconds >= 0 then
+		local s = seconds % 60
+		local m = (seconds - s) / 60
+		text_line:update(WIDGET_TYPE_TEXT, "TIME LEFT  " .. m .. (s < 10 and ":0" or ":") .. s)
+		text_line:set_visible(true)
+	else
+		text_line:set_visible(false)
+	end
+	-- No lives in Anarchy (the HUD's Infestation lives counter)
+	local hud = vint_document_find("ui_hud")
+	if hud ~= nil and hud ~= 0 then
+		local lives = vint_object_find("mp_lives_group", 0, hud)
+		if lives ~= nil and lives ~= 0 then
+			vint_set_property(lives, "visible", false)
+		end
+		-- The compass, off if MATCH OPTIONS says so (the loader's rfa_anarchy_compass; on, the HUD's own rules)
+		if rfa_anarchy_compass ~= nil and rfa_anarchy_compass() == false then
+			local compass = vint_object_find("compass_group", 0, hud)
+			if compass ~= nil and compass ~= 0 then
+				vint_set_property(compass, "visible", false)
+			end
+		end
+	end
+end
+
+-- RFA-Mod: Anarchy's respawn wait on the HUD's countdown (the wave start timer, ui_hud's "ruin_countdown"): shown
+-- while the player waits to come back (rfa_anarchy_respawn), hidden otherwise.
+local Rfa_respawn_countdown = nil
+local Rfa_respawn_shown = false
+
+function vdo_magoo_rfa_respawn_countdown(seconds)
+	if Rfa_respawn_countdown == nil then
+		local hud = vint_document_find("ui_hud")
+		if hud == nil or hud == 0 or vint_object_find("ruin_countdown", 0, hud) == 0 then
+			return
+		end
+		Rfa_respawn_countdown = Vdo_countdown:new("ruin_countdown", 0, hud)
+	end
+	if seconds ~= nil and seconds > 0 then
+		Rfa_respawn_countdown:update(0, seconds, "RESPAWN IN... ")
+		Rfa_respawn_shown = true
+	elseif Rfa_respawn_shown then
+		Rfa_respawn_countdown:update(-1, 0, "")
+		Rfa_respawn_shown = false
+	end
+end
+
 function vdo_magoo_rfa_hive_thread()
 	while true do
 		delay(0.5)
 		local magoo = Rfa_hive_magoo
-		if magoo ~= false and magoo ~= nil and vdo_magoo_rfa_is_extermination() then
+		if magoo ~= false and magoo ~= nil and vdo_magoo_rfa_is_anarchy() then
+			magoo:rfa_draw_anarchy()
+		elseif magoo ~= false and magoo ~= nil and vdo_magoo_rfa_is_extermination() then
 			if magoo.rfa_hives_shown ~= rfa_extermination_hives_destroyed() then
 				magoo:rfa_draw_hives()
 			else
@@ -338,6 +597,10 @@ end
 
 function Vdo_magoo:update_line(visible, line_index, widget_type, label_value, ...)
 	-- RFA-Mod: on an Extermination level the hives line is ours (anything but text and timers sent for it)
+	if line_index == RFA_HIVE_LINE and widget_type ~= WIDGET_TYPE_TEXT and widget_type ~= WIDGET_TYPE_TIMER and vdo_magoo_rfa_is_anarchy() then
+		self:rfa_draw_anarchy()	-- RFA-Mod: Anarchy's kills line
+		return
+	end
 	if line_index == RFA_HIVE_LINE and widget_type ~= WIDGET_TYPE_TEXT and widget_type ~= WIDGET_TYPE_TIMER and vdo_magoo_rfa_is_extermination() then
 		self:rfa_draw_hives()
 		return
@@ -378,7 +641,7 @@ function Vdo_magoo:update_line(visible, line_index, widget_type, label_value, ..
 	if widget_type == WIDGET_TYPE_X_OF_Y then
 		local current_value = args[1]
 		local max_value = args[2]
-		if args[3] == "map_icon_alien_head" and vdo_magoo_rfa_is_extermination() then
+		if args[3] == "map_icon_alien_head" and (vdo_magoo_rfa_is_extermination() or vdo_magoo_rfa_is_anarchy()) then
 			current_magoo_icon:set_visible(false)	-- RFA-Mod: no enemies counter on an Extermination level
 		else
 			current_magoo_icon:draw( current_value, max_value, args[3], label_value )

@@ -54,6 +54,9 @@ function ui_mp_map_select_init()
 		end
 		Hint_bar:set_value("MENU_MP_MAP_SELECT_SELECT")     
 
+	elseif ui_mp_map_select_rfa_anarchy() then
+		Hint_bar:set_header("MENU_MP_MAP_SELECT_UC")	-- RFA-Mod: Anarchy picks a map, not a mission
+		Hint_bar:set_value("MENU_MP_MAP_SELECT_SELECT")
 	else
 		Hint_bar:set_header("MENU_MP_MISSION_SELECT_UC")
 		Hint_bar:set_value("MENU_MP_MISSION_SELECT_SELECT")		
@@ -80,7 +83,7 @@ function ui_mp_map_select_init()
 	end
 	
 	Wave_table = Vdo_mp_wave_table:new("wave_table")
-	Wave_table:set_visible( multi_in_a_lobby() )
+	Wave_table:set_visible( multi_in_a_lobby() and not ui_mp_map_select_rfa_anarchy() )	-- RFA-Mod: Anarchy has no waves
 
 	local current_map_data_idx = 1
 	if rf4_wrecking_crew_is_initialized() then
@@ -161,7 +164,14 @@ function ui_mp_map_select_cleanup()
 	end
 end
 
+RFA_ANARCHY_RUIN_MAPS = {anarchy_ruin01 = true, anarchy_ruin03 = true, anarchy_ruin06 = true, anarchy_ruin07 = true, anarchy_ruin08 = true}
+
 function ui_mp_map_select_populate(map_idx, map_display_name, image_name, is_dlc, is_locked, is_on_disc_dlc, map_filename, map_description, high_score, par_score, is_defend_objective)
+	-- RFA-Mod: Anarchy's Ruin maps (anarchy_<map>, made by the editor) are Anarchy's only (by name: the game's Lua has
+	-- no string library)
+	if RFA_ANARCHY_RUIN_MAPS[map_filename] and not ui_mp_map_select_rfa_anarchy() then
+		return
+	end
 	local num_maps = #Data + 1
 
 	Data[num_maps] = {}
@@ -179,6 +189,11 @@ function ui_mp_map_select_populate(map_idx, map_display_name, image_name, is_dlc
 	Data[num_maps].high_score = high_score
 	Data[num_maps].par_score = par_score
 	Data[num_maps].is_defend_objective = is_defend_objective
+	if ui_mp_map_select_rfa_anarchy() then
+		-- RFA-Mod: in Anarchy every map is open, and each says what the mode is (Guerrilla's words for it)
+		Data[num_maps].is_locked = false
+		Data[num_maps].map_description = "ANARCHY: A free-for-all festival of destruction. The player with the most kills wins. Self-inflicted deaths subtract from your score."
+	end
 end
 
 function ui_mp_map_select_update_current_map(di_h, event_type)
@@ -190,7 +205,17 @@ function ui_mp_map_select_return_values()
 
 end
 
+-- RFA-Mod: Anarchy (the loader's rfa_anarchy) has no waves: no waves table, no games and waves played, and the mode
+-- shown as Anarchy.
+function ui_mp_map_select_rfa_anarchy()
+	return rfa_anarchy ~= nil and rfa_anarchy() == 1
+end
+
 function ui_mp_map_select_update_waves( map_filename )
+	if ui_mp_map_select_rfa_anarchy() then
+		Wave_table:set_visible(false)
+		return
+	end
 	
 	Waves_completed = {}
 	vint_dataresponder_request("map_select_waves_completed_responder", "ui_mp_map_select_populate_waves_completed")
@@ -230,7 +255,7 @@ function ui_mp_map_select_update_level_stats( map_filename )
 	if rf4_wrecking_crew_is_initialized() then
 		return
 	end
-	if map_filename == nil or rfa_infestation_level_stats == nil or not mp_is_multiplayer() then
+	if map_filename == nil or rfa_infestation_level_stats == nil or not mp_is_multiplayer() or ui_mp_map_select_rfa_anarchy() then
 		vint_set_property(score_group, "visible", false)
 		return
 	end
@@ -257,6 +282,13 @@ function ui_mp_map_select_update_score( high_score, par_score )
 end
 
 function ui_mp_map_select_update_mode_type( is_defend_objective, map_filename )
+	if ui_mp_map_select_rfa_anarchy() then
+		-- RFA-Mod: Anarchy, whatever the level's Infestation objective
+		vint_set_property(vint_object_find("type_icon"), "image", "map_icon_skull" )
+		vint_set_property(vint_object_find("type_icon"), "tint", 230,0,0 )
+		vint_set_property(vint_object_find("type_label"), "text_tag", "ANARCHY" )
+		return
+	end
 	if rfa_is_extermination_level and rfa_is_extermination_level(map_filename) then
 		-- RFA-Mod: Extermination, destroy all hives to pass each wave.
 		vint_set_property(vint_object_find("type_icon"), "image", "map_icon_destroy" )

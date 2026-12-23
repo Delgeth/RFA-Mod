@@ -156,6 +156,93 @@ public partial class MainWindow
             using (ready) ready.Set();
     }
 
+    /// <summary>
+    /// Anarchy's Ruin maps (the main menu's Multiplayer > BUILD RUIN MAPS starts the editor with --anarchy-ruin-maps): each of
+    /// the game's Ruin maps made an Infestation level of its own, anarchy_&lt;map&gt; (NewLevel.MakeFrom with anarchy: its
+    /// one start and more spread over it as respawn points), which the Anarchy map list shows and Infestation's doesn't.
+    /// </summary>
+    internal bool AnarchyRuinMapsAtStart { get; set; }
+
+    async void MakeAnarchyRuinMapsIfAsked()
+    {
+        if (!AnarchyRuinMapsAtStart) return;
+        AnarchyRuinMapsAtStart = false;
+        var (tableName, row, key) = NewLevel.TableOf(NewLevel.Mode.Ruin);
+        string table;
+        try { table = System.Text.Encoding.Latin1.GetString(workspace.Read(@"build\pc\cache\table.vpp_pc", tableName)); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException) { Log("Anarchy's Ruin maps: the Ruin map list couldn't be read: " + ex.Message); return; }
+        int made = 0;
+        var madeNames = new List<string>();
+        foreach (string ruin in NewLevel.LevelsOf(workspace, NewLevel.Mode.Ruin)
+                     .Where(l => File.Exists(Path.Combine(workspace.GameFolder, $@"build\pc\cache\{l}.vpp_pc"))))
+        {
+            string name = "anarchy_" + ruin.ToLowerInvariant();
+            string shown = LevelFiles.RowValue(table, row, key, ruin, "Name") is { Length: > 0 } title ? "Ruin: " + title : "Ruin " + ruin;
+            try
+            {
+                foreach (var (tabKey, _) in OpenTabs($@"level:build\pc\cache\{name}.vpp_pc")) CloseTab(tabKey);
+                List<string> report = new NewLevel(workspace, context.Assets).MakeFrom(ruin, name, shown, null, replace: true, anarchy: true);
+                madeNames.Add(name);
+                Log($"Anarchy's Ruin maps: {name} ({shown}) from {ruin}:");
+                foreach (string line in report) Log("  " + line);
+                // Its pictures the Ruin map's own (wrecking_crew_maps' image_name: the map list shows Ruin's the same way)
+                if (LevelFiles.RowValue(table, row, key, ruin, "image_name") is { Length: > 0 } image)
+                {
+                    var (mpTable, mpRow, mpKey) = NewLevel.TableOf(NewLevel.Mode.Infestation);
+                    string levels = System.Text.Encoding.Latin1.GetString(workspace.Read(@"build\pc\cache\table.vpp_pc", mpTable));
+                    string? withImage = LevelFiles.WithRowValue(levels, mpRow, mpKey, name, "level_image_name", image);
+                    if (withImage != null) withImage = LevelFiles.WithRowValue(withImage, mpRow, mpKey, name, "Load_image", image) ?? withImage;
+                    if (withImage != null)
+                    {
+                        workspace.WriteOverride(@"build\pc\cache\table.vpp_pc", mpTable, System.Text.Encoding.Latin1.GetBytes(withImage));
+                        Log($"  its pictures: {ruin}'s ({image})");
+                    }
+                }
+                made++;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or InvalidOperationException
+                                           or FormatException)
+            {
+                Log($"Anarchy's Ruin maps: {name} couldn't be made from {ruin}: {ex.Message}");
+                EditorLog.Write($"  where: {ex}");
+            }
+        }
+        RefreshOverrideMarks();
+        BuildTree();
+        // Their nav meshes: a Ruin map's own is next to nothing (no one walks there), so each is made round, into and onto
+        // its buildings, as Game > Infestation... does it: once the files are read again (the new archives in them), each
+        // level opened, drawn, its nav mesh made, saved, closed.
+        Log("Anarchy's Ruin maps: their nav meshes next, once the editor has read the new levels' files (a minute or so)...");
+        try { await BuildSearchIndexAsync(); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException) { Log("Anarchy's Ruin maps: the files couldn't be read again: " + ex.Message); }
+        foreach (string name in madeNames)
+        {
+            string archive = $@"build\pc\cache\{name}.vpp_pc";
+            try
+            {
+                Packfile pack = workspace.Archive(archive);
+                if (pack.Find(name + ".rfgzone_pc") is not { } zoneEntry) { Log($"Anarchy's Ruin maps: {name} has no zone to open"); continue; }
+                context.OpenLevel(new GameFile(pack, zoneEntry, archive, null));
+                LevelEditor? editor = null;
+                for (int wait = 0; wait < 240 && editor == null; wait++)
+                {
+                    await Task.Delay(500);
+                    editor = OpenTabs($"level:{archive}").Select(t => t.Document).OfType<LevelEditor>().FirstOrDefault(e => e.SceneReady);
+                }
+                if (editor == null) { Log($"Anarchy's Ruin maps: {name} wasn't drawn in time; its nav mesh is the Ruin map's (make it with Game > Infestation...)"); continue; }
+                await Task.Delay(1000);  // (its ground and models settled)
+                Log($"Anarchy's Ruin maps: {name}: {editor.AnarchyNavMeshAndSave()}");
+                foreach (var (tabKey, _) in OpenTabs($"level:{archive}")) CloseTab(tabKey);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+            {
+                Log($"Anarchy's Ruin maps: {name}'s nav mesh couldn't be made: {ex.Message}");
+                EditorLog.Write($"  where: {ex}");
+            }
+        }
+        Log($"Anarchy's Ruin maps: {made} made. Restart the game to see them in Anarchy's map list.");
+    }
+
     /// <summary>Makes <see cref="NewLevelMadeAtStart"/>'s level, if the menu asked for one (once the files are read).</summary>
     void MakeLevelFromGameMenu()
     {

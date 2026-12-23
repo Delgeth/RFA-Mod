@@ -252,6 +252,8 @@ public partial class MainWindow : Wpf.Ui.Controls.FluentWindow
             Log($"Ready: {searchIndex.Count:N0} files can be searched (read in {started.Elapsed.TotalSeconds:0.0} s).");
             WriteNewLevelChoices();
             MakeLevelFromGameMenu();  // (its level made first, so the game's processing screen stays up while it is)
+            // (after this reading is done: it reads the files again itself, for the new levels)
+            if (AnarchyRuinMapsAtStart) _ = Dispatcher.BeginInvoke(new Action(MakeAnarchyRuinMapsIfAsked), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             // The game's main menu (Level editor > Create level) shows a popup until then: it waits for this.
             SignalGameMenuReady();
             NewLevelFromGameMenu();

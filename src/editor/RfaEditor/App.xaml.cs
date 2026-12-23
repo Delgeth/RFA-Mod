@@ -56,6 +56,7 @@ public partial class App : Application
         {
             NewLevelAtStart = asked,
             NewLevelMadeAtStart = request,
+            AnarchyRuinMapsAtStart = e.Args.Any(a => a.Equals("--anarchy-ruin-maps", StringComparison.OrdinalIgnoreCase)),
         };
         main.Show();
         // The game's main menu reaches this editor through a pipe from now on, instead of starting another (GameMenuPipe).

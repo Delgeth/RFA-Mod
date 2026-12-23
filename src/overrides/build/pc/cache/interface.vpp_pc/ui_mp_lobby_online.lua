@@ -6,6 +6,11 @@ local ID_HOST_PUBLIC_GAME				= 9002
 local ID_HOST_PRIVATE_GAME				= 9003
 local ID_CHECK_MESSAGES					= 9004
 local ID_SHOW_SESSIONS_UI				= 9005
+local ID_RFA_BROWSE					= 9010	-- RFA-Mod: Anarchy's lobby browser
+local ID_RFA_REFRESH					= 9011
+local ID_RFA_LOBBY_BASE				= 9100	-- (+ the lobby's place in the list)
+local RFA_BROWSER_TIER				= 2	-- (the game's FIND_GAME_TIER: a list of games, no lobby module shown)
+local RFA_BROWSER_MAX				= 20
 
 ----------------------
 -- Internal Globals --
@@ -41,8 +46,25 @@ local Root_online_menu = {
 		type = TYPE_BUTTON,
 		label = "PLT_MENU_SHOW_SESSIONS_UI",
 		id = ID_SHOW_SESSIONS_UI,
-	}
+	},
+
+	-- RFA-Mod: Anarchy's: Quick Match (the game's matchmaking: an open Anarchy lobby, or a lobby of your own) and the
+	-- lobby browser (the loader's rfa_lobbies_refresh / rfa_lobby / rfa_lobby_join)
+	rfa_quick_match = {
+		type = TYPE_BUTTON,
+		label = "QUICK MATCH",
+		id = ID_START_MATCHMAKING,
+	},
+
+	rfa_browse = {
+		type = TYPE_BUTTON,
+		label = "BROWSE LOBBIES",
+		id = ID_RFA_BROWSE,
+	},
 }
+
+local Rfa_browser_thread_handle = INVALID_THREAD_HANDLE
+local Rfa_browser_labels = ""
 
 local Num_players_in_party = 0
 
@@ -54,7 +76,12 @@ local Leave_online_lobby_thread_handle = INVALID_THREAD_HANDLE
 function lobby_online_init()
 
 	-- Set the hint bar values
-	Mp_lobby_hint_bar:set_header("MENU_EXTERMINATION")
+	if ui_mp_lobby_rfa_anarchy() then
+		Mp_lobby_hint_bar:set_header("ANARCHY")	-- RFA-Mod: Anarchy online (the loader's rfa_anarchy)
+		Vdo_base_object:new("map_label"):set_text("MAP")	-- RFA-Mod: a map, not a mission
+	else
+		Mp_lobby_hint_bar:set_header("MENU_EXTERMINATION")
+	end
 
 	online_build_menu(Global_last_lobby_option)
 
@@ -63,7 +90,55 @@ function lobby_online_init()
 	end
 end
 
+-- RFA-Mod: the lobby browser's list: the open Anarchy lobbies Steam has listed (the host's name, players/limit), then
+-- REFRESH; and its labels, to see when it changes.
+function lobby_online_rfa_browser_data()
+	local data = {}
+	local labels = ""
+	for i = 1, RFA_BROWSER_MAX do
+		local there, label = rfa_lobby(i)
+		if not there then
+			break
+		end
+		data[#data + 1] = { type = TYPE_BUTTON, label = label, id = ID_RFA_LOBBY_BASE + i }
+		labels = labels .. label .. ";"
+	end
+	if #data == 0 then
+		data[1] = { type = TYPE_BUTTON, label = "SEARCHING FOR LOBBIES...", id = ID_RFA_REFRESH }
+	end
+	data[#data + 1] = { type = TYPE_BUTTON, label = "REFRESH", id = ID_RFA_REFRESH }
+	return data, labels
+end
+
+function lobby_online_rfa_show_browser(selection)
+	local data, labels = lobby_online_rfa_browser_data()
+	Rfa_browser_labels = labels
+	if selection > #data then
+		selection = #data
+	end
+	ui_mp_lobby_set_current_menu_data(data, selection, RFA_BROWSER_TIER)
+	Mp_lobby_hint_bar:set_value("BROWSE LOBBIES")
+end
+
+-- (the list as Steam's answer comes in, and as lobbies open and fill)
+function lobby_online_rfa_browser_thread()
+	while Mp_lobby_current_tier == RFA_BROWSER_TIER do
+		delay(1)
+		if Mp_lobby_current_tier == RFA_BROWSER_TIER then
+			local data, labels = lobby_online_rfa_browser_data()
+			if labels ~= Rfa_browser_labels then
+				lobby_online_rfa_show_browser(Mp_lobby_list:get_selection())
+			end
+		end
+	end
+	Rfa_browser_thread_handle = INVALID_THREAD_HANDLE
+end
+
 function lobby_online_cleanup()
+	if INVALID_THREAD_HANDLE ~= Rfa_browser_thread_handle then	-- RFA-Mod
+		thread_kill(Rfa_browser_thread_handle)
+		Rfa_browser_thread_handle = INVALID_THREAD_HANDLE
+	end
 	if INVALID_THREAD_HANDLE ~= Start_matchmaking_thread_handle then
 		thread_kill(Start_matchmaking_thread_handle)
 		Start_matchmaking_thread_handle = INVALID_THREAD_HANDLE
@@ -87,6 +162,14 @@ end
 
 -- RFA-Mod: the host's list has the enemy set under the starting wave (ui_mp_lobby_rfa_add_enemy_set).
 function get_host_online_lobby_data()
+	if ui_mp_lobby_rfa_anarchy() then
+		-- RFA-Mod: Anarchy's own list, and friends to invite
+		local list = ui_mp_lobby_rfa_anarchy_list()
+		local start = list[#list]
+		list[#list] = Mp_lobby_options_data.invite_friends
+		list[#list + 1] = start
+		return list
+	end
 	return ui_mp_lobby_rfa_add_enemy_set(get_host_online_lobby_data_stock())
 end
 
@@ -178,6 +261,13 @@ function get_client_online_lobby_data()
 				--Mp_lobby_options_data.invite_to_party,
 			}
 		end
+	elseif ui_mp_lobby_rfa_anarchy() then
+		return {	-- RFA-Mod: Anarchy has no upgrades (its camos instead)
+			Mp_lobby_options_data.invite_friends,
+			Mp_lobby_options_data.rfa_camos,
+			Mp_lobby_options_data.customization,
+			Mp_lobby_options_data.options,
+		}
 	else
 		return {
 			Mp_lobby_options_data.invite_friends,
@@ -207,6 +297,13 @@ function get_root_online_lobby_data()
 				Root_online_menu.private_game,
 			}
 		end
+	elseif ui_mp_lobby_rfa_anarchy() and rfa_lobby ~= nil then
+		return {
+			Root_online_menu.rfa_quick_match,
+			Root_online_menu.rfa_browse,
+			Root_online_menu.public_game,
+			Root_online_menu.private_game,
+		}
 	elseif is_ps3() then
 		return {
 			Root_online_menu.start_matchmaking,
@@ -227,6 +324,26 @@ end
 function lobby_online_button_a(event, acceleration)
 	-- Get the ID for the selection, if any
 	local selected_id = Mp_lobby_list:get_id()
+
+	-- RFA-Mod: Anarchy's lobby browser
+	if selected_id == ID_RFA_BROWSE then
+		play_ui_sound( "INT_SELECT" )
+		Global_last_lobby_option = Mp_lobby_list:get_selection()
+		rfa_lobbies_refresh()
+		lobby_online_rfa_show_browser(1)
+		if Rfa_browser_thread_handle == INVALID_THREAD_HANDLE then
+			Rfa_browser_thread_handle = thread_new("lobby_online_rfa_browser_thread")
+		end
+		return
+	elseif selected_id == ID_RFA_REFRESH then
+		play_ui_sound( "INT_SELECT" )
+		rfa_lobbies_refresh()
+		return
+	elseif selected_id ~= nil and selected_id > ID_RFA_LOBBY_BASE and selected_id <= ID_RFA_LOBBY_BASE + RFA_BROWSER_MAX then
+		play_ui_sound( "INT_SELECT" )
+		rfa_lobby_join(selected_id - ID_RFA_LOBBY_BASE)
+		return
+	end
 
 	-- Root menu
 	if selected_id == ID_START_MATCHMAKING then
@@ -294,6 +411,7 @@ function lobby_online_button_a(event, acceleration)
 	elseif selected_id == ID_START_GAME then
 		play_ui_sound( "INT_SELECT" )
 		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
+		ui_mp_lobby_rfa_anarchy_start()	-- RFA-Mod: Anarchy's limits
 		local started = rf4_mp_lobby_start_match()
 		
 		if started then
@@ -307,6 +425,17 @@ function lobby_online_button_a(event, acceleration)
 				Mp_player_list_mouse_input_tracker:subscribe(false)
 			end
 		end
+
+	elseif selected_id == ID_RFA_MATCH_OPTIONS then
+		-- RFA-Mod: Anarchy's match options, a list of their own
+		play_ui_sound( "INT_SELECT" )
+		ui_mp_lobby_set_current_menu_data(ui_mp_lobby_rfa_match_options_list(), 1, RFA_MATCH_OPTIONS_TIER)
+
+	elseif selected_id == ID_RFA_CAMOS then
+		ui_mp_lobby_rfa_camos_open()	-- RFA-Mod: Anarchy's weapon camos, a list of their own
+
+	elseif selected_id >= ID_RFA_CAMO_ITEM and selected_id <= ID_RFA_CAMO_ITEM + 20 then
+		ui_mp_lobby_rfa_camos_select(selected_id)	-- RFA-Mod: buy or equip
 
 	elseif selected_id == ID_INVITE_FRIENDS then
 		play_ui_sound( "INT_SELECT" )
@@ -424,6 +553,28 @@ function lobby_online_button_b(event, acceleration)
 			last_selection = ui_mp_lobby_find_selection_for_data_id(get_client_online_lobby_data(), ID_OPTIONS)
 		end
 		online_build_menu(last_selection)
+
+	elseif Mp_lobby_current_tier == RFA_BROWSER_TIER then
+		-- RFA-Mod: back from the lobby browser to the root menu
+		online_build_menu(ui_mp_lobby_find_selection_for_data_id(get_root_online_lobby_data(), ID_RFA_BROWSE))
+
+	elseif Mp_lobby_current_tier == RFA_MATCH_OPTIONS_TIER then
+		-- RFA-Mod: back from Anarchy's match options (their values are kept in their own tables)
+		play_ui_sound( "INT_BACK" )
+		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
+		last_selection = ui_mp_lobby_find_selection_for_data_id(get_host_online_lobby_data(), ID_RFA_MATCH_OPTIONS)
+		online_build_menu(last_selection)
+
+	elseif Mp_lobby_current_tier == RFA_CAMOS_TIER then
+		-- RFA-Mod: back from Anarchy's CAMOS (the host's list or a joiner's)
+		play_ui_sound( "INT_BACK" )
+		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
+		if mp_is_host() then
+			last_selection = ui_mp_lobby_find_selection_for_data_id(get_host_online_lobby_data(), ID_RFA_CAMOS)
+		else
+			last_selection = ui_mp_lobby_find_selection_for_data_id(get_client_online_lobby_data(), ID_RFA_CAMOS)
+		end
+		online_build_menu(last_selection)
 	end
 end
 
@@ -452,8 +603,10 @@ function online_build_menu(menu_selection_idx)
 			local host_online_lobby_data = get_host_online_lobby_data()
 
 			local starting_wave_idx = ui_mp_lobby_find_selection_for_data_id(host_online_lobby_data, ID_STARTING_WAVE)
-			host_online_lobby_data[starting_wave_idx].max = min(30, rf4_mp_lobby_get_infestation_highest_contiguous_wave() + 1);
-			ui_mp_lobby_rfa_cap_waves()	-- RFA-Mod: an Extermination level's waves, after the game's own maximum
+			if host_online_lobby_data[starting_wave_idx] ~= nil and host_online_lobby_data[starting_wave_idx].id == ID_STARTING_WAVE then	-- RFA-Mod: (Anarchy's list has none)
+				host_online_lobby_data[starting_wave_idx].max = min(30, rf4_mp_lobby_get_infestation_highest_contiguous_wave() + 1);
+				ui_mp_lobby_rfa_cap_waves()	-- RFA-Mod: an Extermination level's waves, after the game's own maximum
+			end
 		
 			menu_selection_idx = menu_selection_idx or #host_online_lobby_data -- if no selection is specified, start at the bottom
 			ui_mp_lobby_set_current_menu_data(host_online_lobby_data, menu_selection_idx, HOST_GAME_TIER)

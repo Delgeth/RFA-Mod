@@ -60,15 +60,31 @@ function lobby_syslink_init()
 		Mp_lobby_options_data.start_game,
 	}
 	Syslink_host_lobby_data = ui_mp_lobby_rfa_add_enemy_set(Syslink_host_lobby_data)	-- RFA-Mod: under the starting wave
+	local rfa_anarchy_on = ui_mp_lobby_rfa_anarchy()	-- RFA-Mod: Anarchy's own list (offline, and on a LAN: the loader's rfa_anarchy(1, 1))
+	if rfa_anarchy_on then
+		Syslink_host_lobby_data = ui_mp_lobby_rfa_anarchy_list()
+	end
 	
 	Syslink_client_lobby_data = {
 		Mp_lobby_options_data.upgrades, 
 		Mp_lobby_options_data.customization,
 		Mp_lobby_options_data.options,
 	}
+	if rfa_anarchy_on then
+		Syslink_client_lobby_data = {	-- RFA-Mod: Anarchy has no upgrades (its camos instead)
+			Mp_lobby_options_data.rfa_camos,
+			Mp_lobby_options_data.customization,
+			Mp_lobby_options_data.options,
+		}
+	end
 
 	-- Set the hint bar values
-	Mp_lobby_hint_bar:set_header("MENU_EXTERMINATION")
+	if rfa_anarchy_on then
+		Mp_lobby_hint_bar:set_header("ANARCHY")	-- RFA-Mod
+		Vdo_base_object:new("map_label"):set_text("MAP")	-- RFA-Mod: a map, not a mission
+	else
+		Mp_lobby_hint_bar:set_header("MENU_EXTERMINATION")
+	end
 
 	syslink_build_menu(Global_last_lobby_option)
 
@@ -104,6 +120,7 @@ function lobby_syslink_button_a(event, acceleration)
 		play_ui_sound( "INT_SELECT" )
 		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
 		Global_last_lobby_option = 1		-- We're leaving menus completely, so reset the saved option
+		ui_mp_lobby_rfa_anarchy_start()	-- RFA-Mod: Anarchy's limits
 		local started = rf4_mp_lobby_start_match()
 
 		if started then
@@ -173,6 +190,17 @@ function lobby_syslink_button_a(event, acceleration)
 	elseif selected_id == ID_OPTIONS then
 		play_ui_sound( "INT_SELECT" )
 		ui_mp_lobby_set_current_menu_data(Mp_lobby_game_options_data, 1, MP_OPTIONS_TIER)
+
+	elseif selected_id == ID_RFA_MATCH_OPTIONS then
+		-- RFA-Mod: Anarchy's match options, a list of their own
+		play_ui_sound( "INT_SELECT" )
+		ui_mp_lobby_set_current_menu_data(ui_mp_lobby_rfa_match_options_list(), 1, RFA_MATCH_OPTIONS_TIER)
+
+	elseif selected_id == ID_RFA_CAMOS then
+		ui_mp_lobby_rfa_camos_open()	-- RFA-Mod: Anarchy's weapon camos, a list of their own
+
+	elseif selected_id >= ID_RFA_CAMO_ITEM and selected_id <= ID_RFA_CAMO_ITEM + 20 then
+		ui_mp_lobby_rfa_camos_select(selected_id)	-- RFA-Mod: buy or equip
 
 	elseif selected_id == ID_MISSION then
 		play_ui_sound( "INT_SELECT" )
@@ -292,6 +320,24 @@ function lobby_syslink_button_b(event, acceleration)
 	elseif Mp_lobby_current_tier == FIND_GAME_TIER then
 		-- Set the screen type to lobby
 		last_selection = ui_mp_lobby_find_selection_for_data_id(Root_syslink_data, ID_FIND_GAME)
+		syslink_build_menu(last_selection)
+
+	elseif Mp_lobby_current_tier == RFA_MATCH_OPTIONS_TIER then
+		-- RFA-Mod: back from Anarchy's match options (their values are kept in their own tables)
+		play_ui_sound( "INT_BACK" )
+		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
+		last_selection = ui_mp_lobby_find_selection_for_data_id(Syslink_host_lobby_data, ID_RFA_MATCH_OPTIONS)
+		syslink_build_menu(last_selection)
+
+	elseif Mp_lobby_current_tier == RFA_CAMOS_TIER then
+		-- RFA-Mod: back from Anarchy's CAMOS (the host's list or a joiner's)
+		play_ui_sound( "INT_BACK" )
+		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
+		if mp_is_host() then
+			last_selection = ui_mp_lobby_find_selection_for_data_id(Syslink_host_lobby_data, ID_RFA_CAMOS)
+		else
+			last_selection = ui_mp_lobby_find_selection_for_data_id(Syslink_client_lobby_data, ID_RFA_CAMOS)
+		end
 		syslink_build_menu(last_selection)
 
 	elseif Mp_lobby_current_tier == MP_OPTIONS_TIER then
@@ -429,8 +475,10 @@ function syslink_build_menu(menu_selection_idx)
 		elseif mp_is_host() then
 
 			local starting_wave_idx = ui_mp_lobby_find_selection_for_data_id(Syslink_host_lobby_data, ID_STARTING_WAVE)
-			Syslink_host_lobby_data[starting_wave_idx].max = min(30, rf4_mp_lobby_get_infestation_highest_contiguous_wave() + 1);
-			ui_mp_lobby_rfa_cap_waves()	-- RFA-Mod: an Extermination level's waves, after the game's own maximum
+			if Syslink_host_lobby_data[starting_wave_idx] ~= nil and Syslink_host_lobby_data[starting_wave_idx].id == ID_STARTING_WAVE then	-- RFA-Mod: (Anarchy's list has none)
+				Syslink_host_lobby_data[starting_wave_idx].max = min(30, rf4_mp_lobby_get_infestation_highest_contiguous_wave() + 1);
+				ui_mp_lobby_rfa_cap_waves()	-- RFA-Mod: an Extermination level's waves, after the game's own maximum
+			end
 
 			menu_selection_idx = menu_selection_idx or #Syslink_host_lobby_data -- if no selection is specified, start at the bottom
 			ui_mp_lobby_set_current_menu_data(Syslink_host_lobby_data, menu_selection_idx, HOST_GAME_TIER)

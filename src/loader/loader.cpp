@@ -10,6 +10,7 @@
 #include <DbgHelp.h>
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -19,7 +20,10 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <cwctype>
 #include <vector>
+#include <array>
+#include <cmath>
 
 #pragma comment(linker, "/EXPORT:RFALoader_Init=_RFALoader_Init@4")
 
@@ -288,9 +292,11 @@ LONG CALLBACK NoteAccessViolation(EXCEPTION_POINTERS* exception) {
         DescribeAddress(reinterpret_cast<DWORD>(rec->ExceptionAddress), where, sizeof(where));
         rfa::Log("First-chance access violation at %s (may be handled)", where);
         HMODULE module = nullptr;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               static_cast<LPCSTR>(rec->ExceptionAddress), &module) &&
-            module == GetModuleHandleW(nullptr)) {
+        const bool inModule = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                                 static_cast<LPCSTR>(rec->ExceptionAddress), &module) != FALSE;
+        // (a fault outside every module, a jump into data or the stack, is reported in full too, with the return
+        // addresses on the stack: its call chain can't be walked from where it is)
+        if (!inModule || module == GetModuleHandleW(nullptr)) {
             if (rec->NumberParameters >= 2)
                 rfa::Log("  while %s address %08lX", rec->ExceptionInformation[0] == 8 ? "executing"
                                                      : rec->ExceptionInformation[0] == 1 ? "writing" : "reading",
@@ -299,6 +305,20 @@ LONG CALLBACK NoteAccessViolation(EXCEPTION_POINTERS* exception) {
             rfa::Log("  EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX ESI=%08lX EDI=%08lX EBP=%08lX ESP=%08lX", ctx->Eax,
                      ctx->Ebx, ctx->Ecx, ctx->Edx, ctx->Esi, ctx->Edi, ctx->Ebp, ctx->Esp);
             LogFrames(ctx);
+            if (!inModule) {
+                MEMORY_BASIC_INFORMATION mbi;
+                if (VirtualQuery(reinterpret_cast<void*>(ctx->Esp), &mbi, sizeof(mbi))) {
+                    auto top = reinterpret_cast<const DWORD*>(ctx->Esp);
+                    auto end = reinterpret_cast<const DWORD*>(static_cast<BYTE*>(mbi.BaseAddress) + mbi.RegionSize);
+                    int found = 0;
+                    for (const DWORD* p = top; p < end && p < top + 4096 && found < 30; ++p) {
+                        if (!LooksLikeReturnAddress(*p)) continue;
+                        DescribeAddress(*p, where, sizeof(where));
+                        rfa::Log("  stack+%04X: %s", static_cast<unsigned>((p - top) * 4), where);
+                        ++found;
+                    }
+                }
+            }
             if (InterlockedExchange(&dumped, 1) == 0) {
                 CrashJob job{exception, GetCurrentThreadId(), L"-first"};
                 if (HANDLE thread = CreateThread(nullptr, 0, [](LPVOID param) -> DWORD {
@@ -2319,6 +2339,10 @@ bool Won();
 int WaveCountOf(const std::string& level);
 }
 
+namespace anarchy {
+void Step();  // (defined after infestation_extermination)
+}
+
 namespace infestation_waves {
 
 struct TrackedLevel { DWORD level, gamesStat, wavesStat, totalStat; };
@@ -3098,6 +3122,7 @@ FrameFn g_frame = nullptr;
 
 void __cdecl FrameHook() {
     g_frame();
+    anarchy::Step();  // (Anarchy: no waves, bots, kills and limits; on every machine: a client's reads the host's)
     if (!Host()) return;
     infestation_enemies::Step();  // (every Infestation level: the troops as the lobby's enemy set says)
     Step();
@@ -3167,6 +3192,3005 @@ void Install() {
 
 }  // namespace infestation_extermination
 
+// ---- Anarchy (free-for-all against bots; offline first) ----------------------------------------------------------
+//
+// RFA has one multiplayer mode, Infestation; Anarchy is played inside it. The main menu's Multiplayer > Anarchy turns it
+// on (rfa_anarchy(1); Infestation's own entries turn it off) and opens the offline lobby, whose host list then shows
+// Anarchy's settings (time and kill limits, rfa_anarchy_settings). In the match (host only, every Infestation frame):
+//   - No waves: endless spawning [0x26A84B3] and paused spawning [0x26A84BC] on through the ready, countdown and wave
+//     states (0-2), so the wave starts with no wave and no group ([0x26A84B4]/[0x26A84B8] 0): no enemies, no objective,
+//     and the wave (state 2) lasts; a dead player respawns (seen live 2026-12-22, mp_inf08).
+//   - Bots: squads of the multiplayer characters (mp_infestation_base has all four) made as the console's
+//     drop_hostile_squad makes them (0x507740): a spawn record (0x507950 starts it; +0 position, +0x10 orientation,
+//     +0x34 squad, +0x98 order 4 hunting +0xAC (a handle) at +0xA0, +0x9C the team: the squad's +0xC), made by 0x5080A0. The
+//     squads are the loader's own records, copies of Grunt_Quill's (0x50 bytes: +4 value, +0xC team (human_team_names' order: 1 the Legion), +0x10 member list
+//     {data, capacity, count} pointing at +0x1C, ten member pointers there; a member {character, squad_loadout index,
+//     variant}). Seen live: Grunt_Quill made of ch_mar_ass_specops_mp with the Marauder Shotgun came hostile, hunted and
+//     died. They come at the level's multiplayer respawn points (world type list 8), away from the player.
+//   - Deaths: the mode's object-died slot (Infestation's table 0x26A83B8 +0x3C = [0x26A83F4], 0xA30CA0; called by
+//     0xA02AC0 after the game's own scoring 0xA244A0) is ours while Anarchy plays: event[0] the killed object, event[1]
+//     the killer; 0x476ED0 / 0x476F20 (stdcall: ret 4) give an object back if it is an NPC / a player. A bot's death counts for its killer
+//     and brings it back after a while; a player's goes on to Infestation's own.
+//   - Self-inflicted deaths take a kill away (RFG's MENU_ANARCHY_INFO_2).
+//   - The end: the kill or time limit ends the match as a failed wave ends it ([0x26A84B0] 1, state 3), and the game goes
+//     on to its scoreboard and results.
+// Bots are all one side (the Legion's team, hostile to the players) for now: you against them.
+namespace anarchy {
+
+bool g_on = false;           // chosen in the menu (this run of the game)
+int g_minutes = 10;          // time limit
+int g_killLimit = 15;        // kill limit (anyone's kills: the player's or a bot's)
+const int kMaxBots = 24;
+int g_botCount = 0;          // the lobby's BOTS (none unless chosen)
+int g_weapon = 0;            // the lobby's WEAPON (kWeapons; 0 the level's own)
+int g_difficulty = 1;        // the lobby's BOT DIFFICULTY (the game's: 0 casual, 1 normal, 2 hard, 3 insane)
+// The respawn time (MATCH OPTIONS, 1 to 15 s): the players' (Mp_respawn_delay_time_ms, [0x26A7E68], read by the death
+// handling 0xA244A0; the game's own kept and put back) and the bots'.
+int g_respawnSeconds = 5;
+bool g_compass = true;  // (MATCH OPTIONS' COMPASS: the HUD's strip at the top; vdo_magoo hides it when off)
+int g_savedRespawnMs = -1;
+#define kRespawnMs (static_cast<DWORD>(g_respawnSeconds) * 1000)
+void RespawnTime(bool anarchy) {
+    int* const delay = reinterpret_cast<int*>(0x26A7E68);
+    if (anarchy) {
+        if (g_savedRespawnMs < 0) g_savedRespawnMs = *delay;
+        *delay = g_respawnSeconds * 1000;
+    } else if (g_savedRespawnMs >= 0) {
+        *delay = g_savedRespawnMs;
+        g_savedRespawnMs = -1;
+    }
+}
+
+bool g_active = false;       // a match is on
+bool g_ended = false;
+DWORD g_startTick = 0;
+int g_kills = 0, g_deaths = 0, g_botKills = 0, g_suicides = 0;  // the player's (g_kills less the suicides)
+int g_nextBot = 0;
+const char* g_endReason = "";
+
+// Each bot a slot (a player slot in the lobby and on the scoreboard): its object's handle (+0x68) once known, when it's
+// due back, and its score.
+struct Bot { DWORD handle; DWORD due; bool alive; int kills, deaths, suicides; float at[3]; void* object; };
+Bot g_bots[kMaxBots] = {};
+DWORD g_playerDiedAt = 0;  // when the player last died (the respawn wait, RespawnSecondsLeft)
+
+// The lobby's WEAPON: given (give_player_item, the game's console) as the match starts and after each of the player's
+// deaths.
+const char* const kWeapons[] = {"", "magnet_gun", "rail_driver", "nano_rifle", "plasma_thrower", "rpg_launcher", "shotgun",
+                                "sledgehammer", "charge_cannon", "gravitic_imploder"};
+const int kWeaponCount = sizeof(kWeapons) / sizeof(kWeapons[0]);
+// The weapon the player's given (kWeapons; 0 none): WEAPON's.
+int GivenWeapon() { return g_weapon > 0 && g_weapon < kWeaponCount ? g_weapon : 0; }
+DWORD g_giveAt[2] = {};
+auto const RunCommand = reinterpret_cast<int(__cdecl*)(const char* format, ...)>(0xC7BDB0);
+
+const char* const kCharacters[] = {"ch_mar_ass_specops_mp", "ch_red_ass_winters_mp", "ch_civ_ass_snake_mp", "ch_red_ass_assault_mp"};
+const int kLoadouts[] = {0x10, 0x12, 0x10, 0x03};  // squad_loadout.xtbl: Marauder Shotgun, Grenade Launcher, Sledge Hammer
+const char* const kSquadNames[] = {"RFA_Anarchy_Bot_1", "RFA_Anarchy_Bot_2", "RFA_Anarchy_Bot_3", "RFA_Anarchy_Bot_4"};
+
+struct Member { DWORD character; int loadout; int variant; };
+BYTE* g_squads[4] = {};
+Member g_members[4];
+bool g_squadsMade = false;
+
+// Squad definitions come from the game's own pool (squads.xtbl's, 0x50 bytes each): a squad made from one keeps it by
+// index (0x50C330: (definition - the pool's array) / 0x50) and finds it again by index as its members are made
+// (0x80E7E0), so a definition outside the pool comes back as an empty one (crashed 2026-12-22, dep128: a null member
+// list). So ours are taken from the pool as squads.xtbl's reading takes them (0x50C4B0, thiscall on 0x12F038C) and
+// started as it starts them (0x50BFA0), then filled: +0 name, +4 value, +8 AI override, +0xC team, +0x10 the member
+// list {data, capacity, count}, +0x44 exo, +0x48 vehicle.
+using PoolTakeFn = BYTE*(__thiscall*)(void* pool, int unused);
+using DefinitionStartFn = void(__thiscall*)(BYTE* definition);
+auto const PoolTake = reinterpret_cast<PoolTakeFn>(0x50C4B0);
+auto const DefinitionStart = reinterpret_cast<DefinitionStartFn>(0x50BFA0);
+using AiPropertyFn = const void*(__cdecl*)(const char* name);
+auto const AiProperty = reinterpret_cast<AiPropertyFn>(0x427B30);
+void* const kSquadPool = reinterpret_cast<void*>(0x12F038C);
+
+using InitFn = void*(__thiscall*)(void* spawn);
+using CreateFn = void*(__thiscall*)(void* spawn);
+using CastFn = void*(__stdcall*)(void* object);  // (0x476ED0/0x476F20 end with ret 4: called as cdecl they left the
+                                                 // stack 4 bytes off, and a bot's death crashed, dep130-dep133)
+using DiedFn = void(__cdecl*)(DWORD* event);
+auto const SpawnInit = reinterpret_cast<InitFn>(0x507950);
+auto const SpawnCreate = reinterpret_cast<CreateFn>(0x5080A0);
+auto const NpcOf = reinterpret_cast<CastFn>(0x476ED0);
+auto const PlayerOf = reinterpret_cast<CastFn>(0x476F20);
+DiedFn const InfestationDied = reinterpret_cast<DiedFn>(0xA30CA0);
+DWORD* const kDiedSlot = reinterpret_cast<DWORD*>(0x26A83F4);
+
+BYTE* Player() { return *reinterpret_cast<BYTE**>(0x2271490); }
+
+bool CodeOk() {
+    static int ok = -1;
+    if (ok == -1) {
+        const BYTE create[] = {0x55, 0x8B, 0xEC};
+        // (0x5080A0 may start with a jump: the loader's own squad diagnostics wrap it, MakeSquadHook)
+        const BYTE first = *reinterpret_cast<const BYTE*>(0x5080A0);
+        ok = (memcmp(reinterpret_cast<const void*>(0x5080A0), create, sizeof(create)) == 0 || first == 0xE9) &&
+             memcmp(reinterpret_cast<const void*>(0x507950), create, sizeof(create)) == 0 &&
+             memcmp(reinterpret_cast<const void*>(0xA30CA0), create, sizeof(create)) == 0 ? 1 : 0;
+        if (!ok) rfa::Log("Anarchy: the game's squad code isn't as expected; no bots");
+    }
+    return ok == 1;
+}
+
+int SideOf(int slot) {  // (the side a bot's squad is on: MakeSquads' kTeams by slot % 4)
+    static const int kSides[4] = {1, 3, 4, 1};
+    return kSides[((slot % 4) + 4) % 4];
+}
+
+bool MakeSquads() {
+    if (g_squadsMade) return true;
+    const BYTE* const base = reinterpret_cast<const BYTE*>(infestation_enemies::SquadByName("Grunt_Quill"));
+    if (!base) { rfa::Log("Anarchy: squads.xtbl has no Grunt_Quill; no bots"); return false; }
+    // Each bot its own side (human_team_names' 1, 3 and 4: not the players' 0, nor 2, the neutral one), all set
+    // hostile to each other below (Dispositions), so the bots fight each other as well as the players.
+    const int kTeams[] = {1, 3, 4, 1};
+    for (int i = 0; i < 4; ++i) {
+        const DWORD character = infestation_enemies::CharacterByName(kCharacters[i]);
+        if (!character) { rfa::Log("Anarchy: character.xtbl has no %s; no bots", kCharacters[i]); return false; }
+        g_members[i] = {character, kLoadouts[i], -1};
+        BYTE* squad = PoolTake(kSquadPool, 0);
+        if (!squad) { rfa::Log("Anarchy: the squad pool is full; no bots"); return false; }
+        DefinitionStart(squad);
+        *reinterpret_cast<const char**>(squad + 0) = kSquadNames[i];
+        *reinterpret_cast<int*>(squad + 4) = 1;
+        // ai_prop_override "Grunt" (ai_properties.xtbl, found by name as squads.xtbl's reading finds it, 0x427B30:
+        // the entry, or Default's): Unlimited Clip Size (with none, some bots kept reloading, dep137: Guerrilla's gear
+        // mod changes clips), React on First LOS and Go To Disturbance (they go for the fighting they hear)
+        *reinterpret_cast<const void**>(squad + 8) = AiProperty("Grunt");
+        const int team = kTeams[i];
+        *reinterpret_cast<int*>(squad + 0xC) = team;
+        BYTE** data = reinterpret_cast<BYTE**>(squad + 0x10);
+        *data = squad + 0x1C;  // (the list's own storage, as squads.xtbl's have it: ten member pointers at +0x1C)
+        *reinterpret_cast<int*>(squad + 0x14) = 10;
+        reinterpret_cast<Member**>(*data)[0] = &g_members[i];
+        *reinterpret_cast<int*>(squad + 0x18) = 1;
+        *reinterpret_cast<DWORD*>(squad + 0x44) = 0;
+        *reinterpret_cast<DWORD*>(squad + 0x48) = 0;
+        g_squads[i] = squad;
+        rfa::Log("Anarchy: squad %s made in the pool at %p (team %d)", kSquadNames[i], squad, team);
+    }
+    g_squadsMade = true;
+    return true;
+}
+
+float Distance2(const float* a, const float* b) {
+    const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return x * x + y * y + z * z;
+}
+
+// Where the player has been (every 1.5 s, each place 8 m from the others, at most 256): in bounds and on ground the
+// navigation reaches, so bots can come there on a map whose respawn points are few or poor (Anarchy's Ruin maps: one
+// start; spread starts put bots in walls, dep146).
+std::vector<std::array<float, 3>> g_trail;
+DWORD g_trailAt = 0;
+
+void Trail() {
+    const DWORD now = GetTickCount();
+    if (static_cast<int>(now - g_trailAt) < 0) return;
+    g_trailAt = now + 1500;
+    BYTE* const player = Player();
+    if (!player || g_playerDiedAt) return;
+    const float* p = reinterpret_cast<const float*>(player + 4);
+    for (const auto& t : g_trail)
+        if (Distance2(t.data(), p) < 8.0f * 8.0f) return;
+    if (g_trail.size() >= 256) g_trail.erase(g_trail.begin());
+    g_trail.push_back({p[0], p[1], p[2]});
+}
+
+bool RuinLevel() {
+    return infestation_waves::NameOf(infestation_waves::CurrentLevel()).rfind("anarchy_", 0) == 0;
+}
+
+// A respawn point away from the player (more than 25 m when there is one), at random; on Anarchy's Ruin maps, a place
+// on the player's trail instead (the respawn points while it's empty).
+bool SpawnPoint(float* at) {
+    BYTE* const world = reinterpret_cast<BYTE*>(0x1870630);
+    const short* indices = *reinterpret_cast<short* const*>(world + 0xC8);
+    const int count = *reinterpret_cast<const int*>(world + 0xC8 + 8);
+    void* const* objects = *reinterpret_cast<void* const* const*>(world + 0x5C);
+    const int objectCount = *reinterpret_cast<const int*>(world + 0x5C + 8);
+    if (!indices || !objects || count < 1 || count > 4096) return false;
+    BYTE* const player = Player();
+    std::vector<const float*> distant, every;  // (not far/near: windows.h macros)
+    if (RuinLevel() && !g_trail.empty()) {
+        for (const auto& t : g_trail) {
+            every.push_back(t.data());
+            if (!player || Distance2(t.data(), reinterpret_cast<const float*>(player + 4)) > 25.0f * 25.0f) distant.push_back(t.data());
+        }
+        const std::vector<const float*>& from = distant.empty() ? every : distant;
+        const float* chosen = from[static_cast<size_t>(GetTickCount() / 7 + g_nextBot * 31) % from.size()];
+        memcpy(at, chosen, 3 * sizeof(float));
+        at[1] += 0.3f;
+        return true;
+    }
+    for (int i = 0; i < count; ++i) {
+        const int index = indices[i];
+        if (index < 0 || index >= objectCount || !objects[index]) continue;
+        const float* position = reinterpret_cast<const float*>(static_cast<const BYTE*>(objects[index]) + 4);
+        every.push_back(position);
+        if (!player || Distance2(position, reinterpret_cast<const float*>(player + 4)) > 25.0f * 25.0f) distant.push_back(position);
+    }
+    const std::vector<const float*>& from = distant.empty() ? every : distant;
+    if (from.empty()) return false;
+    const float* chosen = from[static_cast<size_t>(GetTickCount() / 7 + g_nextBot * 31) % from.size()];
+    memcpy(at, chosen, 3 * sizeof(float));
+    at[1] += 0.5f;
+    return true;
+}
+
+// The game's NPCs (all_objects, world +0x5C, those 0x476ED0 takes), to find the one a squad just made.
+void Npcs(std::vector<void*>& out) {
+    out.clear();
+    BYTE* const world = reinterpret_cast<BYTE*>(0x1870630);
+    void* const* objects = *reinterpret_cast<void* const* const*>(world + 0x5C);
+    const int objectCount = *reinterpret_cast<const int*>(world + 0x5C + 8);
+    if (!objects || objectCount < 0 || objectCount > 65536) return;
+    for (int i = 0; i < objectCount; ++i)
+        if (objects[i] && NpcOf(objects[i])) out.push_back(objects[i]);
+    std::sort(out.begin(), out.end());
+}
+
+bool SpawnBot(int slot) {
+    if (!CodeOk() || !MakeSquads()) return false;
+    BYTE* const player = Player();
+    float at[3];
+    if (!player || !SpawnPoint(at)) return false;
+    ++g_nextBot;
+    const int which = slot % 4;
+    std::vector<void*> before, after;
+    Npcs(before);
+    // The spawn record outlives the call: a bot's death went through a pointer the squad keeps into it (a record on
+    // the stack here: the game jumped into the stack when the first bot died, dep132). So each is kept, never freed
+    // (0x200 bytes a bot's life).
+    BYTE* const spawn = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x200));
+    if (!spawn) return false;
+    SpawnInit(spawn);
+    memcpy(spawn + 0, at, sizeof(at));
+    float* const orientation = reinterpret_cast<float*>(spawn + 0x10);
+    for (int i = 0; i < 9; ++i) orientation[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+    *reinterpret_cast<BYTE**>(spawn + 0x34) = g_squads[which];
+    *reinterpret_cast<int*>(spawn + 0x98) = 4;
+    *reinterpret_cast<int*>(spawn + 0x9C) = *reinterpret_cast<const int*>(g_squads[which] + 0xC);
+    // Whom it hunts: the player or one of the other bots, at random (the squad's order 4 goes for its target, and
+    // every side is hostile to every other, so it fights whoever it meets on the way)
+    static DWORD seed = GetTickCount();
+    seed = seed * 1103515245u + 12345u;
+    const size_t pick = static_cast<size_t>((seed >> 16) % (before.size() + 1));
+    const BYTE* const target = pick == 0 ? player : static_cast<const BYTE*>(before[pick - 1]);
+    memcpy(spawn + 0xA0, target + 4, 3 * sizeof(float));
+    *reinterpret_cast<DWORD*>(spawn + 0xAC) = *reinterpret_cast<const DWORD*>(target + 0x68);
+    memcpy(g_bots[slot].at, at, sizeof(at));
+    void* const squad = SpawnCreate(spawn);
+    g_bots[slot].handle = 0;
+    g_bots[slot].object = nullptr;
+    if (squad) {
+        // Its member, if the squad made it now: an NPC that wasn't there before (else it's matched by its character
+        // when it first dies or kills, SlotOf).
+        Npcs(after);
+        for (void* object : after)
+            if (!std::binary_search(before.begin(), before.end(), object)) {
+                g_bots[slot].handle = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(object) + 0x68);
+                break;
+            }
+    }
+    rfa::Log("Anarchy: bot %d %s (%s) %s at %.1f %.1f %.1f (handle %08X)", slot + 1, kSquadNames[which], kCharacters[which],
+             squad ? "spawned" : "failed to spawn", at[0], at[1], at[2], g_bots[slot].handle);
+    return squad != nullptr;
+}
+
+void GiveVoice(int slot, void* human);  // (below: bot chatter)
+void NameTag(int slot, void* human);  // (below: the names over the bots)
+
+// Which bot an NPC is: by its handle, else the first living bot of its character not yet matched (then any living one
+// of its character); -1 if none.
+int SlotOf(const void* object) {
+    if (!object) return -1;
+    const DWORD handle = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(object) + 0x68);
+    for (int i = 0; i < g_botCount; ++i)
+        if (g_bots[i].handle && g_bots[i].handle == handle) return i;
+    const DWORD character = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(object) + 0x4FC);
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < g_botCount; ++i)
+            if (g_bots[i].alive && (pass == 1 || !g_bots[i].handle) && g_members[i % 4].character == character) {
+                if (g_bots[i].handle != handle) {
+                    g_bots[i].handle = handle;
+                    g_bots[i].object = const_cast<void*>(object);
+                    GiveVoice(i, g_bots[i].object);
+                    NameTag(i, g_bots[i].object);
+                }
+                return i;
+            }
+    return -1;
+}
+
+// Bot chatter, with Armageddon's own voices (nothing of another mod's). Of the game's voice banks only the Cultists'
+// (cult01 to cult09) hold human combat lines (audio_line_tags.xtbl's hum_com_*; the soldiers' and Marauders' banks
+// have only pain and death sounds, and the multiplayer characters' persona rfh has only those and the mp_ callouts),
+// so each bot gets a Cultist's persona once it's matched to its NPC (0x862BD0, thiscall (human, persona), which also
+// loads the persona's bank) and speaks those lines (0x85FD60, thiscall (human, line, 0, 0, 0, 0), as 0x4919E0 does):
+// a battle cry when it kills someone (hum_com_attack_player, 13 takes a voice), and now and then, from a bot near the
+// player, a spotting call, a battle cry or a call to allies. A line is only played once its bank is in (the bank
+// manager 0x1303F48, 0xB8F3C0 thiscall (manager, bank): 0x66 in, 0x64 not; 0x5396D0 cdecl (bank) loads it).
+using PersonaFn = void(__thiscall*)(void* human, DWORD persona);
+using VoiceLineFn = int(__thiscall*)(void* human, DWORD line, int a, int b, int c, int d);
+using LoadBankFn = void(__cdecl*)(DWORD bank);
+using BankStateFn = int(__fastcall*)(void* manager, void* unused, DWORD bank);
+auto const SetPersona = reinterpret_cast<PersonaFn>(0x862BD0);
+auto const PlayVoiceLine = reinterpret_cast<VoiceLineFn>(0x85FD60);
+auto const LoadBank = reinterpret_cast<LoadBankFn>(0x5396D0);
+auto const BankState = reinterpret_cast<BankStateFn>(0xB8F3C0);
+void* const kBankManager = reinterpret_cast<void*>(0x1303F48);
+const DWORD kPersonas[] = {3940740736, 3940740739, 3940740738, 3940740741, 3940740740, 3940740743, 3940740742, 3940740745, 3940740744};  // cult01 .. cult09
+const int kPersonaCount = sizeof(kPersonas) / sizeof(kPersonas[0]);
+const DWORD kLineAttack = 1482189498, kLineSpot = 1790807622, kLineAllies = 4229695887;  // hum_com_attack_player, _spot_player, _call_to_allies
+DWORD g_chatterAt = 0;
+int g_saidLogged = 0;
+
+bool VoiceCodeOk() {
+    static int ok = -1;
+    if (ok == -1) {
+        const BYTE start[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x89, 0x4D};
+        ok = memcmp(reinterpret_cast<const void*>(0x862BD0), start, sizeof(start)) == 0 &&
+             memcmp(reinterpret_cast<const void*>(0x85FD60), start, sizeof(start)) == 0 ? 1 : 0;
+        if (!ok) rfa::Log("Anarchy: the game's voice code isn't as expected; the bots stay quiet");
+    }
+    return ok == 1;
+}
+
+DWORD PersonaOf(int slot) { return kPersonas[slot % kPersonaCount]; }
+
+bool BankIn(DWORD bank) { return BankState(kBankManager, nullptr, bank) == 0x66; }
+
+// The bot's NPC, if it's still the one (alive, its handle the same), else null.
+void* BotObject(int slot) {
+    if (slot < 0 || slot >= g_botCount) return nullptr;
+    const Bot& bot = g_bots[slot];
+    if (!bot.alive || !bot.object || !bot.handle) return nullptr;
+    if (*reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(bot.object) + 0x68) != bot.handle || !NpcOf(bot.object)) return nullptr;
+    return bot.object;
+}
+
+// (the bots speak as the game has them: kBotVoices off, as asked 2026-12-22, keeps the code for later)
+const bool kBotVoices = false;
+
+void Say(int slot, DWORD line) {
+    if (!kBotVoices || !VoiceCodeOk()) return;
+    void* const human = BotObject(slot);
+    if (!human) return;
+    if (!BankIn(PersonaOf(slot))) {
+        if (BankState(kBankManager, nullptr, PersonaOf(slot)) == 0x64) LoadBank(PersonaOf(slot));
+        return;
+    }
+    const int said = PlayVoiceLine(human, line, 0, 0, 0, 0);
+    if (g_saidLogged < 6) {
+        ++g_saidLogged;
+        rfa::Log("Anarchy: bot %d's line %u: %s (%d)", slot + 1, line, said == 0 ? "played" : "not played", said);
+    }
+}
+
+void GiveVoice(int slot, void* human) {
+    if (!kBotVoices || !VoiceCodeOk() || !human) return;
+    SetPersona(human, PersonaOf(slot));
+}
+
+// Now and then (12 to 20 s), a bot within 60 m of the player calls out.
+void Chatter() {
+    if (!kBotVoices) return;
+    const DWORD now = GetTickCount();
+    if (static_cast<int>(now - g_chatterAt) < 0) return;
+    static DWORD seed = now;
+    seed = seed * 1103515245u + 12345u;
+    g_chatterAt = now + 12000 + (seed >> 16) % 8000;
+    BYTE* const player = Player();
+    if (!player) return;
+    std::vector<int> nearby;  // (not near: a windows.h macro)
+    for (int i = 0; i < g_botCount; ++i)
+        if (void* human = BotObject(i))
+            if (Distance2(static_cast<const float*>(static_cast<void*>(static_cast<BYTE*>(human) + 4)), reinterpret_cast<const float*>(player + 4)) < 60.0f * 60.0f)
+                nearby.push_back(i);
+    if (nearby.empty()) return;
+    const DWORD lines[] = {kLineSpot, kLineAttack, kLineAllies};
+    Say(nearby[(seed >> 8) % nearby.size()], lines[(seed >> 4) % 3]);
+}
+
+// A squad makes its member a little after it's made (0x5080A0 gave none back at once, dep136: every handle 0), so a
+// bot not yet matched to its NPC is matched here: the nearest NPC of its character, within 20 m of where it came, that
+// no bot has.
+DWORD g_matchAt = 0;
+void MatchBots() {
+    const DWORD now = GetTickCount();
+    if (static_cast<int>(now - g_matchAt) < 0) return;
+    g_matchAt = now + 250;
+    bool need = false;
+    for (int i = 0; i < g_botCount; ++i) need = need || (g_bots[i].alive && !g_bots[i].handle);
+    if (!need) return;
+    std::vector<void*> npcs;
+    Npcs(npcs);
+    for (int i = 0; i < g_botCount; ++i) {
+        Bot& bot = g_bots[i];
+        if (!bot.alive || bot.handle) continue;
+        const void* best = nullptr;
+        float bestDistance = 20.0f * 20.0f;
+        for (void* object : npcs) {
+            const BYTE* const o = static_cast<const BYTE*>(object);
+            const DWORD handle = *reinterpret_cast<const DWORD*>(o + 0x68);
+            if (*reinterpret_cast<const DWORD*>(o + 0x4FC) != g_members[i % 4].character) continue;
+            bool taken = false;
+            for (int j = 0; j < g_botCount && !taken; ++j) taken = g_bots[j].handle == handle;
+            if (taken) continue;
+            const float distance = Distance2(reinterpret_cast<const float*>(o + 4), bot.at);
+            if (distance < bestDistance) bestDistance = distance, best = object;
+        }
+        if (best) {
+            bot.handle = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(best) + 0x68);
+            bot.object = const_cast<void*>(best);
+            GiveVoice(i, bot.object);
+            NameTag(i, bot.object);
+            rfa::Log("Anarchy: bot %d is NPC %p (handle %08X)", i + 1, best, bot.handle);
+        }
+    }
+}
+
+void CloseScoreboard();  // (below)
+
+// The player's Anarchy career: his kills of players and bots (less suicides, as the scoreboard counts them) and his
+// deaths, over every match finished, in rfa_mods.ini [Anarchy] Kills / Deaths. The stats card shows them in Anarchy
+// (rfa_anarchy_player_kills) instead of the game's own stats, which are Infestation's (alien kills).
+bool g_careerSaved = false;
+void TakeLastMatch();
+int CareerValue(const wchar_t* key) {
+    return static_cast<int>(GetPrivateProfileIntW(L"Anarchy", key, 0, rfa::IniPath().c_str()));
+}
+// The weapon again once the player's back (the respawn time, then a second time a few seconds on, as the game's own
+// inventory may come in after it).
+void GiveAfterRespawn() {
+    const DWORD back = GetTickCount() + static_cast<DWORD>(g_respawnSeconds) * 1000;
+    g_giveAt[0] = back + 1500;
+    g_giveAt[1] = back + 6000;
+}
+// Anarchy's progression (the mod's own: Armageddon kept none of its predecessor's XP) in rfa_mods.ini [Anarchy]:
+// Salvage (Anarchy's own balance, not Infestation's: the ARMORY's) and XP, the level coming from the XP (each level
+// 500 more than the last, from 1000; 100 at most). Kills pay as they're counted (Progress, each frame: g_kills over what's
+// been paid, so a client's from the host's board as well), the match as it ends (TakeLastMatch: finished, and won when
+// no one has more kills). A level gained shows on the HUD (rfa_anarchy_progress's last two).
+const int kSalvagePerKill = 100, kXpPerKill = 100, kXpPerMatch = 500, kXpPerWin = 1000, kMaxLevel = 100;
+int g_paidKills = 0;
+int g_matchXp = 0;  // (this match's: the results show it going onto the bar)
+int g_levelUpTo = 0;
+DWORD g_levelUpAt = 0;
+int g_killXp = 0;      // the XP the latest kill(s) gave, shown under the crosshairs (rfa_anarchy_kill_xp)
+DWORD g_killXpAt = 0;
+int XpForLevel(int level) { return 1000 + 500 * (level - 1); }  // (from that level to the next)
+int LevelOf(int xp, int* into = nullptr, int* need = nullptr) {
+    int level = 1;
+    if (xp < 0) xp = 0;
+    while (level < kMaxLevel && xp >= XpForLevel(level)) xp -= XpForLevel(level), ++level;
+    if (into) *into = xp;
+    if (need) *need = XpForLevel(level);
+    return level;
+}
+void Award(int xp, int salvage, const char* why) {
+    const int before = CareerValue(L"XP");
+    const int after = before + xp;
+    const int balance = CareerValue(L"Salvage") + salvage;
+    WritePrivateProfileStringW(L"Anarchy", L"XP", std::to_wstring(after).c_str(), rfa::IniPath().c_str());
+    WritePrivateProfileStringW(L"Anarchy", L"Salvage", std::to_wstring(balance).c_str(), rfa::IniPath().c_str());
+    g_matchXp += xp;
+    const int was = LevelOf(before), now = LevelOf(after);
+    rfa::Log("Anarchy: %s: %d XP (now %d, level %d), %d salvage (now %d)", why, xp, after, now, salvage, balance);
+    if (now > was) {
+        g_levelUpTo = now;
+        g_levelUpAt = GetTickCount();
+        rfa::Log("Anarchy: level %d", now);
+    }
+}
+void Progress() {
+    if (!g_active || g_kills <= g_paidKills) return;
+    const int kills = g_kills - g_paidKills;  // (a suicide takes one off g_kills: the next kill isn't paid again)
+    g_paidKills = g_kills;
+    const DWORD now = GetTickCount();
+    g_killXp = (g_killXpAt && now - g_killXpAt < 1500 ? g_killXp : 0) + kills * kXpPerKill;  // (kills close together add up)
+    g_killXpAt = now;
+    Award(kills * kXpPerKill, kills * kSalvagePerKill, kills == 1 ? "a kill" : "kills");
+}
+
+void SaveCareer() {
+    if (g_careerSaved) return;
+    g_careerSaved = true;
+    TakeLastMatch();
+    const int kills = CareerValue(L"Kills") + (g_kills > 0 ? g_kills : 0);
+    const int deaths = CareerValue(L"Deaths") + g_deaths;
+    WritePrivateProfileStringW(L"Anarchy", L"Kills", std::to_wstring(kills).c_str(), rfa::IniPath().c_str());
+    WritePrivateProfileStringW(L"Anarchy", L"Deaths", std::to_wstring(deaths).c_str(), rfa::IniPath().c_str());
+    rfa::Log("Anarchy: career now %d kill(s), %d death(s)", kills, deaths);
+}
+
+void End(const char* reason) {
+    if (g_ended) return;
+    g_ended = true;
+    SaveCareer();
+    g_endReason = reason;
+    rfa::Log("Anarchy: the match is over (%s): %d kill(s), %d death(s), the bots %d kill(s)", reason, g_kills, g_deaths, g_botKills);
+    CloseScoreboard();  // (the game opens the same screen as the results)
+    *reinterpret_cast<BYTE*>(0x26A84B0) = 1;
+    *reinterpret_cast<BYTE*>(0x26A84B1) = 0;
+    infestation_extermination::SetInfestationState(3, 0);
+}
+
+// The kill feed. The game's (0x581EB0, cdecl (event, downed, revived), from the generic death handling 0xA244A0) posts a
+// line only when a player dies, and names every killer that isn't a player "(Unknown)" (MP_KILL_UNKOWN_PAREN). So in
+// Anarchy: a bot's death gets its own line here, built from the game's phrases (MP_KILL_PHRASE_YOU_THEM /
+// MP_KILL_PHRASE_STANDARD) and posted as the game posts its own (0x581820, cdecl, the text); and while the game builds
+// the line for a player a bot killed, "(Unknown)" is that bot's name. A human's character record is at +0x4FC (the
+// kill feed's own read, seen live 2026-12-22: the player's); the names are mp_character.xtbl's (MP_MARAUDER Corvallis,
+// MP_WINTERS Sgt. Winters, MP_SNAKE Snake, MP_SNIPES Snipes).
+struct BotNameTag { DWORD hash; const wchar_t* fallback; };
+const BotNameTag kBotNames[] = {
+    {0xF1CB6CAC, L"Corvallis"},     // ch_mar_ass_specops_mp: MP_MARAUDER
+    {0x06CED196, L"Sgt. Winters"},  // ch_red_ass_winters_mp: MP_WINTERS
+    {0xCD1143E0, L"Snake"},         // ch_civ_ass_snake_mp:   MP_SNAKE
+    {0xBC0CB7C3, L"Snipes"},        // ch_red_ass_assault_mp: MP_SNIPES
+};
+const DWORD kUnknownParen = 0x2569FF8D, kPhraseYouThem = 0xFC75F191, kPhraseStandard = 0x2FFDA4F4;
+const wchar_t* g_feedName = nullptr;  // "(Unknown)" while the game builds a line for a bot's kill
+
+const wchar_t* GameString(DWORD hash, const wchar_t* fallback);  // (below: the hooked lookup's own)
+
+// A bot's name: its character's, with a number after the first four (Snake, Snake 2, ...).
+std::wstring g_slotName[kMaxBots];
+const wchar_t* SlotName(int slot) {
+    if (slot < 0 || slot >= kMaxBots) return nullptr;
+    std::wstring name = GameString(kBotNames[slot % 4].hash, kBotNames[slot % 4].fallback);
+    if (slot >= 4) name += L" " + std::to_wstring(slot / 4 + 1);
+    g_slotName[slot] = name;
+    return g_slotName[slot].c_str();
+}
+
+const wchar_t* BotName(const void* object) {
+    return SlotName(SlotOf(object));
+}
+
+// The names over the bots: the game's overhead names (drawn each frame by 0x8EED00 over the object of each entry,
+// the multiplayer players' among them, 0x9EF4B0) take an entry for any object handle (0x8F1930, cdecl (handle):
+// the entry, made with its defaults, or null when full; dropped by the game when the object is gone). An entry:
+// +0 handle, +4 the name (32 wide characters), +0xC4 scale, +0xCC font, +0xD4 alpha, +0xDC fade-in ms,
+// +0xE4 flags (bit 2 shown), +0xE8 a placing call (cdecl (position, entry) -> shown: the object's position comes in,
+// raised here to the head as the players' is (0x868A00, cdecl (human, out position), then + [0x246751C])).
+// The players' values: scale [0x26A08C4], alpha [0x26A08C8], font [0x110AB00].
+using TagEntryFn = BYTE*(__cdecl*)(DWORD handle);
+using HeadFn = void(__cdecl*)(const void* human, float* position);
+auto const TagEntry = reinterpret_cast<TagEntryFn>(0x8F1930);
+auto const HeadOf = reinterpret_cast<HeadFn>(0x868A00);
+
+// A bot's name shows only while it's in the player's crosshairs: the player's +0x1778, the handle of what the
+// crosshairs' ray hits first (0x8C3810, the game's aiming step; the ray stops at the first chunk, wall or object, so
+// nothing behind one counts; +0x1780 is only what kind of target that is, 2 an enemy). Held kAimHoldMs against a
+// frame's flicker; in red, as the kill feed's (bytes red, green, blue, alpha).
+const DWORD kAimHoldMs = 150;
+DWORD g_aimedAt[kMaxBots] = {};
+
+BYTE __cdecl PlaceTag(float* position, BYTE* entry) {
+    if (!g_on || !position || !entry) return 0;
+    const DWORD handle = *reinterpret_cast<const DWORD*>(entry);
+    for (int i = 0; i < g_botCount; ++i)
+        if (g_bots[i].handle == handle) {
+            const void* human = BotObject(i);
+            if (!human) return 0;
+            HeadOf(human, position);
+            const DWORD now = GetTickCount();
+            const BYTE* const player = Player();
+            if (player && *reinterpret_cast<const DWORD*>(player + 0x1778) == handle) g_aimedAt[i] = now;
+            position[1] += *reinterpret_cast<const float*>(0x246751C);
+            const DWORD red = 0xFF323CE0;
+            *reinterpret_cast<DWORD*>(entry + 0xD8) = red;
+            *reinterpret_cast<DWORD*>(entry + 0xC8) = red;
+            return g_aimedAt[i] && now - g_aimedAt[i] < kAimHoldMs ? 1 : 0;
+        }
+    return 0;
+}
+
+void NameTag(int slot, void* human) {
+    static int ok = -1;
+    if (ok == -1) {
+        const BYTE start[] = {0x55, 0x8B, 0xEC, 0x51, 0x8B, 0x45, 0x08, 0x50, 0xE8};  // push ebp / mov ebp,esp / push ecx / mov eax,[ebp+8] / push eax / call
+        ok = memcmp(reinterpret_cast<const void*>(0x8F1930), start, sizeof(start)) == 0 ? 1 : 0;
+        if (!ok) rfa::Log("Anarchy: the overhead names (0x008F1930) aren't as expected; the bots' names aren't shown over them");
+    }
+    if (ok != 1 || !human || slot < 0 || slot >= g_botCount) return;
+    BYTE* const entry = TagEntry(g_bots[slot].handle);
+    if (!entry) { rfa::Log("Anarchy: no overhead name for bot %d (the list is full)", slot + 1); return; }
+    // "(BOT) " and the name (the overhead text is drawn as it is, no colour markup: one colour, the entry's)
+    const std::wstring name = std::wstring(L"(BOT) ") + (SlotName(slot) ? SlotName(slot) : L"");
+    wchar_t* const text = reinterpret_cast<wchar_t*>(entry + 4);
+    int n = 0;
+    for (; n < static_cast<int>(name.size()) && n < 31; ++n) text[n] = name[n];
+    text[n] = 0;
+    const float scale = *reinterpret_cast<const float*>(0x26A08C4), alpha = *reinterpret_cast<const float*>(0x26A08C8);
+    *reinterpret_cast<float*>(entry + 0xC4) = scale > 0.0f ? scale : 1.0f;
+    *reinterpret_cast<DWORD*>(entry + 0xCC) = *reinterpret_cast<const DWORD*>(0x110AB00);
+    *reinterpret_cast<float*>(entry + 0xD4) = alpha > 0.0f ? alpha : 1.0f;
+    *reinterpret_cast<DWORD*>(entry + 0xDC) = 150;
+    *reinterpret_cast<void**>(entry + 0xE8) = reinterpret_cast<void*>(&PlaceTag);
+    entry[0xE4] |= 2;
+    static int logged = 0;
+    if (logged < 4) ++logged, rfa::Log("Anarchy: bot %d's name over its head (entry %p)", slot + 1, static_cast<void*>(entry));
+}
+
+using FeedPostFn = void(__cdecl*)(const wchar_t* text);
+auto const FeedPost = reinterpret_cast<FeedPostFn>(0x581820);
+
+// A bot's name as the kill feed shows it: red, as an enemy's (the feed's own markup, as MP_KILL_PHRASE_YOU_THEM colours
+// "You"), then back to white.
+std::wstring Enemy(const wchar_t* name) {
+    return std::wstring(L"[color:#E03C32]") + (name ? name : L"") + L"[color:#FFFFFF]";
+}
+
+// Anarchy's kill feed shows kills only: every HUD message goes through 0x581820 (cdecl, the text; the game's kill
+// lines from 0x581EB0, and ammo, pickups, "AMMO FULL", new targets...). While Anarchy is on, a message posted while
+// no kill line is being posted (g_postingKill: around 0x581EB0 and the loader's own kill lines) isn't put in the feed
+// but kept as the pickup line's (vdo_magoo shows it just under the crosshairs: rfa_anarchy_pickup).
+using MessageFn = void(__cdecl*)(const wchar_t* text);
+MessageFn g_message = nullptr;
+int g_postingKill = 0;
+std::wstring g_pickup;
+DWORD g_pickupAt = 0;
+
+void __cdecl MessageHook(const wchar_t* text) {
+    if (g_on && g_postingKill == 0 && text && *text) {
+        g_pickup = text;
+        g_pickupAt = GetTickCount();
+        return;
+    }
+    g_message(text);
+}
+
+void KillLine(const wchar_t* text) {
+    ++g_postingKill;
+    FeedPost(text);
+    --g_postingKill;
+}
+
+// (the names, not the objects: a dead bot's slot is let go in Died, after which its object no longer names it, and
+// the line went missing, dep137)
+void PostBotDeath(const wchar_t* victim, const wchar_t* attacker, bool byPlayer) {
+    if (!victim) return;
+    std::wstring line;
+    if (byPlayer) {
+        line = GameString(kPhraseYouThem, L"[color:#78AABE]You[color:#FFFFFF] killed %victim");
+    } else {
+        if (!attacker) return;
+        line = GameString(kPhraseStandard, L"%attacker killed %victim");
+        const size_t at = line.find(L"%attacker");
+        if (at != std::wstring::npos) line.replace(at, 9, Enemy(attacker));
+    }
+    const size_t at = line.find(L"%victim");
+    if (at != std::wstring::npos) line.replace(at, 7, Enemy(victim));
+    KillLine(line.c_str());
+}
+
+using FeedFn = void(__cdecl*)(DWORD* event, char downed, char revived);
+FeedFn g_feed = nullptr;
+
+// The player's death at a bot's hands: the game's line named no one (dep143, 2026-12-22), so in Anarchy the line is
+// ours, "<bot> killed You" (MP_KILL_PHRASE_THEM_YOU), with the rest of what the game does for it: the death sound
+// ([0x1303518] through 0xB82F00, cdecl (event, 0, 0, 0)) and the death screen's message (0x593B60, cdecl (text)).
+using SoundFn = void(__cdecl*)(int event, int a, int b, int c);
+using DeathMessageFn = void(__cdecl*)(const wchar_t* text);
+auto const PlaySoundEvent = reinterpret_cast<SoundFn>(0xB82F00);
+auto const DeathMessage = reinterpret_cast<DeathMessageFn>(0x593B60);
+const DWORD kPhraseThemYou = 0xF9B4A217;
+std::wstring g_lastKiller;  // who killed the player last (the death screen's line)
+
+void __cdecl FeedHook(DWORD* event, char downed, char revived) {
+    void* const killed = event ? reinterpret_cast<void*>(event[0]) : nullptr;
+    void* const killer = event ? reinterpret_cast<void*>(event[1]) : nullptr;
+    if (g_on && killed && !revived && PlayerOf(killed)) g_lastKiller.clear();
+    if (g_on && g_active && killed && killer && killer != killed && !downed && !revived && PlayerOf(killed) &&
+        NpcOf(killer)) {
+        if (const wchar_t* name = BotName(killer)) {
+            g_lastKiller = name;
+            std::wstring line = GameString(kPhraseThemYou, L"%attacker killed [color:#78AABE]You");
+            const size_t at = line.find(L"%attacker");
+            if (at != std::wstring::npos) line.replace(at, 9, Enemy(name));
+            if (killed == Player()) {
+                PlaySoundEvent(*reinterpret_cast<const int*>(0x1303518), 0, 0, 0);
+                DeathMessage((L"KILLED BY " + g_lastKiller).c_str());
+            }
+            KillLine(line.c_str());
+            return;
+        }
+    }
+    static std::wstring red;
+    if (g_on && killer && NpcOf(killer))
+        if (const wchar_t* name = BotName(killer)) red = Enemy(name), g_feedName = red.c_str();
+    ++g_postingKill;  // (the game's own kill line: into the feed)
+    g_feed(event, downed, revived);
+    --g_postingKill;
+    g_feedName = nullptr;
+}
+
+// The respawn wait: the player's respawn timer (player +0x26D4, the game time [0x1121300] it runs out at, wrapping at
+// 1,800,000,000 ms; set to Mp_respawn_delay_time_ms by the death handling 0xA244A0). Seconds left, or -1.
+// (read from the timer itself, not from the loader's own note of the death, which comes once the death camera is
+// over: so the countdown is there through the death camera too)
+int RespawnSecondsLeft() {
+    BYTE* const player = Player();
+    if (!player) return -1;
+    int left = *reinterpret_cast<const int*>(player + 0x26D4) - *reinterpret_cast<const int*>(0x1121300);
+    if (left < -900000000) left += 1800000000;
+    if (left > 900000000) left -= 1800000000;
+    if (left <= 0 || left > 60000) { g_playerDiedAt = 0; return -1; }
+    return (left + 999) / 1000;
+}
+
+// ---- Online Anarchy: the host keeps everyone's score and puts it in the Steam lobby's data (the owner's lobby data
+// reaches every member); clients read it back and keep nothing of their own (their bots, countdown and limits are the
+// host's). Online is a Steam lobby known (none offline); the host is [0x2685128] (0x98FBD0). A player's name is his
+// network record's (0x9DCC40, cdecl (player +0x18A8, 0, 0); +0x40, 32 wide characters), as the names over players are.
+//   rfa_cfg   "minutes,kills,bots,weapon,difficulty,respawn seconds,compass" (the host's, as the match is launched)
+//   rfa_board "match|active|ended|seconds left|minutes|kill limit" then a line a player or bot:
+//             "name\tscore\tkills\tdeaths\talive\tbot" (UTF-8)
+bool Online();
+extern bool g_lan;             // (LAN Anarchy: below, by the lobbies)
+void LanPump(bool host);
+bool LobbyData(const char* key, std::string& value);
+void PutLobbyData(const char* key, const std::string& value);
+bool Host() { return *reinterpret_cast<const char*>(0x2685118) == 0 || *reinterpret_cast<const BYTE*>(0x2685128) != 0; }  // (offline too)
+bool Client() { return Online() && !Host(); }
+
+using NetPlayerFn = BYTE*(__cdecl*)(DWORD handle, char a, char b);
+auto const NetPlayer = reinterpret_cast<NetPlayerFn>(0x9DCC40);
+std::wstring PlayerName(const void* human) {
+    if (!human) return std::wstring();
+    const BYTE* const info = NetPlayer(*reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(human) + 0x18A8), 0, 0);
+    if (!info) return std::wstring();
+    wchar_t name[33] = {};
+    memcpy(name, info + 0x40, 32 * sizeof(wchar_t));
+    return name;
+}
+
+struct Score { int kills = 0, deaths = 0, suicides = 0; DWORD diedAt = 0; };
+std::map<std::wstring, Score> g_remote;  // the host's: the other players', by name
+struct Row { std::wstring name; int score = 0, kills = 0, deaths = 0; bool alive = true, bot = false, me = false; };
+std::vector<Row> g_rows;                 // a client's: everyone's, from the host
+std::string g_boardSeen, g_boardPut, g_cfgSeen;
+DWORD g_boardRead = 0, g_boardPutAt = 0;
+int g_hostSecondsLeft = -1;
+DWORD g_hostSecondsAt = 0;
+
+std::wstring Wide(const std::string& text) {
+    if (text.empty()) return std::wstring();
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (size <= 1) return std::wstring();
+    std::wstring out(static_cast<size_t>(size - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, &out[0], size);
+    return out;
+}
+std::string Narrow(const std::wstring& text) {
+    if (text.empty()) return std::string();
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) return std::string();
+    std::string out(static_cast<size_t>(size - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, &out[0], size, nullptr, nullptr);
+    for (char& c : out) if (c == '\t' || c == '\n' || c == '|') c = ' ';
+    return out;
+}
+
+std::vector<std::string> Split(const std::string& text, char by) {
+    std::vector<std::string> parts(1);
+    for (char c : text) {
+        if (c == by) parts.emplace_back();
+        else parts.back() += c;
+    }
+    return parts;
+}
+
+const wchar_t* SlotName(int slot);
+int SecondsLeft();
+
+// The host: everyone's score into the lobby (when it changes, or every 5 s for the time left).
+void PutBoard() {
+    if (!Online() || !Host()) return;
+    const DWORD now = GetTickCount();
+    std::string text = std::to_string(g_startTick) + "|" + (g_active ? "1" : "0") + "|" + (g_ended ? "1" : "0") + "|" +
+                       std::to_string(SecondsLeft()) + "|" + std::to_string(g_minutes) + "|" + std::to_string(g_killLimit) + "\n";
+    std::string rows;
+    const BYTE* const me = Player();
+    rows += Narrow(PlayerName(me)) + "\t" + std::to_string(g_kills) + "\t" + std::to_string(g_kills + g_suicides) + "\t" +
+            std::to_string(g_deaths) + "\t" + (g_playerDiedAt ? "0" : "1") + "\t0\n";
+    for (const auto& remote : g_remote) {
+        const Score& score = remote.second;
+        const bool alive = !score.diedAt || now - score.diedAt > 6000;
+        rows += Narrow(remote.first) + "\t" + std::to_string(score.kills - score.suicides) + "\t" + std::to_string(score.kills) +
+                "\t" + std::to_string(score.deaths) + "\t" + (alive ? "1" : "0") + "\t0\n";
+    }
+    for (int i = 0; i < g_botCount; ++i)
+        rows += Narrow(SlotName(i)) + "\t" + std::to_string(g_bots[i].kills) + "\t" + std::to_string(g_bots[i].kills + g_bots[i].suicides) +
+                "\t" + std::to_string(g_bots[i].deaths) + "\t" + (g_bots[i].alive ? "1" : "0") + "\t1\n";
+    // (the time left alone changes every second: that's sent every 5 s, the rest as it changes)
+    const std::string key = std::string(g_active ? "1" : "0") + (g_ended ? "1" : "0") + rows;
+    if (key == g_boardPut && now - g_boardPutAt < 5000) return;
+    g_boardPut = key;
+    g_boardPutAt = now;
+    PutLobbyData("rfa_board", text + rows);
+}
+
+// A client: the host's settings (all of them, every time: a client's own lobby choices never stand), from the lobby;
+// in the lobby too (rfa_anarchy_sync) as well as in the match.
+void ReadCfg() {
+    std::string cfg;
+    if (!LobbyData("rfa_cfg", cfg)) return;
+    const std::vector<std::string> v = Split(cfg, ',');
+    if (v.size() < 5) return;
+    g_minutes = std::max(0, std::min(60, atoi(v[0].c_str())));
+    g_killLimit = std::max(0, std::min(100, atoi(v[1].c_str())));
+    g_botCount = std::max(0, std::min(kMaxBots, atoi(v[2].c_str())));
+    g_weapon = atoi(v[3].c_str());
+    if (g_weapon < 0 || g_weapon >= kWeaponCount) g_weapon = 0;
+    g_difficulty = std::max(0, std::min(3, atoi(v[4].c_str())));
+    if (v.size() >= 6) g_respawnSeconds = std::max(1, std::min(15, atoi(v[5].c_str())));
+    if (v.size() >= 7) g_compass = v[6] != "0";
+    if (cfg != g_cfgSeen) {
+        g_cfgSeen = cfg;
+        rfa::Log("Anarchy online: the host's settings: %s", cfg.c_str());
+    }
+}
+
+// The host's settings as rfa_cfg has them, and putting them there: whenever they change, and again every 3 s (so a
+// player who joins late, or a LAN message that went missing, still gets them).
+std::string SettingsText() {
+    return std::to_string(g_minutes) + "," + std::to_string(g_killLimit) + "," + std::to_string(g_botCount) + "," +
+           std::to_string(g_weapon) + "," + std::to_string(g_difficulty) + "," + std::to_string(g_respawnSeconds) + "," +
+           (g_compass ? "1" : "0");
+}
+std::string g_settingsPut;
+DWORD g_settingsPutAt = 0;
+void PublishSettings() {
+    if (!Online() || !Host()) return;
+    const std::string text = SettingsText();
+    if (text == g_settingsPut && GetTickCount() - g_settingsPutAt < 3000) return;
+    g_settingsPut = text;
+    g_settingsPutAt = GetTickCount();
+    PutLobbyData("rfa_cfg", text);
+}
+
+// A client: the host's settings and everyone's score, from the lobby (twice a second).
+void ReadBoard() {
+    const DWORD now = GetTickCount();
+    if (now - g_boardRead < 500) return;
+    g_boardRead = now;
+    ReadCfg();
+    std::string board;
+    if (!LobbyData("rfa_board", board) || board == g_boardSeen) return;
+    g_boardSeen = board;
+    const std::vector<std::string> lines = Split(board, '\n');
+    const std::vector<std::string> head = Split(lines[0], '|');
+    if (head.size() < 6) return;
+    g_ended = head[2] == "1";
+    g_hostSecondsLeft = atoi(head[3].c_str());
+    g_hostSecondsAt = now;
+    g_minutes = atoi(head[4].c_str()), g_killLimit = atoi(head[5].c_str());
+    const std::wstring myName = PlayerName(Player());
+    g_rows.clear();
+    for (size_t i = 1; i < lines.size(); ++i) {
+        const std::vector<std::string> f = Split(lines[i], '\t');
+        if (f.size() < 6) continue;
+        Row row;
+        row.name = Wide(f[0]);
+        row.score = atoi(f[1].c_str()), row.kills = atoi(f[2].c_str()), row.deaths = atoi(f[3].c_str());
+        row.alive = f[4] == "1", row.bot = f[5] == "1";
+        row.me = !row.bot && !myName.empty() && row.name == myName;
+        if (row.me && head[1] == "1") g_kills = row.score, g_suicides = row.kills - row.score, g_deaths = row.deaths;
+        g_rows.push_back(row);
+    }
+    if (g_ended && g_active) SaveCareer();  // (a client's: the host ended it)
+}
+
+// Everyone else in the match (the scoreboard's rows besides the player's own): online, the other players and the
+// bots; offline, the bots.
+std::vector<Row> OtherRows() {
+    std::vector<Row> rows;
+    if (Client()) {
+        for (const Row& row : g_rows) if (!row.me) rows.push_back(row);
+        return rows;
+    }
+    if (Online()) {
+        const DWORD now = GetTickCount();
+        for (const auto& remote : g_remote) {
+            Row row;
+            row.name = remote.first;
+            row.kills = remote.second.kills, row.deaths = remote.second.deaths, row.score = remote.second.kills - remote.second.suicides;
+            row.alive = !remote.second.diedAt || now - remote.second.diedAt > 6000;
+            rows.push_back(row);
+        }
+    }
+    for (int i = 0; i < g_botCount; ++i) {
+        Row row;
+        row.name = SlotName(i) ? SlotName(i) : L"";
+        row.score = g_bots[i].kills, row.kills = g_bots[i].kills + g_bots[i].suicides, row.deaths = g_bots[i].deaths;
+        row.alive = g_bots[i].alive, row.bot = true;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+// Weapon camos (cosmetic, bought with Anarchy's salvage): [Anarchy] Camos lists those bought (by key, comma-separated),
+// [Anarchy] Camo the one equipped ("" none). Each is shown on the guns in a match (camos::Step, below the Steam lobby
+// code), from a texture pack of its own in camos\ beside rfa_mods.ini.
+struct Camo { const char* key; const char* label; int price; };
+const Camo kCamos[] = {{"woodland", "WOODLAND", 2500}, {"desert", "DESERT", 2500}, {"urban", "URBAN", 3000},
+                       {"arctic", "ARCTIC", 3500}, {"digital", "DIGITAL", 5000}, {"red_tiger", "RED TIGER", 7500},
+                       {"gold", "GOLD", 15000}};
+const int kCamoCount = sizeof(kCamos) / sizeof(kCamos[0]);
+std::string g_camoEquipped;                   // the key equipped ("" none), as [Anarchy] Camo has it
+bool g_camoEquippedRead = false;
+SRWLOCK g_camoLock = SRWLOCK_INIT;
+
+std::string IniString(const wchar_t* key) {
+    wchar_t text[512] = {};
+    GetPrivateProfileStringW(L"Anarchy", key, L"", text, 512, rfa::IniPath().c_str());
+    return Narrow(text);
+}
+bool CamoOwned(int camo) {
+    if (camo < 0 || camo >= kCamoCount) return false;
+    for (const std::string& key : Split(IniString(L"Camos"), ','))
+        if (key == kCamos[camo].key) return true;
+    return false;
+}
+int CamoEquipped() {
+    AcquireSRWLockExclusive(&g_camoLock);
+    if (!g_camoEquippedRead) g_camoEquipped = IniString(L"Camo"), g_camoEquippedRead = true;
+    const std::string key = g_camoEquipped;
+    ReleaseSRWLockExclusive(&g_camoLock);
+    for (int i = 0; i < kCamoCount; ++i)
+        if (key == kCamos[i].key && CamoOwned(i)) return i;
+    return -1;
+}
+void EquipCamo(int camo) {
+    const std::string key = camo >= 0 && camo < kCamoCount ? kCamos[camo].key : "";
+    WritePrivateProfileStringW(L"Anarchy", L"Camo", Wide(key).c_str(), rfa::IniPath().c_str());
+    AcquireSRWLockExclusive(&g_camoLock);
+    g_camoEquipped = key, g_camoEquippedRead = true;
+    ReleaseSRWLockExclusive(&g_camoLock);
+    rfa::Log("Anarchy: camo %s equipped", key.empty() ? "none" : key.c_str());
+}
+// A name by its letters and digits alone, lower case: the lobby's carry bytes of the game's own in them (seen
+// 2026-12-23: "\x80\xaaNot \xaaPark\ner" for "Not Parker"; a byte that isn't UTF-8 comes through Wide as 0xFFFD).
+std::wstring NameKey(const std::wstring& name) {
+    std::wstring key;
+    for (wchar_t c : name) {
+        if (c < 128 ? !iswalnum(c) : (c == 0xFFFD || iswspace(c))) continue;
+        key += static_cast<wchar_t>(towlower(c));
+    }
+    return key;
+}
+
+// The last match's scores, everyone's (the player's own first), kept as it ends (SaveCareer: the host's or offline End,
+// a client's when the host's board says it ended): the lobby shows them beside each player and bot afterwards
+// (rfa_anarchy_last_match).
+std::vector<Row> g_lastMatch;
+void TakeLastMatch() {
+    std::vector<Row> rows;
+    Row me;
+    me.name = PlayerName(Player());
+    me.score = g_kills, me.kills = g_kills + g_suicides, me.deaths = g_deaths, me.me = true;
+    if (!me.name.empty()) rows.push_back(me);
+    for (const Row& row : OtherRows()) rows.push_back(row);
+    g_lastMatch = rows;
+    if (!me.name.empty()) {
+        bool won = true;
+        for (const Row& row : rows)
+            if (!row.me && row.score > me.score) won = false;
+        Award(kXpPerMatch + (won ? kXpPerWin : 0), 0, won ? "won the match" : "finished the match");
+        WritePrivateProfileStringW(L"Anarchy", L"Name", me.name.c_str(), rfa::IniPath().c_str());  // (rfa_anarchy_is_me)
+    }
+    rfa::Log("Anarchy: the match's scores kept for the lobby (%u row(s); the player's as \"%s\")", static_cast<unsigned>(rows.size()),
+             Narrow(me.name).c_str());
+}
+
+// Who last hurt each player, and when (players only, by another player): a death that names no killer (a bleed-out, a
+// fall, an explosion that lost track) within kLastHitMs of it is that player's kill. Hits go to the human damage
+// 0x85E0C0 (cdecl, the damage record: +0 the one hurt, +4 who hurt him; it answers the damage done, on the FPU); its
+// start is guerrilla_vehicles' to hook, so it's the calls that are taken here: a shot's or a blow's (0x87BF50's, at
+// 0x87BFC7) and a thrown object's (0x872B90's, at 0x873173), each still going to 0x85E0C0 (and whatever hooks it).
+struct LastHit { void* by = nullptr; DWORD at = 0; };
+std::map<void*, LastHit> g_lastHit;
+const DWORD kLastHitMs = 10000;
+using DamageFn = float(__cdecl*)(DWORD* record);
+DamageFn const g_damage = reinterpret_cast<DamageFn>(0x85E0C0);
+float __cdecl DamageHook(DWORD* record) {
+    if (g_on && record && record[0] && record[1] && record[0] != record[1] &&
+        PlayerOf(reinterpret_cast<void*>(record[0])) && PlayerOf(reinterpret_cast<void*>(record[1])))
+        g_lastHit[reinterpret_cast<void*>(record[0])] = {reinterpret_cast<void*>(record[1]), GetTickCount()};
+    return g_damage(record);
+}
+
+void __cdecl Died(DWORD* event) {
+    if (g_on && g_active && event && !event[1] && event[0]) {
+        const auto hit = g_lastHit.find(reinterpret_cast<void*>(event[0]));
+        if (hit != g_lastHit.end() && GetTickCount() - hit->second.at < kLastHitMs) {
+            event[1] = reinterpret_cast<DWORD>(hit->second.by);  // (the kill is his)
+            rfa::Log("Anarchy: a death with no killer goes to the player who last hurt him");
+        }
+    }
+    if (event && event[0]) g_lastHit.erase(reinterpret_cast<void*>(event[0]));
+    if (g_on && g_active && event && Client()) {
+        // (a client keeps no score: the host's comes in the lobby's data; only the respawn wait is its own)
+        void* const killed = reinterpret_cast<void*>(event[0]);
+        if (killed && killed == Player()) {
+            g_playerDiedAt = GetTickCount();
+            if (GivenWeapon() > 0) GiveAfterRespawn();  // (a client's weapon is his own to give)
+        }
+    } else if (g_on && g_active && event) {
+        void* const killed = reinterpret_cast<void*>(event[0]);
+        void* const killer = reinterpret_cast<void*>(event[1]);
+        const bool killerIsPlayer = killer && PlayerOf(killer) && killer == Player();
+        const bool killerIsRemote = killer && killer != killed && PlayerOf(killer) && killer != Player();
+        const int killerSlot = (killer && killer != killed && NpcOf(killer)) ? SlotOf(killer) : -1;
+        if (killed && NpcOf(killed)) {
+            const int slot = SlotOf(killed);
+            const std::wstring remoteKiller = killerIsRemote ? PlayerName(killer) : std::wstring();
+            PostBotDeath(SlotName(slot), killerSlot >= 0 && killerSlot != slot ? SlotName(killerSlot) : (killerIsRemote ? remoteKiller.c_str() : nullptr),
+                         killerIsPlayer);
+            if (slot >= 0) {
+                Bot& bot = g_bots[slot];
+                bot.alive = false;
+                bot.handle = 0;
+                bot.object = nullptr;
+                if (!g_ended) {
+                    ++bot.deaths;
+                    if (!killer || killer == killed) ++bot.suicides, --bot.kills;
+                    bot.due = GetTickCount() + kRespawnMs;
+                }
+            }
+            if (!g_ended) {
+                if (killerIsPlayer) ++g_kills;
+                if (killerIsRemote) ++g_remote[PlayerName(killer)].kills;
+                if (killerSlot >= 0) ++g_bots[killerSlot].kills;
+            }
+            if (killerSlot >= 0) Say(killerSlot, kLineAttack);  // (a taunt)
+            if (killerSlot >= 0)  // (which bot, and whether they share a side: bots past the third do, hostile all the same)
+                rfa::Log("Anarchy: bot %d died (bot %d%s)", slot + 1, killerSlot + 1,
+                         slot >= 0 && SideOf(slot) == SideOf(killerSlot) ? ", its own side" : "");
+            else
+                rfa::Log("Anarchy: bot %d died (%s)", slot + 1, killerIsPlayer ? "the player" : killerIsRemote ? "another player" : "no one");
+            // (on to Infestation's own too, as for an NPC the console made: it only notes it isn't one of its troops)
+        }
+        if (killed && PlayerOf(killed) && killed == Player()) {
+            g_playerDiedAt = GetTickCount();
+            rfa::Log("Anarchy: the player died (%s); respawn in %d s (timer %d, game time %d)",
+                     !killer ? "no killer" : killer == killed ? "himself" : killerIsRemote ? "killed by another player" : killerSlot >= 0 ? "killed by a bot"
+                     : "killed by something else", RespawnSecondsLeft(),
+                     *reinterpret_cast<const int*>(static_cast<const BYTE*>(killed) + 0x26D4), *reinterpret_cast<const int*>(0x1121300));
+        } else if (killed && PlayerOf(killed) && !Online()) {
+            rfa::Log("Anarchy: a player died who isn't [0x2271490] (%p, the player %p)", killed, static_cast<void*>(Player()));
+        } else if (killed && PlayerOf(killed) && !g_ended) {
+            // Online: another player died (killed by the host, another player, a bot, or himself)
+            Score& score = g_remote[PlayerName(killed)];
+            ++score.deaths;
+            score.diedAt = GetTickCount();
+            if (!killer || killer == killed) ++score.suicides;
+            if (killerSlot >= 0) ++g_botKills, ++g_bots[killerSlot].kills, Say(killerSlot, kLineAttack);
+            if (killerIsPlayer) ++g_kills;
+            if (killerIsRemote) ++g_remote[PlayerName(killer)].kills;
+            rfa::Log("Anarchy online: a player died (%s)", !killer ? "no killer: a fall, a bleed-out" : killer == killed ? "himself"
+                     : killerIsPlayer ? "killed by the host" : killerIsRemote ? "killed by another player" : killerSlot >= 0 ? "killed by a bot"
+                     : "killed by something else");
+        }
+        if (killed && PlayerOf(killed) && killed == Player() && !g_ended) {
+            ++g_deaths;
+            if (killerSlot >= 0) ++g_botKills, ++g_bots[killerSlot].kills, Say(killerSlot, kLineAttack);
+            // RFG's rule (MENU_ANARCHY_INFO_2): self-inflicted deaths subtract from your score
+            if (killerIsRemote) ++g_remote[PlayerName(killer)].kills;
+            if (!killer || killer == killed) {
+                --g_kills;
+                ++g_suicides;
+                rfa::Log("Anarchy: the player killed himself (%d kill(s))", g_kills);
+            }
+            if (GivenWeapon() > 0) GiveAfterRespawn();
+        }
+        if (!g_ended && g_killLimit > 0) {
+            if (g_kills >= g_killLimit) End("the kill limit");
+            for (const auto& remote : g_remote)
+                if (!g_ended && remote.second.kills - remote.second.suicides >= g_killLimit) End("another player reached the kill limit");
+            for (int i = 0; i < g_botCount && !g_ended; ++i)
+                if (g_bots[i].kills >= g_killLimit) End("a bot reached the kill limit");
+        }
+    }
+    InfestationDied(event);
+}
+
+// Team dispositions: a 5x5 matrix of ints (0 hostile .. 4 allied) at 0x21DC8D0, set through 0x8A03A0 (cdecl: team 1,
+// team 2, disposition, both ways), as the console's set_team_dispositions sets it. In Anarchy every side is hostile to
+// every other; the game's own are kept and put back when Anarchy is turned off.
+using DispositionFn = void(__cdecl*)(int team1, int team2, int disposition, char both);
+auto const SetDisposition = reinterpret_cast<DispositionFn>(0x8A03A0);
+int* const kDispositions = reinterpret_cast<int*>(0x21DC8D0);
+int g_savedDispositions[25];
+bool g_dispositionsSaved = false;
+
+using SideChangedFn = void(__cdecl*)(int side);
+auto const SideChanged = reinterpret_cast<SideChangedFn>(0x433CC0);
+void SidesHostileToThemselves() {
+    for (int a = 0; a < 5; ++a)
+        if (a != 2 && kDispositions[a * 5 + a] != 0) {
+            kDispositions[a * 5 + a] = 0;
+            SideChanged(a);
+        }
+}
+
+void Dispositions(bool anarchy) {
+    const BYTE start[] = {0x55, 0x8B, 0xEC, 0x83, 0x7D, 0x08, 0xFF};
+    if (memcmp(reinterpret_cast<const void*>(0x8A03A0), start, sizeof(start)) != 0) return;
+    if (anarchy) {
+        if (!g_dispositionsSaved) {
+            memcpy(g_savedDispositions, kDispositions, sizeof(g_savedDispositions));
+            g_dispositionsSaved = true;
+        }
+        for (int a = 0; a < 5; ++a)
+            for (int b = a + 1; b < 5; ++b)
+                if (a != 2 && b != 2) SetDisposition(a, b, 0, 1);  // (2, the neutral side, is left as it is)
+        // A side with itself too (the players are all one side; with more than three bots, bots share a side). The game's
+        // setter won't (0x8A03A0 refuses a side with itself), so the players stayed allies: multiplayer's damage gives
+        // none between allies (0x85E0C0, through 0x46FE80), friendly fire or not (dep173). Written straight into the
+        // matrix, then each side's members told as the setter tells them (0x433CC0, cdecl, the side).
+        SidesHostileToThemselves();
+    } else if (g_dispositionsSaved) {
+        for (int a = 0; a < 5; ++a)
+            for (int b = a; b < 5; ++b)
+                SetDisposition(a, b, g_savedDispositions[a * 5 + b], 0), SetDisposition(b, a, g_savedDispositions[b * 5 + a], 0);
+        for (int a = 0; a < 5; ++a)
+            if (kDispositions[a * 5 + a] != g_savedDispositions[a * 5 + a]) {
+                kDispositions[a * 5 + a] = g_savedDispositions[a * 5 + a];
+                SideChanged(a);
+            }
+        g_dispositionsSaved = false;
+    }
+}
+
+// The scoreboard: while Tab (or a gamepad's Back) is held in the match, the results screen (ui_mp_postgame, the
+// interface manager's screen 0x20; pushed 0x58C040 / popped 0x58C100 / up 0x58C5A0, each thiscall on 0x135CE10 with
+// the screen) is up as a scoreboard (rfa_anarchy_scoreboard tells its script so: no buttons, every player and bot).
+using ScreenFn = void(__thiscall*)(void* manager, int screen);
+using ScreenUpFn = bool(__thiscall*)(void* manager, int screen);
+auto const ScreenPush = reinterpret_cast<ScreenFn>(0x58C040);
+auto const ScreenPop = reinterpret_cast<ScreenFn>(0x58C100);
+auto const ScreenUp = reinterpret_cast<ScreenUpFn>(0x58C5A0);
+void* const kInterface = reinterpret_cast<void*>(0x135CE10);
+const int kResultsScreen = 0x20;
+bool g_board = false;
+int g_boardScroll = 0;  // the scoreboard's first row shown (up / down while it's held)
+
+struct PadState { DWORD packet; WORD buttons; BYTE leftTrigger, rightTrigger; SHORT lx, ly, rx, ry; };
+using PadFn = DWORD(WINAPI*)(DWORD user, PadState* state);
+
+PadFn ThePad() {
+    static PadFn pad = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        for (const char* name : {"xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"})
+            if (HMODULE module = GetModuleHandleA(name))
+                if ((pad = reinterpret_cast<PadFn>(GetProcAddress(module, "XInputGetState"))) != nullptr) break;
+    }
+    return pad;
+}
+
+WORD PadButtons() {
+    WORD buttons = 0;
+    if (PadFn pad = ThePad())
+        for (DWORD user = 0; user < 4; ++user) {
+            PadState state = {};
+            if (pad(user, &state) == 0) buttons |= state.buttons;
+        }
+    return buttons;
+}
+
+bool GameFocused() {
+    DWORD process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    return process == GetCurrentProcessId();
+}
+
+bool ScoreboardHeld() {
+    if (!GameFocused()) return false;
+    return (GetAsyncKeyState(VK_TAB) & 0x8000) || (PadButtons() & 0x0020);  // (XINPUT_GAMEPAD_BACK)
+}
+
+// Up / down (arrow keys, W / S, the D-pad) scroll the held scoreboard a row at a time, repeating while held.
+void ScrollScoreboard() {
+    static int held = 0;
+    static DWORD next = 0;
+    const WORD buttons = PadButtons();
+    const bool up = (GetAsyncKeyState(VK_UP) & 0x8000) || (GetAsyncKeyState('W') & 0x8000) || (buttons & 0x0001);
+    const bool down = (GetAsyncKeyState(VK_DOWN) & 0x8000) || (GetAsyncKeyState('S') & 0x8000) || (buttons & 0x0002);
+    const int direction = up == down ? 0 : (up ? -1 : 1);
+    const DWORD now = GetTickCount();
+    if (direction == 0) { held = 0; return; }
+    if (direction == held && static_cast<int>(now - next) < 0) return;
+    next = now + (direction == held ? 120 : 350);
+    held = direction;
+    const int most = std::max(0, g_botCount + 1 - 8);  // (eight rows shown: RFA_BOARD_ROWS)
+    g_boardScroll = std::max(0, std::min(most, g_boardScroll + direction));
+}
+
+// The death screen (ui_mp_death_spectate, the interface manager's screen 0x24): Infestation shows none when the player
+// dies and comes back (dep148: the respawn countdown never showed), so in Anarchy it's up through the respawn wait, with
+// its countdown (the wave start timer's) counting it down, and taken away once the player is back.
+const int kDeathScreen = 0x24;
+bool g_deathScreen = false;
+
+// While the death camera runs the interface manager holds pushed screens back (0x58A890: they wait while it's
+// between screens), so the death screen comes only as the camera ends; and the HUD hides all but its subtitle line
+// (ui_hud's hud_hide: everything but "subtitles"). So until the death screen is up the countdown is the subtitle:
+// its text at 0x135F880 (wide, 0x300 at most), shown while [0x135F874] (and the Subtitles option [0x135FE80]) are on;
+// [0x135F878] a time (ms) the game's subtitle step (0x5A0DD0) turns into its timer; [0x135FE84] its colour, [0x135F870]
+// a radio portrait (none). (Drawing text straight on the screen from here crashed the game, dep158.)
+wchar_t* const kSubtitle = reinterpret_cast<wchar_t*>(0x135F880);
+BYTE* const kSubtitleOn = reinterpret_cast<BYTE*>(0x135F874);
+BYTE* const kSubtitlesOption = reinterpret_cast<BYTE*>(0x135FE80);
+int g_savedSubtitlesOption = -1;
+bool g_subtitleOurs = false;
+
+void RespawnSubtitle(int seconds) {
+    if (seconds > 0) {
+        if (g_savedSubtitlesOption < 0) g_savedSubtitlesOption = *kSubtitlesOption;
+        *kSubtitlesOption = 1;
+        swprintf(kSubtitle, 64, L"RESPAWN IN %d", seconds);
+        *reinterpret_cast<int*>(0x135F878) = 1200;   // (kept going: set again each frame)
+        *reinterpret_cast<DWORD*>(0x135FE84) = 0;
+        *reinterpret_cast<DWORD*>(0x135F870) = 0;
+        *kSubtitleOn = 1;
+        if (!g_subtitleOurs) rfa::Log("Anarchy: the respawn countdown on the subtitle line");
+        g_subtitleOurs = true;
+    } else if (g_subtitleOurs) {
+        g_subtitleOurs = false;
+        kSubtitle[0] = 0;
+        *kSubtitleOn = 0;
+        *reinterpret_cast<int*>(0x135F878) = 0;
+        if (g_savedSubtitlesOption >= 0) *kSubtitlesOption = static_cast<BYTE>(g_savedSubtitlesOption);
+        g_savedSubtitlesOption = -1;
+    }
+}
+
+int g_shownSeconds = 0;
+
+DWORD g_deathScreenLate = 0;  // (until when a death screen that comes late, after the respawn, is taken away)
+void DeathScreen(int state) {
+    const int left = RespawnSecondsLeft();
+    const bool waiting = state == 2 && g_active && !g_ended && !g_board && left > 0;
+    if (waiting) {
+        // (the subtitle line only: the death screen itself came only after the death camera, so it showed for a moment
+        // after the respawn, dep162)
+        if (!g_deathScreen) rfa::Log("Anarchy: respawn countdown (%d s)", left);
+        g_deathScreen = true;
+        RespawnSubtitle(left);
+        g_shownSeconds = left;  // (silent: the countdown's blips were taken out, dep181)
+    } else if (g_deathScreen) {
+        g_shownSeconds = 0;
+        RespawnSubtitle(0);
+        g_deathScreen = false;
+        g_deathScreenLate = GetTickCount() + 4000;
+        if (ScreenUp(kInterface, kDeathScreen)) ScreenPop(kInterface, kDeathScreen);
+    } else if (g_deathScreenLate && static_cast<int>(GetTickCount() - g_deathScreenLate) < 0) {
+        if (ScreenUp(kInterface, kDeathScreen)) {
+            ScreenPop(kInterface, kDeathScreen);
+            g_deathScreenLate = 0;
+        }
+    } else {
+        g_deathScreenLate = 0;
+    }
+}
+
+void CloseScoreboard() {
+    if (!g_board) return;
+    g_board = false;
+    if (ScreenUp(kInterface, kResultsScreen)) ScreenPop(kInterface, kResultsScreen);
+}
+
+void Scoreboard(int state) {
+    const bool held = state == 2 && g_active && !g_ended && ScoreboardHeld();
+    if (held && g_board) ScrollScoreboard();
+    if (held && !g_board && !ScreenUp(kInterface, kResultsScreen)) {
+        g_board = true;
+        g_boardScroll = 0;
+        ScreenPush(kInterface, kResultsScreen);
+    } else if (!held) {
+        CloseScoreboard();
+    }
+}
+
+// The bots' aim scales with BOT DIFFICULTY: a character's aim error (character.xtbl's AimErrorPct / 100, a float at
+// the character record's +0x78, read by 0x886840; 1.0 for the multiplayer characters, the worst) set for the match on
+// the four bot characters' records, and put back when Anarchy is turned off.
+float g_savedAim[4] = {};
+bool g_aimSaved = false;
+
+void BotAim(bool anarchy) {
+    static const float kAim[] = {0.9f, 0.55f, 0.3f, 0.12f};  // casual, normal, hard, insane
+    for (int i = 0; i < 4; ++i) {
+        BYTE* const character = reinterpret_cast<BYTE*>(g_members[i].character);
+        if (!character) continue;
+        float* const aim = reinterpret_cast<float*>(character + 0x78);
+        if (anarchy) {
+            if (!g_aimSaved) g_savedAim[i] = *aim;
+            *aim = kAim[std::max(0, std::min(3, g_difficulty))];
+        } else if (g_aimSaved) {
+            *aim = g_savedAim[i];
+        }
+    }
+    if (anarchy && g_members[0].character) g_aimSaved = true;
+    if (!anarchy) g_aimSaved = false;
+}
+
+void StartMatch() {
+    g_active = true;
+    g_ended = false;
+    g_endReason = "";
+    g_startTick = GetTickCount();
+    g_careerSaved = false;
+    g_kills = g_deaths = g_botKills = g_suicides = 0;
+    g_paidKills = 0;
+    g_matchXp = 0;
+    g_remote.clear();
+    g_boardPut.clear();
+    g_trail.clear();
+    g_playerDiedAt = 0;
+    for (int i = 0; i < kMaxBots; ++i) g_bots[i] = {0, g_startTick + 2000 + 700 * static_cast<DWORD>(i), false, 0, 0, 0, {0, 0, 0}, nullptr};
+    g_chatterAt = g_startTick + 15000;
+    g_saidLogged = 0;
+    g_giveAt[0] = GivenWeapon() > 0 ? g_startTick + 1500 : 0;
+    g_giveAt[1] = GivenWeapon() > 0 ? g_startTick + 6000 : 0;
+    if (CodeOk()) Dispositions(true);
+    RespawnTime(true);
+    if (CodeOk() && !Client() && MakeSquads()) BotAim(true);  // (the characters' records: MakeSquads finds them; a client's bots are the host's)
+    rfa::Log("Anarchy: the match starts (%d min, %d kills, %d bots, weapon %s)", g_minutes, g_killLimit, g_botCount,
+             GivenWeapon() > 0 ? kWeapons[GivenWeapon()] : "the level's");
+}
+
+int SecondsLeft() {
+    if (Client()) {
+        if (!g_active || g_hostSecondsLeft < 0) return -1;
+        return std::max(0, g_hostSecondsLeft - static_cast<int>((GetTickCount() - g_hostSecondsAt) / 1000));
+    }
+    if (!g_active || g_minutes <= 0) return -1;
+    const int gone = static_cast<int>((GetTickCount() - g_startTick) / 1000);
+    return std::max(0, g_minutes * 60 - gone);
+}
+
+// The wave state's start (0xA2B000, state 2) reads the current wave's record ([0x26A84B4] +8) for the level's pod
+// objects (type 10) without checking it, and with paused spawning there is no wave: a level with such objects crashed
+// as the countdown ended (new_shit, 2026-12-22, dep131). So through the countdown (state 1) the current wave is a
+// stand-in record of zeros (wave 1), and it is taken away again once the wave state is on; the group ([0x26A84B8])
+// stays null, so the wave step (0xA2EDD0) never spawns.
+int g_standInWave[32] = {1};
+int** const kCurrentWave = reinterpret_cast<int**>(0x26A84B4);
+
+// Infestation opens the weapon inventory (screen 0x11, over 0x15, the backdrop the pause menu 0x17 also sits on) as a
+// match gets ready (0xA2B000); Anarchy has no inventory, so it's closed again.
+void CloseInventory() {
+    const int kInventory = 0x11, kBackdrop = 0x15, kPause = 0x17;
+    if (!ScreenUp(kInterface, kInventory)) return;
+    ScreenPop(kInterface, kInventory);
+    if (ScreenUp(kInterface, kBackdrop) && !ScreenUp(kInterface, kPause)) ScreenPop(kInterface, kBackdrop);
+    rfa::Log("Anarchy: the weapon inventory closed (Anarchy has none)");
+}
+
+// A quick start: Infestation's ready state (0, under the pregame screen 0x1F) lasts until the level's script turns
+// its first objective on, after its announcer's lines, and the countdown (state 1) runs on the wave timer
+// ([0x26A88D4], a game time [0x1121300], wrapping at 1.8e9) that state 0 set (15 s, or 300 s with one player:
+// [0x110A7C8], [0x110A7CC]). In Anarchy the pregame screen stays up for kPregameMs, then the countdown starts with
+// kCountdownMs on it (the game's own "MP_ROUND_START" shows from 5 s on).
+const DWORD kPregameMs = 500;  // (the pregame screen itself is the game's: kPregameScreenMs, below)
+const int kCountdownMs = 5000;
+DWORD g_readySince = 0;
+
+void QuickStart(int state) {
+    if (state != 0) { g_readySince = 0; return; }
+    const DWORD now = GetTickCount();
+    if (!g_readySince) { g_readySince = now; return; }
+    if (now - g_readySince < kPregameMs) return;
+    g_readySince = 0;
+    if (!*kCurrentWave) *kCurrentWave = g_standInWave;
+    infestation_extermination::SetInfestationState(1, 0);
+    int due = *reinterpret_cast<const int*>(0x1121300) + kCountdownMs;
+    if (due > 1800000000) due -= 1800000000;
+    *reinterpret_cast<int*>(0x26A88D4) = due;
+    rfa::Log("Anarchy: the countdown started (%d s)", kCountdownMs / 1000);
+}
+
+// Players hurting each other: multiplayer's damage (0x85E0C0) gives none between two players of one team unless the
+// match's friendly fire is on ([0x26A30AC], the multiplayer options' friendly_fire at 0x26A30A8 + 4, which the match's
+// own options (0x9F4C60) set; Infestation's are off). All of Anarchy's players are one team, so the other player
+// couldn't be killed (dep168, LAN). In Anarchy it's kept on, every frame (the host's decides; set on every machine),
+// and put back as it was when Anarchy is turned off.
+BYTE* const kFriendlyFire = reinterpret_cast<BYTE*>(0x26A30AC);
+int g_savedFriendlyFire = -1;
+void FriendlyFire(bool anarchy) {
+    if (anarchy) {
+        if (g_savedFriendlyFire < 0) g_savedFriendlyFire = *kFriendlyFire;
+        if (*kFriendlyFire != 1) {
+            *kFriendlyFire = 1;
+            rfa::Log("Anarchy: friendly fire on (players can hurt each other)");
+        }
+    } else if (g_savedFriendlyFire >= 0) {
+        *kFriendlyFire = static_cast<BYTE>(g_savedFriendlyFire);
+        g_savedFriendlyFire = -1;
+    }
+}
+
+// No Hero System in Anarchy: offline, a player low on health gets a spell of invulnerability (0x8C0D50, while
+// Hero_system_enabled [0x1102DC6]; multiplayer has none). Kept off while Anarchy is on, put back after.
+BYTE* const kHeroSystem = reinterpret_cast<BYTE*>(0x1102DC6);
+int g_savedHeroSystem = -1;
+void HeroSystem(bool anarchy) {
+    if (anarchy) {
+        if (g_savedHeroSystem < 0) g_savedHeroSystem = *kHeroSystem;
+        if (*kHeroSystem != 0) {
+            *kHeroSystem = 0;
+            rfa::Log("Anarchy: the Hero System is off");
+        }
+    } else if (g_savedHeroSystem >= 0) {
+        *kHeroSystem = static_cast<BYTE>(g_savedHeroSystem);
+        g_savedHeroSystem = -1;
+    }
+}
+
+// Other players on the compass as enemies, as the bots are: the compass shows a human (0x8F6E20) only while
+// 0x84DC20 lets it, and in multiplayer a player hostile to you only while [0x246A738] is on (0x8BF270; the console's
+// toggle, 0x8F5540; off). With Anarchy's players hostile to each other they didn't show; kept on in Anarchy.
+BYTE* const kCompassEnemyPlayers = reinterpret_cast<BYTE*>(0x246A738);
+int g_savedCompassEnemyPlayers = -1;
+void CompassEnemyPlayers(bool anarchy) {
+    if (anarchy) {
+        if (g_savedCompassEnemyPlayers < 0) g_savedCompassEnemyPlayers = *kCompassEnemyPlayers;
+        if (*kCompassEnemyPlayers != 1) {
+            *kCompassEnemyPlayers = 1;
+            rfa::Log("Anarchy: other players show on the compass");
+        }
+    } else if (g_savedCompassEnemyPlayers >= 0) {
+        *kCompassEnemyPlayers = static_cast<BYTE>(g_savedCompassEnemyPlayers);
+        g_savedCompassEnemyPlayers = -1;
+    }
+}
+
+// No healing in Anarchy: a human's health comes back over time through 0x857E10 (cdecl, the human; from its step,
+// 0x857430). While Anarchy is on, it does nothing: health comes back only with a respawn.
+using HealFn = void(__cdecl*)(void* human);
+HealFn g_heal = nullptr;
+void __cdecl HealHook(void* human) {
+    if (g_on) return;
+    g_heal(human);
+}
+
+// No downing in Anarchy: a player whose health would fall below his character's Bleed_Out_Threshhold (its record's
+// +0x234, a share of his health) is left there, bleeding out, for a teammate to revive (0x85E0C0: the host's at
+// 0x85F1F9, a client's at 0x85EE0B, each first asking whether the threshold is above 0). In Anarchy the threshold is
+// read as 0 there (fld [reg+0x234] -> fldz), so the damage goes through and he dies; put back when Anarchy's off.
+const DWORD kBleedChecks[2] = {0x85F1F9, 0x85EE0B};
+const BYTE kBleedReads[2][6] = {{0xD9, 0x81, 0x34, 0x02, 0x00, 0x00}, {0xD9, 0x82, 0x34, 0x02, 0x00, 0x00}};
+bool g_noDowning = false;
+void NoDowning(bool anarchy) {
+    if (anarchy == g_noDowning) return;
+    const BYTE zero[6] = {0xD9, 0xEE, 0x90, 0x90, 0x90, 0x90};  // fldz; nop x4
+    for (int i = 0; i < 2; ++i) {
+        const BYTE* const now = reinterpret_cast<const BYTE*>(kBleedChecks[i]);
+        const BYTE* const from = anarchy ? kBleedReads[i] : zero;
+        if (memcmp(now, from, 6) != 0) {
+            rfa::Log("Anarchy: the bleed-out check at %08lX isn't as expected; players can still be downed", kBleedChecks[i]);
+            continue;
+        }
+        rfa::PatchCode(reinterpret_cast<void*>(kBleedChecks[i]), anarchy ? zero : kBleedReads[i], 6);
+    }
+    g_noDowning = anarchy;
+    if (anarchy) rfa::Log("Anarchy: no downing (players die outright)");
+}
+
+// Respawning online: the host asks the mode whether a dead player may come back (0xA02C30, through the mode's +0x48;
+// Infestation's 0xA31600, cdecl: the player, whether his respawn time is up, and a byte it sets when its answer
+// stands). Infestation's answers no once his lives are spent ([player+0x2700]) or lives are off, so in a LAN or online
+// match a dead player spectated for ever, and with every player dead nobody came back (dep175; offline it isn't asked).
+// In Anarchy: back as soon as his respawn time is up, every time.
+using CanRespawnFn = char(__cdecl*)(void* player, char timeUp, BYTE* stands);
+CanRespawnFn g_canRespawn = nullptr;
+char __cdecl CanRespawnHook(void* player, char timeUp, BYTE* stands) {
+    if (g_on) {
+        if (stands) *stands = 1;
+        return timeUp ? 1 : 0;
+    }
+    return g_canRespawn(player, timeUp, stands);
+}
+
+namespace camos { void Step(); }
+void Step() {
+    if (!g_on) return;
+    camos::Step();  // (each held gun its owner's camo)
+    FriendlyFire(true);
+    HeroSystem(true);
+    NoDowning(true);
+    CompassEnemyPlayers(true);
+    if (g_dispositionsSaved && g_active) SidesHostileToThemselves();  // (kept: a level's load sets the matrix again)
+    if (*kDiedSlot == 0xA30CA0 && CodeOk()) *kDiedSlot = reinterpret_cast<DWORD>(&Died);
+    if (g_lan) LanPump(Host());
+    const bool client = Client();  // (online, not the host: the match is the host's)
+    if (client) ReadBoard();
+    else QuickStart(infestation_extermination::InfestationState());
+    const int state = infestation_extermination::InfestationState();
+    if (state <= 2) CloseInventory();
+    if (state <= 2) {
+        *reinterpret_cast<BYTE*>(0x26A84B3) = 1;
+        *reinterpret_cast<BYTE*>(0x26A84BC) = 1;
+    }
+    if (state == 1 && !*kCurrentWave) *kCurrentWave = g_standInWave;
+    else if (state != 1 && *kCurrentWave == g_standInWave) *kCurrentWave = nullptr;
+    if (state <= 1) {
+        if (g_active) rfa::Log("Anarchy: a new match");
+        g_active = false;
+        return;
+    }
+    Scoreboard(state);
+    DeathScreen(state);
+    if (state != 2) return;
+    if (!g_active) StartMatch();
+    PutBoard();
+    Progress();
+    if (g_ended) return;
+    if (!client && SecondsLeft() == 0) { End("the time limit"); return; }
+    const DWORD now = GetTickCount();
+    for (DWORD& at : g_giveAt)
+        if (at && static_cast<int>(now - at) >= 0) {
+            at = 0;
+            if (GivenWeapon() > 0 && Player()) RunCommand("give_player_item %s", kWeapons[GivenWeapon()]);
+        }
+    if (client) return;
+    MatchBots();
+    Trail();
+    Chatter();
+    for (int i = 0; i < g_botCount; ++i) {
+        Bot& bot = g_bots[i];
+        if (bot.alive || static_cast<int>(now - bot.due) < 0) continue;
+        if (SpawnBot(i)) bot.alive = true;
+        else bot.due = now + kRespawnMs;  // (again later)
+        break;  // (one a frame)
+    }
+}
+
+// Infestation's countdown words in Anarchy (each 32 characters at most: the HUD's objective text is 32, and longer
+// overran its buffer, "Hud objective text ... too long (max supported length 32)", then crashed, dep130): the game's strings are found by their tag's hash (0x5B0720, cdecl: the
+// hash of the lower case tag; the text, or null), hooked here; while Anarchy is on, the wave ones are its own.
+//   MP_PREPARE_FOR_WAVE_X "PREPARE FOR WAVE %i" (0xA2B000 state 0, swprintf'd with the wave: ours has no %i)
+//   "WAVE START... " / "WAVE END... " (the countdown's label) and "WAVE: %d" (multiplayer_us.le_strings).
+using StringFn = const wchar_t*(__cdecl*)(DWORD hash);
+StringFn g_string = nullptr;
+struct Replacement { DWORD hash; const wchar_t* text; };
+const Replacement kStrings[] = {
+    {0x008D316E, L"THE MATCH IS ABOUT TO BEGIN"},  // PREPARE FOR WAVE %i (the HUD's objective text: 32 at most)
+    {0xEDB1B611, L"MATCH BEGINS IN... "},                     // WAVE START...
+    {0x5B910EE8, L"MATCH ENDS IN... "},                       // WAVE END...
+    {0x052143A7, L"ANARCHY"},                                 // WAVE: %d
+};
+
+const wchar_t* __cdecl StringHook(DWORD hash) {
+    if (g_on) {
+        if (hash == kUnknownParen && g_feedName) return g_feedName;  // (a bot's kill: its name)
+        for (const Replacement& r : kStrings)
+            if (r.hash == hash) return r.text;
+    }
+    return g_string(hash);
+}
+
+const wchar_t* GameString(DWORD hash, const wchar_t* fallback) {
+    const wchar_t* text = g_string ? g_string(hash) : nullptr;
+    return text && *text ? text : fallback;
+}
+
+// Online Anarchy's lobbies (Steam). Armageddon's online play is Steam lobbies: a host's lobby has the data
+// "in_game" = "false" while it's open ("true" in a match; 0x9B9480, 0x9B8EF0, 0x9B8E20), and matchmaking looks for
+// lobbies with "in_game" = "false" (and the host's "tier" first; 0x9E7590's filters, 0x9A2F70). While Anarchy is on,
+// an open lobby's "in_game" is "rfa_anarchy" instead, and matchmaking looks for that: vanilla players (and Infestation)
+// never find an Anarchy lobby, and Anarchy finds only RFA-Mod's. ISteamMatchmaking is the game's (SteamMatchmaking,
+// its import slot [0xF68530]); its methods (the game's own slots): 5 AddRequestLobbyListStringFilter (key, value,
+// comparison), 19 SetLobbyData (lobby id, key, value). The object's methods are swapped for a copy with these two
+// wrapped (thiscall: a fastcall with edx unused is the same call).
+const char kAnarchyLobby[] = "rfa_anarchy";
+const int kMatchmakingMethods = 36;
+void* g_matchmakingMethods[kMatchmakingMethods] = {};  // the game's Steam's own
+void* g_matchmakingCopy[kMatchmakingMethods] = {};
+void* g_matchmakingObject = nullptr;
+using SteamInterfaceFn = void*(__cdecl*)();
+SteamInterfaceFn g_steamMatchmaking = nullptr;
+using SetLobbyDataFn = bool(__thiscall*)(void* self, DWORD idLow, DWORD idHigh, const char* key, const char* value);
+using StringFilterFn = void(__thiscall*)(void* self, const char* key, const char* value, int comparison);
+
+const char* AnarchyLobbyValue(const char* key, const char* value) {
+    if (g_on && key && value && strcmp(key, "in_game") == 0 && strcmp(value, "false") == 0) return kAnarchyLobby;
+    return value;
+}
+
+// The lobby the game is in (the host's, as it sets its data; a joiner's, as it joins; none once it leaves:
+// LeaveLobby, the game's slot 14).
+DWORD g_lobbyLow = 0, g_lobbyHigh = 0;
+bool SteamLobby() { return g_lobbyHigh != 0 && g_matchmakingObject; }
+
+// LAN Anarchy (Armageddon's System Link lobby; main menu > Multiplayer > ANARCHY (LAN), rfa_anarchy(1, 1)): no Steam
+// lobby, so the host's settings and scores go round the LAN as UDP broadcasts of their own (port kLanPort, from the
+// loader of every RFA-Mod player there: "RFAA1\n" key "\n" value), sent as they change and again every 2 s for
+// those who join late; every other loader keeps the last of each.
+bool g_lan = false;
+const unsigned short kLanPort = 47521;
+struct LanAddress { short family; unsigned short port; unsigned long address; char zero[8]; };
+struct LanSockets {
+    bool tried = false, ok = false;
+    UINT_PTR socket = ~static_cast<UINT_PTR>(0);
+    int(WINAPI* startup)(WORD, void*) = nullptr;
+    UINT_PTR(WINAPI* open)(int, int, int) = nullptr;
+    int(WINAPI* bind)(UINT_PTR, const void*, int) = nullptr;
+    int(WINAPI* sendto)(UINT_PTR, const char*, int, int, const void*, int) = nullptr;
+    int(WINAPI* recvfrom)(UINT_PTR, char*, int, int, void*, int*) = nullptr;
+    int(WINAPI* ioctl)(UINT_PTR, long, unsigned long*) = nullptr;
+    int(WINAPI* option)(UINT_PTR, int, int, const char*, int) = nullptr;
+} g_lanNet;
+std::map<std::string, std::string> g_lanData;
+DWORD g_lanSentAt = 0;
+
+bool LanReady() {
+    LanSockets& n = g_lanNet;
+    if (n.tried) return n.ok;
+    n.tried = true;
+    HMODULE ws = LoadLibraryA("ws2_32.dll");
+    if (!ws) return false;
+    n.startup = reinterpret_cast<decltype(n.startup)>(GetProcAddress(ws, "WSAStartup"));
+    n.open = reinterpret_cast<decltype(n.open)>(GetProcAddress(ws, "socket"));
+    n.bind = reinterpret_cast<decltype(n.bind)>(GetProcAddress(ws, "bind"));
+    n.sendto = reinterpret_cast<decltype(n.sendto)>(GetProcAddress(ws, "sendto"));
+    n.recvfrom = reinterpret_cast<decltype(n.recvfrom)>(GetProcAddress(ws, "recvfrom"));
+    n.ioctl = reinterpret_cast<decltype(n.ioctl)>(GetProcAddress(ws, "ioctlsocket"));
+    n.option = reinterpret_cast<decltype(n.option)>(GetProcAddress(ws, "setsockopt"));
+    if (!n.startup || !n.open || !n.bind || !n.sendto || !n.recvfrom || !n.ioctl || !n.option) return false;
+    char data[512];
+    n.startup(0x0202, data);
+    n.socket = n.open(2, 2, 17);  // AF_INET, SOCK_DGRAM, IPPROTO_UDP
+    if (n.socket == ~static_cast<UINT_PTR>(0)) return false;
+    const int yes = 1;
+    n.option(n.socket, 0xFFFF, 0x20, reinterpret_cast<const char*>(&yes), sizeof(yes));  // SO_BROADCAST
+    n.option(n.socket, 0xFFFF, 0x04, reinterpret_cast<const char*>(&yes), sizeof(yes));  // SO_REUSEADDR
+    unsigned long nonblocking = 1;
+    n.ioctl(n.socket, static_cast<long>(0x8004667E), &nonblocking);  // FIONBIO
+    LanAddress at = {2, static_cast<unsigned short>((kLanPort >> 8) | (kLanPort << 8)), 0, {}};
+    if (n.bind(n.socket, &at, sizeof(at)) != 0) rfa::Log("Anarchy LAN: port %u is taken; only sending", kLanPort);
+    n.ok = true;
+    rfa::Log("Anarchy LAN: the scores go round the LAN on port %u", kLanPort);
+    return true;
+}
+
+void LanSend(const std::string& key, const std::string& value) {
+    if (!LanReady()) return;
+    const std::string packet = "RFAA1\n" + key + "\n" + value;
+    LanAddress to = {2, static_cast<unsigned short>((kLanPort >> 8) | (kLanPort << 8)), 0xFFFFFFFFul, {}};
+    g_lanNet.sendto(g_lanNet.socket, packet.data(), static_cast<int>(packet.size()), 0, &to, sizeof(to));
+}
+
+void LanPump(bool host) {
+    if (!LanReady()) return;
+    if (host && GetTickCount() - g_lanSentAt > 2000) {
+        g_lanSentAt = GetTickCount();
+        for (const auto& item : g_lanData) LanSend(item.first, item.second);
+    }
+    static char buffer[16384];
+    for (int n = 0; n < 32; ++n) {
+        LanAddress from = {};
+        int size = sizeof(from);
+        const int got = g_lanNet.recvfrom(g_lanNet.socket, buffer, sizeof(buffer) - 1, 0, &from, &size);
+        if (got <= 0) break;
+        const std::string packet(buffer, static_cast<size_t>(got));
+        if (packet.compare(0, 6, "RFAA1\n") != 0) continue;
+        const size_t split = packet.find('\n', 6);
+        if (split == std::string::npos) continue;
+        const std::string key = packet.substr(6, split - 6);
+        if (host && key.compare(0, 5, "camo.") != 0) continue;  // (the host's own data is its own; only the players' camos)
+        g_lanData[key] = packet.substr(split + 1);
+    }
+}
+
+bool Host();
+bool Online() { return SteamLobby() || (g_lan && g_on); }
+
+bool LobbyData(const char* key, std::string& value) {
+    if (!SteamLobby()) {
+        if (!g_lan) return false;
+        LanPump(false);
+        const auto found = g_lanData.find(key);
+        if (found == g_lanData.end() || found->second.empty()) return false;
+        value = found->second;
+        return true;
+    }
+    using GetFn = const char*(__thiscall*)(void* self, DWORD idLow, DWORD idHigh, const char* key);
+    const char* text = reinterpret_cast<GetFn>(g_matchmakingMethods[18])(g_matchmakingObject, g_lobbyLow, g_lobbyHigh, key);
+    if (!text || !*text) return false;
+    value = text;
+    return true;
+}
+
+void PutLobbyData(const char* key, const std::string& value) {
+    if (!SteamLobby()) {
+        if (!g_lan) return;
+        g_lanData[key] = value;
+        LanSend(key, value);
+        return;
+    }
+    reinterpret_cast<SetLobbyDataFn>(g_matchmakingMethods[19])(g_matchmakingObject, g_lobbyLow, g_lobbyHigh, key, value.c_str());
+}
+
+using LeaveLobbyFn = void(__thiscall*)(void* self, DWORD idLow, DWORD idHigh);
+void __fastcall LeaveLobbyHook(void* self, void* /*edx*/, DWORD idLow, DWORD idHigh) {
+    if (idLow == g_lobbyLow && idHigh == g_lobbyHigh) g_lobbyLow = g_lobbyHigh = 0;
+    reinterpret_cast<LeaveLobbyFn>(g_matchmakingMethods[14])(self, idLow, idHigh);
+}
+
+void* __cdecl SteamMatchmakingHook();
+
+// The host's Steam name, for the lobby browser (ISteamFriends, slot 0: GetPersonaName).
+std::string HostName() {
+    HMODULE steam = GetModuleHandleA("steam_api.dll");
+    auto const friends = steam ? reinterpret_cast<SteamInterfaceFn>(GetProcAddress(steam, "SteamFriends")) : nullptr;
+    void* const object = friends ? friends() : nullptr;
+    if (!object) return std::string();
+    using NameFn = const char*(__thiscall*)(void* self);
+    const char* name = reinterpret_cast<NameFn>((*reinterpret_cast<void***>(object))[0])(object);
+    return name ? name : "";
+}
+
+// ---- Weapon camos at run time (2026-12-23): each gun its own look ----
+// Each camo is a texture pack of its own (camos\<key>.cpeg_pc / .gpeg_pc beside rfa_mods.ini, made by
+// tools\camos\make_camos.py): every weapon colour map painted, named "rfac_<key>_" + the game's name. While Anarchy is on,
+// a camo's pack is loaded the first time a gun needs it (bm_load_peg 0xCAEC90; kept for the rest of the run), and each
+// held gun (an item with a render record, item +0xB8 == 1) gets its own material map: the third-person mesh instance at
+// item +0xA4 and the held view's at +0xAC (rl_mesh_instance, vtable 0x108117C; +0x120 its map, set through vfunc +0x6C).
+// A map's materials are rl_layered_material (vtable 0x1082C84: +0x28 layer count, +0x30 layers {material handle, flags})
+// over rl_static_material (vtable 0x1081934: +0x18 rl_material_data: +0xC texture count, +0x10 textures {bitmap handle,
+// crc, slot, flags}). The copies differ from the game's only in the colour map's bitmap, are registered with the material
+// library (0xD3B7A0) and kept (never freed, made once per material and camo).
+// Whose camo: the player's own the one equipped; a bot's random (drawn once a run per slot); another player's the one he
+// equipped, by name: on Steam each player's lobby member data "rfa_camo", on a LAN each loader's broadcast
+// "camo.<name key>" (LanSend).
+namespace camos {
+using BmLoadFn = int(__cdecl*)(const char* name, int flags);
+using BmLoadPegFn = int(__cdecl*)(const char* name, void* cpu, int cpuSize, void* gpu, int gpuSize, char registerIt);
+using MaterialFn = BYTE*(__cdecl*)(int handle, char variant);
+using CreateFn = BYTE*(__cdecl*)();
+using RegisterFn = int(__cdecl*)(void* material);
+using SetLayersFn = void(__thiscall*)(void* material, int unused, void* layers, int count);
+using SetMapFn = void(__thiscall*)(void* instance, void* map);
+BmLoadFn const BmLoad = reinterpret_cast<BmLoadFn>(0xCAFD90);
+BmLoadPegFn const BmLoadPeg = reinterpret_cast<BmLoadPegFn>(0xCAEC90);
+MaterialFn const MaterialOf = reinterpret_cast<MaterialFn>(0xD3BE60);
+CreateFn const CreateStatic = reinterpret_cast<CreateFn>(0xD3D010);
+CreateFn const CreateLayered = reinterpret_cast<CreateFn>(0xD4E5D0);
+CreateFn const CreateMap = reinterpret_cast<CreateFn>(0xD3AD80);
+RegisterFn const Register = reinterpret_cast<RegisterFn>(0xD3B7A0);
+SetLayersFn const SetLayers = reinterpret_cast<SetLayersFn>(0xD4F850);
+const DWORD kStaticVtable = 0x1081934, kLayeredVtable = 0x1082C84, kMeshInstanceVtable = 0x108117C;
+const DWORD kSetMapCode = 0xD5E850;  // (the instance vtable's +0x6C, checked before it's called)
+
+bool CodeOk() {
+    static int ok = -1;
+    if (ok == -1) {
+        const BYTE prologue[] = {0x55, 0x8B, 0xEC};
+        const DWORD fns[] = {0xCAFD90, 0xCAEC90, 0xD3BE60, 0xD3D010, 0xD4E5D0, 0xD3AD80, 0xD3B7A0, 0xD4F850, 0xD5E850};
+        ok = 1;
+        for (DWORD f : fns)
+            if (memcmp(reinterpret_cast<const void*>(f), prologue, sizeof(prologue)) != 0) ok = 0;
+        if (*reinterpret_cast<const DWORD*>(kMeshInstanceVtable + 0x6C) != kSetMapCode) ok = 0;
+        if (!ok) rfa::Log("Anarchy: camos: the game's render code isn't as expected; no camos");
+    }
+    return ok == 1;
+}
+
+struct Pack {
+    bool tried = false, loaded = false;
+    std::vector<std::pair<std::string, std::string>> names;  // (the game's texture name, the camo's)
+    std::map<int, int> bitmaps;                               // the game's bitmap handle -> the camo's
+    DWORD lastResolve = 0;
+};
+Pack g_packs[kCamoCount];
+
+bool ReadAll(const std::wstring& path, void*& data, int& size) {
+    std::string bytes;
+    if (!ReadWholeFile(path, bytes) || bytes.size() <= 0x18 || bytes.size() >= 0x10000000) return false;
+    BYTE* const block = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), 0, bytes.size() + 16));  // (kept: the game points into it)
+    if (!block) return false;
+    data = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(block) + 15) & ~static_cast<uintptr_t>(15));
+    memcpy(data, bytes.data(), bytes.size());
+    size = static_cast<int>(bytes.size());
+    return true;
+}
+
+// The game's bitmaps the camo stands in for (a texture not loaded yet is looked for again later: a gun's textures load
+// with it).
+void Resolve(Pack& pack) {
+    if (pack.bitmaps.size() == pack.names.size()) return;
+    const DWORD now = GetTickCount();
+    if (now - pack.lastResolve < 1000 && pack.lastResolve) return;
+    pack.lastResolve = now;
+    for (const auto& n : pack.names) {
+        const int game = reinterpret_cast<int(__cdecl*)(const char*)>(0xCAF200)(n.first.c_str());
+        if (game < 0 || pack.bitmaps.count(game)) continue;
+        const int camo = BmLoad(n.second.c_str(), 0);
+        if (camo >= 0 && camo != game) pack.bitmaps[game] = camo;
+    }
+}
+
+Pack* Loaded(int camo) {
+    if (camo < 0 || camo >= kCamoCount) return nullptr;
+    Pack& pack = g_packs[camo];
+    if (!pack.tried) {
+        pack.tried = true;
+        const std::wstring base = rfa::RootDir() + L"\\camos\\" + Wide(kCamos[camo].key);
+        void *cpu = nullptr, *gpu = nullptr;
+        int cpuSize = 0, gpuSize = 0;
+        if (!ReadAll(base + L".cpeg_pc", cpu, cpuSize) || !ReadAll(base + L".gpeg_pc", gpu, gpuSize)) {
+            rfa::Log("Anarchy: camos: %ls.cpeg_pc / .gpeg_pc missing or unreadable", base.c_str());
+            return nullptr;
+        }
+        const BYTE* c = static_cast<const BYTE*>(cpu);
+        const int count = *reinterpret_cast<const short*>(c + 0x14);
+        if (memcmp(c, "GEKV", 4) != 0 || *reinterpret_cast<const short*>(c + 4) != 10 || count <= 0 || 0x18 + count * 48 > cpuSize) {
+            rfa::Log("Anarchy: camos: %ls.cpeg_pc isn't a texture pack the game reads", base.c_str());
+            return nullptr;
+        }
+        const std::string prefix = std::string("rfac_") + kCamos[camo].key + "_";
+        const char* text = reinterpret_cast<const char*>(c + 0x18 + count * 48);
+        const char* const end = reinterpret_cast<const char*>(c + cpuSize);
+        for (int i = 0; i < count && text < end; ++i) {
+            const std::string name(text, strnlen(text, static_cast<size_t>(end - text)));
+            text += name.size() + 1;
+            if (name.compare(0, prefix.size(), prefix) == 0) pack.names.push_back({name.substr(prefix.size()), name});
+        }
+        const std::string pegName = std::string("rfac_") + kCamos[camo].key + ".cpeg_pc";
+        if (!BmLoadPeg(pegName.c_str(), cpu, cpuSize, gpu, gpuSize, 1)) {
+            rfa::Log("Anarchy: camos: the game didn't take the %s texture pack", kCamos[camo].key);
+            return nullptr;  // (the buffers stay: the game may point into them)
+        }
+        pack.loaded = true;
+        rfa::Log("Anarchy: camos: the %s pack loaded (%d textures, %d KB)", kCamos[camo].key, count, gpuSize / 1024);
+    }
+    if (!pack.loaded) return nullptr;
+    Resolve(pack);
+    return &pack;
+}
+
+std::map<std::pair<int, int>, int> g_materials;  // (the game's material handle, camo) -> the camo's (or the same)
+
+int Material(int handle, int camo, Pack& pack, int depth = 0) {
+    const auto key = std::make_pair(handle, camo);
+    const auto found = g_materials.find(key);
+    if (found != g_materials.end()) return found->second;
+    int result = handle;
+    BYTE* const m = handle == -1 || depth > 2 ? nullptr : MaterialOf(handle, 0);
+    const DWORD vtable = m ? *reinterpret_cast<const DWORD*>(m) : 0;
+    bool known = true;  // (false: a gun's texture not loaded yet; not kept, tried again)
+    if (vtable == kStaticVtable) {
+        const BYTE* const data = *reinterpret_cast<BYTE* const*>(m + 0x18);
+        const int count = data ? *reinterpret_cast<const WORD*>(data + 0xC) : 0;
+        const BYTE* const textures = data ? *reinterpret_cast<BYTE* const*>(data + 0x10) : nullptr;
+        bool swapped = false;
+        if (textures && count > 0 && count < 64) {
+            BYTE* const copy = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x20 + count * 12 + 16));
+            if (copy) {
+                BYTE* const aligned = reinterpret_cast<BYTE*>((reinterpret_cast<uintptr_t>(copy) + 15) & ~static_cast<uintptr_t>(15));
+                memcpy(aligned, data, 0x20);
+                memcpy(aligned + 0x20, textures, count * 12);
+                *reinterpret_cast<BYTE**>(aligned + 0x10) = aligned + 0x20;
+                for (int i = 0; i < count; ++i) {
+                    int& bitmap = *reinterpret_cast<int*>(aligned + 0x20 + i * 12);
+                    const auto to = pack.bitmaps.find(bitmap);
+                    if (to != pack.bitmaps.end()) bitmap = to->second, swapped = true;
+                }
+                BYTE* const made = swapped ? CreateStatic() : nullptr;
+                if (made) {
+                    *reinterpret_cast<DWORD*>(made + 0x14) = *reinterpret_cast<const DWORD*>(m + 0x14);
+                    *reinterpret_cast<BYTE**>(made + 0x18) = aligned;
+                    const int h = Register(made);
+                    if (h != -1) result = h;
+                }
+                if (result == handle) HeapFree(GetProcessHeap(), 0, copy);
+            }
+        }
+        if (!swapped) known = pack.bitmaps.size() == pack.names.size();
+    } else if (vtable == kLayeredVtable) {
+        const int count = *reinterpret_cast<const int*>(m + 0x28);
+        const DWORD* const layers = *reinterpret_cast<DWORD* const*>(m + 0x30);
+        if (layers && count > 0 && count < 16) {
+            DWORD* const copy = static_cast<DWORD*>(HeapAlloc(GetProcessHeap(), 0, count * 8));
+            bool changed = false;
+            if (copy) {
+                for (int i = 0; i < count; ++i) {
+                    copy[i * 2] = static_cast<DWORD>(Material(static_cast<int>(layers[i * 2]), camo, pack, depth + 1));
+                    copy[i * 2 + 1] = layers[i * 2 + 1];
+                    if (copy[i * 2] != layers[i * 2]) changed = true;
+                    if (g_materials.find(std::make_pair(static_cast<int>(layers[i * 2]), camo)) == g_materials.end()) known = false;
+                }
+                BYTE* const made = changed ? CreateLayered() : nullptr;
+                if (made) {
+                    SetLayers(made, 0, copy, count);
+                    // (as the game's: the counts come from the render thread's context, which this thread may lack)
+                    memcpy(made + 0x14, m + 0x14, 4);
+                    memcpy(made + 0x1C, m + 0x1C, 0x14);
+                    const int h = Register(made);
+                    if (h != -1) result = h;
+                }
+                if (result == handle) HeapFree(GetProcessHeap(), 0, copy);
+            }
+        }
+    }
+    if (known || result != handle) g_materials[key] = result;
+    return result;
+}
+
+// A material map's camo copy (or the map itself, nothing to paint), kept with the handles it was made from: a map the
+// game frees and makes again at the same place is told apart.
+struct MapCopy { std::vector<DWORD> from; BYTE* map; };
+std::map<std::pair<BYTE*, int>, MapCopy> g_maps;
+std::map<BYTE*, BYTE*> g_ours;  // a camo map -> the game's it was made from
+
+bool Handles(BYTE* map, std::vector<DWORD>& out) {
+    const DWORD* const runtime = *reinterpret_cast<DWORD* const*>(map + 4);
+    if (!runtime || !runtime[0] || runtime[1] == 0 || runtime[1] > 256) return false;
+    const DWORD* const handles = reinterpret_cast<const DWORD*>(runtime[0]);
+    out.assign(handles, handles + runtime[1]);
+    return true;
+}
+
+BYTE* MapFor(BYTE* game, int camo) {
+    std::vector<DWORD> handles;
+    if (!Handles(game, handles)) return game;
+    const auto key = std::make_pair(game, camo);
+    const auto found = g_maps.find(key);
+    if (found != g_maps.end() && found->second.from == handles) return found->second.map;
+    Pack* const pack = Loaded(camo);
+    if (!pack) return game;
+    std::vector<DWORD> painted(handles);
+    bool changed = false, settled = true;
+    for (DWORD& h : painted) {
+        const DWORD was = h;
+        h = static_cast<DWORD>(Material(static_cast<int>(h), camo, *pack));
+        if (h != was) changed = true;
+        if (g_materials.find(std::make_pair(static_cast<int>(was), camo)) == g_materials.end()) settled = false;
+    }
+    BYTE* result = game;
+    if (changed) {
+        BYTE* const map = CreateMap();
+        DWORD* const runtime = static_cast<DWORD*>(HeapAlloc(GetProcessHeap(), 0, 8 + painted.size() * 4));
+        if (map && runtime) {
+            DWORD* const list = runtime + 2;
+            memcpy(list, painted.data(), painted.size() * 4);
+            runtime[0] = reinterpret_cast<DWORD>(list);
+            runtime[1] = static_cast<DWORD>(painted.size());
+            *reinterpret_cast<DWORD**>(map + 4) = runtime;  // (set_map_data 0xD3B140)
+            result = map;
+            g_ours[map] = game;
+        }
+    }
+    if (changed || settled) g_maps[key] = {handles, result};
+    return result;
+}
+
+// ---- whose camo ----
+std::map<std::wstring, int> g_remote;  // another player's name key -> his camo
+int g_botCamo[kMaxBots];
+bool g_botCamosDrawn = false;
+
+int CamoByKey(const std::string& key) {
+    for (int i = 0; i < kCamoCount; ++i)
+        if (key == kCamos[i].key) return i;
+    return -1;
+}
+
+int BotCamo(int slot) {
+    if (!g_botCamosDrawn) {
+        g_botCamosDrawn = true;
+        DWORD seed = GetTickCount() * 2654435761u | 1;
+        for (int& c : g_botCamo) {
+            seed = seed * 1103515245u + 12345u;
+            const int pick = static_cast<int>((seed >> 16) % (kCamoCount + 1));
+            c = pick == kCamoCount ? -1 : pick;  // (now and then none)
+        }
+    }
+    return slot >= 0 && slot < kMaxBots ? g_botCamo[slot] : -1;
+}
+
+int CamoOf(BYTE* human) {
+    if (!human) return -1;
+    if (human == Player()) return CamoEquipped();
+    if (NpcOf(human)) {  // (a bot: by its handle only; SlotOf would match an unknown one to a slot)
+        const DWORD handle = *reinterpret_cast<const DWORD*>(human + 0x68);
+        for (int i = 0; i < g_botCount; ++i)
+            if (g_bots[i].handle && g_bots[i].handle == handle) return BotCamo(i);
+        return -1;
+    }
+    if (PlayerOf(human)) {
+        const auto found = g_remote.find(NameKey(PlayerName(human)));
+        return found == g_remote.end() ? -1 : found->second;
+    }
+    return -1;
+}
+
+// Everyone's choice, every 2 s: the player's own sent, the others' read.
+DWORD g_syncAt = 0;
+std::wstring g_myKey;
+void Sync() {
+    const DWORD now = GetTickCount();
+    if (now - g_syncAt < 2000 && g_syncAt) return;
+    g_syncAt = now;
+    if (Player()) g_myKey = NameKey(PlayerName(Player()));
+    const int mine = CamoEquipped();
+    const std::string myCamo = mine >= 0 ? kCamos[mine].key : "none";
+    if (g_lan) {
+        if (!g_myKey.empty()) LanSend("camo." + Narrow(g_myKey), myCamo);
+        for (const auto& item : g_lanData)
+            if (item.first.compare(0, 5, "camo.") == 0) g_remote[Wide(item.first.substr(5))] = CamoByKey(item.second);
+    }
+    if (SteamLobby()) {
+        using SetMemberFn = void(__thiscall*)(void*, DWORD, DWORD, const char*, const char*);
+        using CountFn = int(__thiscall*)(void*, DWORD, DWORD);
+        using MemberFn = DWORD*(__thiscall*)(void*, DWORD* id, DWORD, DWORD, int);
+        using GetMemberFn = const char*(__thiscall*)(void*, DWORD, DWORD, DWORD, DWORD, const char*);
+        void* const mm = g_matchmakingObject;
+        reinterpret_cast<SetMemberFn>(g_matchmakingMethods[24])(mm, g_lobbyLow, g_lobbyHigh, "rfa_camo", myCamo.c_str());
+        HMODULE steam = GetModuleHandleA("steam_api.dll");
+        auto const friendsFn = steam ? reinterpret_cast<SteamInterfaceFn>(GetProcAddress(steam, "SteamFriends")) : nullptr;
+        void* const friends = friendsFn ? friendsFn() : nullptr;
+        const int members = reinterpret_cast<CountFn>(g_matchmakingMethods[16])(mm, g_lobbyLow, g_lobbyHigh);
+        for (int i = 0; friends && i < members && i < 32; ++i) {
+            DWORD id[2] = {};
+            reinterpret_cast<MemberFn>(g_matchmakingMethods[17])(mm, id, g_lobbyLow, g_lobbyHigh, i);
+            if (!id[0] && !id[1]) continue;
+            const char* camo = reinterpret_cast<GetMemberFn>(g_matchmakingMethods[23])(mm, g_lobbyLow, g_lobbyHigh, id[0], id[1], "rfa_camo");
+            using NameFn = const char*(__thiscall*)(void*, DWORD, DWORD);
+            const char* name = reinterpret_cast<NameFn>((*reinterpret_cast<void***>(friends))[7])(friends, id[0], id[1]);
+            if (name && *name && camo && *camo) g_remote[NameKey(Wide(name))] = CamoByKey(camo);
+        }
+    }
+}
+
+// The human holding an item (its parent, item +0x164, up through items), or null.
+BYTE* Holder(BYTE* item, const std::map<DWORD, BYTE*>& byHandle) {
+    for (int depth = 0; item && depth < 4; ++depth) {
+        const auto found = byHandle.find(*reinterpret_cast<const DWORD*>(item + 0x164));
+        if (found == byHandle.end()) return nullptr;
+        BYTE* const parent = found->second;
+        if (*reinterpret_cast<const char*>(parent + 0x7A) == 0) return parent;  // (a human)
+        item = parent;
+    }
+    return nullptr;
+}
+
+// (camos not showing, 2026-12-23: what each held gun is drawn with, logged once per gun and view, the first 24)
+std::string BitmapName(int handle) {
+    const DWORD count = *reinterpret_cast<const DWORD*>(0x290F9E0);
+    const BYTE* const bitmaps = *reinterpret_cast<BYTE* const*>(0x290F9E4);
+    if (handle < 0 || static_cast<DWORD>(handle) >= count || !bitmaps) return "?";
+    const char* const name = *reinterpret_cast<const char* const*>(bitmaps + handle * 12);
+    return name ? std::string(name, strnlen(name, 64)) : "?";
+}
+std::string Describe(int handle, int depth = 0) {
+    BYTE* const m = handle == -1 || depth > 2 ? nullptr : MaterialOf(handle, 0);
+    if (!m) return "none";
+    const DWORD vtable = *reinterpret_cast<const DWORD*>(m);
+    char head[48];
+    if (vtable == kStaticVtable) {
+        const BYTE* const data = *reinterpret_cast<BYTE* const*>(m + 0x18);
+        const int count = data ? *reinterpret_cast<const WORD*>(data + 0xC) : 0;
+        const BYTE* const textures = data ? *reinterpret_cast<BYTE* const*>(data + 0x10) : nullptr;
+        std::string out = "static[";
+        for (int i = 0; textures && i < count && i < 8; ++i) {
+            const int bitmap = *reinterpret_cast<const int*>(textures + i * 12);
+            snprintf(head, sizeof(head), "%s%d:", i ? " " : "", bitmap);
+            out += head + BitmapName(bitmap);
+        }
+        return out + "]";
+    }
+    if (vtable == kLayeredVtable) {
+        const int count = *reinterpret_cast<const int*>(m + 0x28);
+        const DWORD* const layers = *reinterpret_cast<DWORD* const*>(m + 0x30);
+        std::string out = "layered{";
+        for (int i = 0; layers && i < count && i < 6; ++i) {
+            snprintf(head, sizeof(head), "%s%08lX/%lu=", i ? " " : "", static_cast<unsigned long>(layers[i * 2]), static_cast<unsigned long>(layers[i * 2 + 1]));
+            out += head + Describe(static_cast<int>(layers[i * 2]), depth + 1);
+        }
+        return out + "}";
+    }
+    snprintf(head, sizeof(head), "vtable %08lX", static_cast<unsigned long>(vtable));
+    return head;
+}
+std::set<std::pair<BYTE*, int>> g_described;
+void DescribeGun(BYTE* item, int at, BYTE* holder, int camo, BYTE* map) {
+    if (g_described.size() >= 24 || !g_described.insert(std::make_pair(item, at)).second) return;
+    std::vector<DWORD> handles;
+    std::string text;
+    if (Handles(map, handles))
+        for (DWORD h : handles) text += " | " + Describe(static_cast<int>(h));
+    Pack* const pack = camo >= 0 ? Loaded(camo) : nullptr;
+    rfa::Log("Anarchy: camos: gun %p %s held by %s (camo %s; pack %u of %u textures found): map %p%s", item,
+             at == 0xA4 ? "third person" : "held view", holder == Player() ? "the player" : NpcOf(holder) ? "a bot" : "a player",
+             camo >= 0 ? kCamos[camo].key : "none", pack ? static_cast<unsigned>(pack->bitmaps.size()) : 0u,
+             pack ? static_cast<unsigned>(pack->names.size()) : 0u, map, text.c_str());
+}
+
+DWORD g_stepAt = 0;
+LONG g_logged = 0;
+void Step() {
+    if (!g_on || !CodeOk()) return;
+    if (Online()) Sync();
+    const DWORD now = GetTickCount();
+    if (now - g_stepAt < 100 && g_stepAt) return;
+    g_stepAt = now;
+    BYTE* const world = reinterpret_cast<BYTE*>(0x1870630);
+    BYTE* const* objects = *reinterpret_cast<BYTE* const* const*>(world + 0x5C);
+    const int objectCount = *reinterpret_cast<const int*>(world + 0x5C + 8);
+    if (!objects || objectCount <= 0 || objectCount > 65536) return;
+    std::map<DWORD, BYTE*> byHandle;
+    std::vector<BYTE*> items;
+    for (int type = 0; type < 2; ++type) {  // (the world's type lists: world +0x68 + type * 0xC {indices (shorts), capacity, count})
+        const short* const indices = *reinterpret_cast<const short* const*>(world + 0x68 + type * 0xC);
+        const int count = *reinterpret_cast<const int*>(world + 0x68 + type * 0xC + 8);
+        if (!indices || count < 0 || count > 8192) continue;
+        for (int i = 0; i < count; ++i) {
+            const int index = indices[i];
+            if (index < 0 || index >= objectCount || !objects[index]) continue;
+            BYTE* const object = objects[index];
+            byHandle[*reinterpret_cast<const DWORD*>(object + 0x68)] = object;
+            if (type == 1) items.push_back(object);
+        }
+    }
+    for (BYTE* item : items) {
+        BYTE* const holder = Holder(item, byHandle);
+        if (!holder) continue;
+        if (*reinterpret_cast<const BYTE*>(item + 0xB8) != 1) {
+            static std::set<BYTE*> noted;
+            if (noted.size() < 12 && noted.insert(item).second)
+                rfa::Log("Anarchy: camos: item %p held by %s has no render record (+0xA4 %p, +0xAC %p)", item,
+                         holder == Player() ? "the player" : NpcOf(holder) ? "a bot" : "a player",
+                         *reinterpret_cast<void* const*>(item + 0xA4), *reinterpret_cast<void* const*>(item + 0xAC));
+            continue;
+        }
+        const int camo = CamoOf(holder);
+        for (int at : {0xA4, 0xAC}) {
+            BYTE* const instance = *reinterpret_cast<BYTE* const*>(item + at);
+            if (!instance || *reinterpret_cast<const DWORD*>(instance) != kMeshInstanceVtable) continue;
+            BYTE* const current = *reinterpret_cast<BYTE* const*>(instance + 0x120);
+            if (!current) continue;
+            const auto ours = g_ours.find(current);
+            DescribeGun(item, at, holder, camo, ours == g_ours.end() ? current : ours->second);
+            BYTE* const game = ours == g_ours.end() ? current : ours->second;
+            BYTE* const want = camo < 0 ? game : MapFor(game, camo);
+            if (want == current) continue;
+            reinterpret_cast<SetMapFn>(kSetMapCode)(instance, want);
+            if (InterlockedIncrement(&g_logged) <= 40)
+                rfa::Log("Anarchy: camos: a gun (item %p, %s) now %s", item, at == 0xA4 ? "third person" : "held view",
+                         camo >= 0 ? kCamos[camo].key : "its own");
+        }
+    }
+}
+}  // namespace camos
+
+bool __fastcall SetLobbyDataHook(void* self, void* /*edx*/, DWORD idLow, DWORD idHigh, const char* key, const char* value) {
+    if (key && strcmp(key, "in_game") == 0) g_lobbyLow = idLow, g_lobbyHigh = idHigh;  // (only the lobby's owner sets it)
+    const char* const was = value;
+    value = AnarchyLobbyValue(key, value);
+    const bool set = reinterpret_cast<SetLobbyDataFn>(g_matchmakingMethods[19])(self, idLow, idHigh, key, value);
+    if (value != was) {
+        rfa::Log("Anarchy online: the lobby is open, as an Anarchy lobby");
+        const std::string host = HostName();
+        if (!host.empty()) reinterpret_cast<SetLobbyDataFn>(g_matchmakingMethods[19])(self, idLow, idHigh, "rfa_host", host.c_str());
+    }
+    return set;
+}
+
+// The lobby browser: the open Anarchy lobbies (AddRequestLobbyListStringFilter, slot 5; RequestLobbyList, slot 4;
+// then GetLobbyByIndex, slot 11, (out id, index) -> the id, nil until the list is in; GetNumLobbyMembers, slot 16;
+// GetLobbyMemberLimit, slot 31), and one joined as an invite is accepted (steam_platform [0x2686910]'s handler for
+// GameLobbyJoinRequested, 0x9AA1D0, thiscall (the request: the lobby id at +0 and +8), as Steam's overlay asks).
+void* MatchmakingObject() {
+    if (!g_steamMatchmaking) return nullptr;
+    return SteamMatchmakingHook();
+}
+
+void RefreshLobbies() {
+    void* const object = MatchmakingObject();
+    if (!object) return;
+    using RequestFn = unsigned long long(__thiscall*)(void* self);
+    reinterpret_cast<StringFilterFn>(g_matchmakingMethods[5])(object, "in_game", kAnarchyLobby, 0);
+    reinterpret_cast<RequestFn>(g_matchmakingMethods[4])(object);
+    rfa::Log("Anarchy online: looking for lobbies to list");
+}
+
+bool LobbyAt(int index, DWORD& low, DWORD& high) {
+    void* const object = MatchmakingObject();
+    if (!object || index < 0) return false;
+    using ByIndexFn = DWORD*(__thiscall*)(void* self, DWORD* out, int index);
+    DWORD id[2] = {0, 0};
+    reinterpret_cast<ByIndexFn>(g_matchmakingMethods[11])(object, id, index);
+    low = id[0], high = id[1];
+    return high != 0;
+}
+
+std::string LobbyLabel(DWORD low, DWORD high) {
+    void* const object = MatchmakingObject();
+    using GetFn = const char*(__thiscall*)(void* self, DWORD idLow, DWORD idHigh, const char* key);
+    using CountFn = int(__thiscall*)(void* self, DWORD idLow, DWORD idHigh);
+    const char* host = reinterpret_cast<GetFn>(g_matchmakingMethods[18])(object, low, high, "rfa_host");
+    const int players = reinterpret_cast<CountFn>(g_matchmakingMethods[16])(object, low, high);
+    const int limit = reinterpret_cast<CountFn>(g_matchmakingMethods[31])(object, low, high);
+    std::string label = host && *host ? host : "ANARCHY LOBBY";
+    label += "   " + std::to_string(players) + "/" + std::to_string(limit > 0 ? limit : 4);
+    return label;
+}
+
+bool JoinListedLobby(int index) {
+    DWORD low = 0, high = 0;
+    if (!LobbyAt(index, low, high)) return false;
+    const BYTE start[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC};
+    if (memcmp(reinterpret_cast<const void*>(0x9AA1D0), start, sizeof(start)) != 0) {
+        rfa::Log("Anarchy online: the game's lobby join (0x009AA1D0) isn't as expected");
+        return false;
+    }
+    DWORD request[4] = {low, high, low, high};
+    using JoinRequestedFn = void(__fastcall*)(void* platform, void* edx, DWORD* request);
+    reinterpret_cast<JoinRequestedFn>(0x9AA1D0)(reinterpret_cast<void*>(0x2686910), nullptr, request);
+    rfa::Log("Anarchy online: joining a listed lobby");
+    return true;
+}
+
+void __fastcall StringFilterHook(void* self, void* /*edx*/, const char* key, const char* value, int comparison) {
+    const char* const was = value;
+    value = AnarchyLobbyValue(key, value);
+    if (value != was) rfa::Log("Anarchy online: looking for Anarchy lobbies");
+    reinterpret_cast<StringFilterFn>(g_matchmakingMethods[5])(self, key, value, comparison);
+}
+
+// A lobby joined (an invite, a friend's game, the browser): once Steam has its data, Anarchy is on if it's an Anarchy
+// lobby and off if it's an open vanilla one, so the joiner plays the host's mode (JoinLobby: the game's slot 13,
+// (lobby id) -> a Steam call; GetLobbyData: slot 18, (lobby id, key) -> the value, "" until known).
+void Set(bool on);
+using JoinLobbyFn = unsigned long long(__thiscall*)(void* self, DWORD idLow, DWORD idHigh);
+using GetLobbyDataFn = const char*(__thiscall*)(void* self, DWORD idLow, DWORD idHigh, const char* key);
+DWORD g_joiningLow = 0, g_joiningHigh = 0;
+DWORD g_joiningSince = 0;
+
+unsigned long long __fastcall JoinLobbyHook(void* self, void* /*edx*/, DWORD idLow, DWORD idHigh) {
+    g_joiningLow = idLow, g_joiningHigh = idHigh, g_joiningSince = GetTickCount();
+    g_lobbyLow = idLow, g_lobbyHigh = idHigh;
+    return reinterpret_cast<JoinLobbyFn>(g_matchmakingMethods[13])(self, idLow, idHigh);
+}
+
+void CheckJoinedLobby(void* object) {
+    if (!g_joiningSince) return;
+    if (GetTickCount() - g_joiningSince > 60000) { g_joiningSince = 0; return; }
+    const char* mode = reinterpret_cast<GetLobbyDataFn>(g_matchmakingMethods[18])(object, g_joiningLow, g_joiningHigh, "in_game");
+    if (!mode || !*mode) return;
+    g_joiningSince = 0;
+    if (strcmp(mode, kAnarchyLobby) == 0) {
+        if (!g_on) Set(true);
+        rfa::Log("Anarchy online: joined an Anarchy lobby");
+    } else if (strcmp(mode, "false") == 0 && g_on) {
+        Set(false);
+        rfa::Log("Anarchy online: joined an Infestation lobby; Anarchy is off");
+    }
+}
+
+void* __cdecl SteamMatchmakingHook() {
+    void* const object = g_steamMatchmaking();
+    if (object && object != g_matchmakingObject) {
+        void** const methods = *reinterpret_cast<void***>(object);
+        if (methods != g_matchmakingCopy) {
+            memcpy(g_matchmakingMethods, methods, sizeof(g_matchmakingMethods));
+            memcpy(g_matchmakingCopy, methods, sizeof(g_matchmakingCopy));
+            g_matchmakingCopy[5] = reinterpret_cast<void*>(&StringFilterHook);
+            g_matchmakingCopy[19] = reinterpret_cast<void*>(&SetLobbyDataHook);
+            g_matchmakingCopy[13] = reinterpret_cast<void*>(&JoinLobbyHook);
+            g_matchmakingCopy[14] = reinterpret_cast<void*>(&LeaveLobbyHook);
+            *reinterpret_cast<void***>(object) = g_matchmakingCopy;
+            rfa::Log("Anarchy online: Steam's matchmaking wrapped");
+        }
+        g_matchmakingObject = object;
+    }
+    if (object && g_joiningSince) {
+        static bool checking = false;  // (CheckJoinedLobby's own call goes to Steam directly, not through here)
+        if (!checking) { checking = true; CheckJoinedLobby(object); checking = false; }
+    }
+    return object;
+}
+
+void InstallLobbies() {
+    void** const slot = reinterpret_cast<void**>(0xF68530);
+    HMODULE steam = GetModuleHandleA("steam_api.dll");
+    void* const real = steam ? reinterpret_cast<void*>(GetProcAddress(steam, "SteamMatchmaking")) : nullptr;
+    if (!real || *slot != real) {
+        rfa::Log("Anarchy online: Steam's matchmaking import isn't as expected; online Anarchy isn't available");
+        return;
+    }
+    g_steamMatchmaking = reinterpret_cast<SteamInterfaceFn>(real);
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return;
+    *slot = reinterpret_cast<void*>(&SteamMatchmakingHook);
+    VirtualProtect(slot, sizeof(void*), old, &old);
+}
+
+// ---- Without Steam (LAN with Steam closed) -------------------------------------------------------------------------
+// With Steam not running, SteamAPI_Init fails and Steam's interfaces (SteamFriends(), SteamNetworking(), ...) are null.
+// The menus cope, but System Link doesn't: its network thread polls SteamNetworking() (0xCCC1C0, 0xCCBDD0) and the
+// multiplayer step sets Steam's presence through SteamUser()/SteamFriends() (0x9C14F0), all without a check, and the
+// game crashed entering the LAN lobby (dep166, 2026-12-23). So while an interface is null, the game's import of it
+// answers a stand-in instead: an object whose every method does nothing and answers 0 (an empty string or a zeroed
+// Steam ID where the method answers those). Steam's methods are __thiscall and take their own arguments off the stack,
+// so each must know how many to take: the game's code (frame pointers throughout) has nothing pushed when it asks for
+// the interface, so the stand-in remembers the stack as it was then (per thread, with the frame it was asked in), and a
+// method called from that frame takes off whatever was pushed since. The interfaces the game checks before use
+// (SteamApps, SteamUserStats, SteamRemoteStorage) are left as they are; with Steam running nothing changes.
+namespace steamless {
+
+enum Interface { kNetworking, kUser, kFriends, kUtils, kClient, kMatchmaking, kInterfaces };
+const char* const kNames[kInterfaces] = {"SteamNetworking", "SteamUser", "SteamFriends", "SteamUtils", "SteamClient", "SteamMatchmaking"};
+const DWORD kSlots[kInterfaces] = {0xF6850C, 0xF6852C, 0xF68544, 0xF68540, 0xF68528, 0xF68530};  // (the game's imports)
+const int kMethods = 64;
+
+// What a method answers besides 0: 1 a Steam ID through the hidden pointer (its first argument, which it answers),
+// 2 a string. (Steamworks of the game's time: ISteamUser 2 GetSteamID; ISteamFriends 0 GetPersonaName, 4
+// GetFriendByIndex, 7 GetFriendPersonaName, 9 GetFriendPersonaNameHistory, 12 GetClanByIndex, 13 GetClanName, 14
+// GetClanTag; ISteamUtils 4 GetIPCountry; ISteamMatchmaking 11 GetLobbyByIndex, 17 GetLobbyMemberByIndex, 18
+// GetLobbyData, 23 GetLobbyMemberData, 34 GetLobbyOwner.)
+int Answer(int iface, int slot) {
+    switch (iface) {
+    case kUser: return slot == 2 ? 1 : 0;
+    case kFriends: return slot == 4 || slot == 12 ? 1 : slot == 0 || slot == 7 || slot == 9 || slot == 13 || slot == 14 ? 2 : 0;
+    case kUtils: return slot == 4 ? 2 : 0;
+    case kMatchmaking: return slot == 11 || slot == 17 || slot == 34 ? 1 : slot == 18 || slot == 23 ? 2 : 0;
+    default: return 0;
+    }
+}
+
+// How many bytes of arguments a method takes, where Steamworks of the game's time says (-1: not known, worked out from
+// the stack as below). The stack alone isn't always right: the game's code can push an argument of another call before
+// it asks for the interface (0x9AAD00 pushes strcmp's second argument before calling GetLobbyData for its first), and
+// taking those off too crashed it in the LAN lobby (dep171).
+int ArgBytes(int iface, int slot) {
+    static const signed char kMatchmakingBytes[36] = {0, 28, 24, 20, 0, 12, 12, 8, 4, 4, 4, 8, 8, 8, 8, 16, 8, 16, 12, 16,
+                                                 8, 24, 12, 20, 16, 16, 28, 8, 24, 20, 12, 8, 12, 12, 12, 16};
+    static const signed char kNetworkingBytes[8] = {24, 8, 20, 8, 8, 12, 12, 4};
+    if (iface == kMatchmaking && slot < 36) return kMatchmakingBytes[slot];
+    if (iface == kNetworking && slot < 8) return kNetworkingBytes[slot];
+    return -1;
+}
+
+struct StandIn { void** methods; };
+StandIn g_standIns[kInterfaces] = {};
+void* g_methods[kInterfaces][kMethods] = {};
+char g_empty[64] = {};
+void* g_real[kInterfaces] = {};
+struct Asked { DWORD esp = 0, ebp = 0; };
+thread_local Asked t_asked;
+volatile LONG g_logged[kInterfaces][kMethods] = {};
+volatile LONG g_loggedInterface[kInterfaces] = {};
+
+// Whether the game's code that asked checks the answer for null first (test eax,eax; or stores it and compares the
+// store with 0): the game tells whether Steam is there that way (SteamUser() before its cloud saves, 0x54C9C0), and
+// a stand-in there sent it down Steam's paths and the game never finished loading (dep167). Those get null, as Steam
+// gave; only code that uses the interface straight away gets the stand-in.
+bool ChecksForNull(const BYTE* code) {
+    if (code[0] == 0x85 && code[1] == 0xC0) return true;                                        // test eax,eax
+    if (code[0] == 0x89 && code[1] == 0x45 && code[3] == 0x83 && code[4] == 0x7D && code[5] == code[2] && code[6] == 0)
+        return true;                                                                            // mov [ebp+d8],eax; cmp [ebp+d8],0
+    if (code[0] == 0x89 && code[1] == 0x85 && code[6] == 0x83 && code[7] == 0xBD && memcmp(code + 2, code + 8, 4) == 0 &&
+        code[12] == 0)
+        return true;                                                                            // mov [ebp+d32],eax; cmp [ebp+d32],0
+    if (code[0] == 0x83 && code[1] == 0xF8 && code[2] == 0) return true;                        // cmp eax,0
+    return false;
+}
+
+// (from the generated asker, below: the real interface was null) the stack and frame it was asked from
+void* __cdecl Record(DWORD iface, DWORD callerEsp, DWORD callerEbp) {
+    if (ChecksForNull(*reinterpret_cast<const BYTE* const*>(callerEsp - 4))) return nullptr;
+    t_asked.esp = callerEsp;
+    t_asked.ebp = callerEbp;
+    if (iface >= kInterfaces) return nullptr;
+    if (InterlockedExchange(&g_loggedInterface[iface], 1) == 0)
+        rfa::Log("Steam: %s is null (Steam isn't running): the game gets a stand-in that does nothing", kNames[iface]);
+    return &g_standIns[iface];
+}
+
+// (from a stand-in's method) entryEsp: the stack at the method's start (its return address); returns the answer in the
+// low half and how many bytes of arguments to take off in the high half
+unsigned long long __cdecl Resolve(DWORD entryEsp, DWORD callerEbp, DWORD code) {
+    const int iface = static_cast<int>(code >> 8), slot = static_cast<int>(code & 0xFF);
+    const DWORD argsStart = entryEsp + 4;
+    DWORD bytes = 0;
+    bool known = false;
+    const int listed = iface < kInterfaces ? ArgBytes(iface, slot) : -1;
+    if (listed >= 0) {
+        bytes = static_cast<DWORD>(listed);
+        known = true;
+    } else if (t_asked.esp && t_asked.ebp == callerEbp && t_asked.esp >= argsStart && t_asked.esp - argsStart <= 64 &&
+        (t_asked.esp - argsStart) % 4 == 0) {
+        bytes = t_asked.esp - argsStart;
+        known = true;
+    }
+    DWORD answer = 0;
+    const int kind = iface < kInterfaces ? Answer(iface, slot) : 0;
+    if (kind == 1 && known && bytes >= 4) {
+        DWORD* const id = *reinterpret_cast<DWORD**>(argsStart);
+        if (id) id[0] = id[1] = 0;
+        answer = reinterpret_cast<DWORD>(id);
+    } else if (kind != 0) {
+        g_empty[0] = 0;
+        answer = reinterpret_cast<DWORD>(g_empty);
+    }
+    if (iface < kInterfaces && slot < kMethods && InterlockedExchange(&g_logged[iface][slot], 1) == 0)
+        rfa::Log("Steam: %s method %d called without Steam (%s%lu bytes of arguments)", kNames[iface], slot,
+                 known ? "" : "UNKNOWN, taking ", static_cast<unsigned long>(bytes));
+    return (static_cast<unsigned long long>(bytes) << 32) | answer;
+}
+
+BYTE* Code(size_t size) {
+    return static_cast<BYTE*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+}
+void Put32(BYTE*& at, DWORD value) { memcpy(at, &value, 4); at += 4; }
+void PutRel(BYTE*& at, const void* target) { Put32(at, reinterpret_cast<DWORD>(target) - (reinterpret_cast<DWORD>(at) + 4)); }
+
+void Install() {
+    HMODULE steam = GetModuleHandleA("steam_api.dll");
+    if (!steam) { rfa::Log("Steam: no steam_api.dll loaded; no stand-ins"); return; }
+    BYTE* const code = Code(0x4000);
+    if (!code) return;
+    BYTE* at = code;
+
+    // The methods' common part: (eax = interface << 8 | method)
+    //   push eax; push ebp; lea edx,[esp+8]; push edx; call Resolve; add esp,12
+    //   mov ecx,[esp]; lea esp,[esp+edx+4]; xor edx,edx; jmp ecx
+    BYTE* const common = at;
+    *at++ = 0x50; *at++ = 0x55; *at++ = 0x8D; *at++ = 0x54; *at++ = 0x24; *at++ = 0x08; *at++ = 0x52;
+    *at++ = 0xE8; PutRel(at, reinterpret_cast<const void*>(&Resolve));
+    *at++ = 0x83; *at++ = 0xC4; *at++ = 0x0C;
+    *at++ = 0x8B; *at++ = 0x0C; *at++ = 0x24;
+    *at++ = 0x8D; *at++ = 0x64; *at++ = 0x14; *at++ = 0x04;
+    *at++ = 0x33; *at++ = 0xD2;
+    *at++ = 0xFF; *at++ = 0xE1;
+    at = code + 0x40;
+
+    // Each method: mov eax, interface << 8 | method; jmp common
+    for (int i = 0; i < kInterfaces; ++i) {
+        for (int m = 0; m < kMethods; ++m) {
+            g_methods[i][m] = at;
+            *at++ = 0xB8; Put32(at, static_cast<DWORD>(i << 8 | m));
+            *at++ = 0xE9; PutRel(at, common);
+            at += 6;  // (16 bytes each)
+        }
+        g_standIns[i].methods = g_methods[i];
+    }
+
+    // Each import's asker: call the real one; if it's null, Record (the caller's stack and frame) answers the stand-in
+    //   mov eax, real; call eax; test eax,eax; jnz done
+    //   lea edx,[esp+4]; push ebp; push edx; push interface; call Record; add esp,12
+    //   done: ret
+    for (int i = 0; i < kInterfaces; ++i) {
+        void** const slot = reinterpret_cast<void**>(kSlots[i]);
+        void* const named = reinterpret_cast<void*>(GetProcAddress(steam, kNames[i]));
+        void* real = *slot;
+        if (i == kMatchmaking) {
+            if (real != named && real != reinterpret_cast<void*>(&anarchy::SteamMatchmakingHook)) continue;
+        } else if (!named || real != named) {
+            rfa::Log("Steam: the game's import of %s isn't as expected; no stand-in for it", kNames[i]);
+            continue;
+        }
+        g_real[i] = real;
+        BYTE* const asker = at;
+        *at++ = 0xB8; Put32(at, reinterpret_cast<DWORD>(real));
+        *at++ = 0xFF; *at++ = 0xD0;
+        *at++ = 0x85; *at++ = 0xC0;
+        *at++ = 0x75; *at++ = 0x13;  // (to done: the 19 bytes below)
+        *at++ = 0x8D; *at++ = 0x54; *at++ = 0x24; *at++ = 0x04;
+        *at++ = 0x55;
+        *at++ = 0x52;
+        *at++ = 0x68; Put32(at, static_cast<DWORD>(i));
+        *at++ = 0xE8; PutRel(at, reinterpret_cast<const void*>(&Record));
+        *at++ = 0x83; *at++ = 0xC4; *at++ = 0x0C;
+        *at++ = 0xC3;
+        at = asker + 0x20;
+        DWORD old = 0;
+        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) continue;
+        *slot = asker;
+        VirtualProtect(slot, sizeof(void*), old, &old);
+    }
+    FlushInstructionCache(GetCurrentProcess(), code, 0x4000);
+}
+
+}  // namespace steamless
+
+// No announcer in Anarchy: the levels' scripts play the multiplayer announcer (persona mpannounce) through
+// sf_audio_play_persona_line (0x94B440), and Infestation's own queue of them (0xA300D0), both by 0x55C1C0 (cdecl:
+// persona, line, -, -, audio object, -; true if played); while Anarchy is on, its lines aren't played.
+using PersonaLineFn = DWORD(__cdecl*)(DWORD persona, DWORD line, DWORD a, DWORD b, int object, DWORD c);
+PersonaLineFn g_personaLine = nullptr;
+const DWORD kAnnouncer = 562346747;  // mpannounce (audio_personas.xtbl)
+
+DWORD __cdecl PersonaLineHook(DWORD persona, DWORD line, DWORD a, DWORD b, int object, DWORD c) {
+    if (g_on && persona == kAnnouncer) return 0;
+    return g_personaLine(persona, line, a, b, object, c);
+}
+
+void Install() {
+    const BYTE start[] = {0x55, 0x8B, 0xEC, 0x51, 0x83, 0x7D, 0x08, 0x00};  // push ebp / mov ebp,esp / push ecx / cmp [ebp+8],0
+    if (memcmp(reinterpret_cast<const void*>(0x5B0720), start, sizeof(start)) != 0) {
+        rfa::Log("Anarchy: the game's string lookup (0x005B0720) isn't as expected; the countdown keeps Infestation's words");
+        return;
+    }
+    g_string = reinterpret_cast<StringFn>(rfa::HookFunction(0x5B0720, sizeof(start), reinterpret_cast<const void*>(&StringHook)));
+    if (!g_string) rfa::Log("Anarchy: hooking the game's string lookup failed");
+    const BYTE feed[] = {0x55, 0x8B, 0xEC, 0xB8, 0xA8, 0x15, 0x00, 0x00};  // push ebp / mov ebp,esp / mov eax,15A8h
+    if (memcmp(reinterpret_cast<const void*>(0x581EB0), feed, sizeof(feed)) == 0)
+        g_feed = reinterpret_cast<FeedFn>(rfa::HookFunction(0x581EB0, sizeof(feed), reinterpret_cast<const void*>(&FeedHook)));
+    if (!g_feed) rfa::Log("Anarchy: the kill feed (0x00581EB0) isn't as expected; bots' kills show \"(Unknown)\"");
+    const BYTE line[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x83, 0x7D, 0x08, 0x00};  // push ebp / mov ebp,esp / sub esp,8 / cmp [ebp+8],0
+    if (memcmp(reinterpret_cast<const void*>(0x55C1C0), line, sizeof(line)) == 0)
+        g_personaLine = reinterpret_cast<PersonaLineFn>(rfa::HookFunction(0x55C1C0, 6, reinterpret_cast<const void*>(&PersonaLineHook)));
+    if (!g_personaLine) rfa::Log("Anarchy: the voice line code (0x0055C1C0) isn't as expected; the announcer still speaks");
+    // push ebp / mov ebp,esp / push ecx / movzx eax, byte [0x2685118]
+    const BYTE respawn[] = {0x55, 0x8B, 0xEC, 0x51, 0x0F, 0xB6, 0x05, 0x18, 0x51, 0x68, 0x02};
+    if (memcmp(reinterpret_cast<const void*>(0xA31600), respawn, sizeof(respawn)) == 0)
+        g_canRespawn = reinterpret_cast<CanRespawnFn>(rfa::HookFunction(0xA31600, sizeof(respawn), reinterpret_cast<const void*>(&CanRespawnHook)));
+    if (!g_canRespawn) rfa::Log("Anarchy: Infestation's respawn rule (0x00A31600) isn't as expected; online, lives still count");
+    for (const DWORD site : {0x87BFC7ul, 0x873173ul}) {
+        const BYTE* const at = reinterpret_cast<const BYTE*>(site);
+        LONG to = 0;
+        memcpy(&to, at + 1, 4);
+        if (at[0] != 0xE8 || site + 5 + static_cast<DWORD>(to) != 0x85E0C0) {
+            rfa::Log("Anarchy: the damage call at %08lX isn't as expected; a death there with no killer counts for no one", site);
+            continue;
+        }
+        BYTE call[5] = {0xE8};
+        const LONG rel = static_cast<LONG>(reinterpret_cast<DWORD>(&DamageHook) - (site + 5));
+        memcpy(call + 1, &rel, 4);
+        rfa::PatchCode(reinterpret_cast<void*>(site), call, sizeof(call));
+    }
+    const BYTE heal[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x18};  // push ebp / mov ebp,esp / sub esp,18h
+    if (memcmp(reinterpret_cast<const void*>(0x857E10), heal, sizeof(heal)) == 0)
+        g_heal = reinterpret_cast<HealFn>(rfa::HookFunction(0x857E10, sizeof(heal), reinterpret_cast<const void*>(&HealHook)));
+    if (!g_heal) rfa::Log("Anarchy: the healing (0x00857E10) isn't as expected; health comes back in Anarchy");
+    const BYTE message[] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x88, 0x04, 0x00, 0x00};  // push ebp / mov ebp,esp / sub esp,488h
+    if (memcmp(reinterpret_cast<const void*>(0x581820), message, sizeof(message)) == 0)
+        g_message = reinterpret_cast<MessageFn>(rfa::HookFunction(0x581820, sizeof(message), reinterpret_cast<const void*>(&MessageHook)));
+    if (!g_message) rfa::Log("Anarchy: the HUD messages (0x00581820) aren't as expected; pickups stay in the kill feed");
+    InstallLobbies();
+    steamless::Install();  // (after the lobbies: its matchmaking stand-in asks through their hook)
+}
+
+// The pregame screen: a multiplayer match's common state (0xA22760, [0x26A7FD0]) keeps it up for [0x26A7FD8] ms,
+// set to 10000 as the match is set up (0xA23510: mov [0x26A7FD8], 10000; its immediate at 0xA2356C). In Anarchy it's
+// kPregameScreenMs.
+const DWORD kPregameScreenMs = 3000;
+void PregameScreen(bool anarchy) {
+    const BYTE expected[] = {0xC7, 0x05, 0xD8, 0x7F, 0x6A, 0x02};
+    BYTE* const at = reinterpret_cast<BYTE*>(0xA23566);
+    if (memcmp(at, expected, sizeof(expected)) != 0) return;
+    const DWORD ms = anarchy ? kPregameScreenMs : 10000;
+    DWORD old = 0;
+    if (!VirtualProtect(at + 6, 4, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(at + 6, &ms, 4);
+    VirtualProtect(at + 6, 4, old, &old);
+}
+
+void Set(bool on) {
+    if (on == g_on) return;
+    g_on = on;
+    PregameScreen(on);
+    g_active = false;
+    g_ended = false;
+    if (!on && *kDiedSlot == reinterpret_cast<DWORD>(&Died)) *kDiedSlot = 0xA30CA0;
+    if (!on && *kCurrentWave == g_standInWave) *kCurrentWave = nullptr;
+    if (!on) Dispositions(false);
+    if (!on) BotAim(false);
+    if (!on) RespawnTime(false);
+    if (!on) RespawnSubtitle(0);
+    if (!on) FriendlyFire(false);
+    if (!on) HeroSystem(false);
+    if (!on) NoDowning(false);
+    if (!on) CompassEnemyPlayers(false);
+    if (!on && !g_joiningSince) g_lobbyLow = g_lobbyHigh = 0;  // (offline after online: no lobby; but a joiner's lobby stays)
+    if (!on) g_lan = false, g_lanData.clear();
+    if (!on) g_settingsPut.clear(), g_cfgSeen.clear();
+    g_board = false;
+    rfa::Log(on ? "Anarchy: on (the next multiplayer match)" : "Anarchy: off");
+}
+
+}  // namespace anarchy
+
+// rfa_anarchy([n[, lan]]) -> 1 when the next multiplayer match is Anarchy, else 0; with n, sets it (1 on, 0 off; lan 1:
+// on a LAN, the System Link lobby).
+int __cdecl LuaAnarchy(lua_State* L) {
+    const int top = rfa::game::lua_gettop(L);
+    if (top >= 1) {
+        const bool on = rfa::game::lua_tonumber(L, 1) != 0;
+        anarchy::Set(on);
+        anarchy::g_lan = on && top >= 2 && rfa::game::lua_tonumber(L, 2) != 0;
+        if (anarchy::g_lan) {
+            anarchy::g_lobbyLow = anarchy::g_lobbyHigh = 0;  // (no Steam lobby on a LAN)
+            rfa::Log("Anarchy: on a LAN (System Link)");
+        }
+    }
+    rfa::game::lua_pushnumber(L, anarchy::g_on ? 1 : 0);
+    return 1;
+}
+
+// rfa_anarchy_settings(minutes, kills[, bots[, weapon[, difficulty]]]): the lobby's time limit (minutes, 0 none), kill limit (0 none),
+// bots (0..24) and weapon (an index of anarchy::kWeapons; 0 the level's own).
+int __cdecl LuaAnarchySettings(lua_State* L) {
+    const int top = rfa::game::lua_gettop(L);
+    if (anarchy::Client()) {  // (a client plays by the host's settings: rfa_anarchy_sync / ReadCfg)
+        anarchy::ReadCfg();
+        return 0;
+    }
+    const std::string before = anarchy::SettingsText();
+    if (top >= 1) anarchy::g_minutes = std::max(0, std::min(60, static_cast<int>(rfa::game::lua_tonumber(L, 1))));
+    if (top >= 2) anarchy::g_killLimit = std::max(0, std::min(100, static_cast<int>(rfa::game::lua_tonumber(L, 2))));
+    if (top >= 3) anarchy::g_botCount = std::max(0, std::min(anarchy::kMaxBots, static_cast<int>(rfa::game::lua_tonumber(L, 3))));
+    if (top >= 4) anarchy::g_weapon = std::max(0, std::min(anarchy::kWeaponCount - 1, static_cast<int>(rfa::game::lua_tonumber(L, 4))));
+    if (top >= 5) anarchy::g_difficulty = std::max(0, std::min(3, static_cast<int>(rfa::game::lua_tonumber(L, 5))));
+    if (top >= 6) anarchy::g_respawnSeconds = std::max(1, std::min(15, static_cast<int>(rfa::game::lua_tonumber(L, 6))));
+    if (top >= 7) anarchy::g_compass = rfa::game::lua_tonumber(L, 7) != 0;
+    const std::string now = anarchy::SettingsText();
+    if (now != before)
+        rfa::Log("Anarchy: %d min, %d kills, %d bots, weapon %d, difficulty %d, respawn %d s", anarchy::g_minutes, anarchy::g_killLimit,
+                 anarchy::g_botCount, anarchy::g_weapon, anarchy::g_difficulty, anarchy::g_respawnSeconds);
+    anarchy::PublishSettings();
+    return 0;
+}
+
+// rfa_anarchy_sync() -> whether this is a client, then the match's settings: minutes, kills, bots, weapon, difficulty,
+// respawn seconds, compass. The lobby calls it every moment: it keeps the LAN's messages going, and a client takes the
+// host's settings (its lobby shows them), so the host's always reach everyone, in the lobby as in the match.
+int __cdecl LuaAnarchySync(lua_State* L) {
+    // (rfa_anarchy_sync(host): the lobby says whether it's the host, mp_is_host(); the loader's own guess otherwise)
+    const bool host = rfa::game::lua_gettop(L) >= 1 ? rfa::game::lua_toboolean(L, 1) != 0 : anarchy::Host();
+    const bool client = anarchy::Online() && !host;
+    if (anarchy::g_on && anarchy::g_lan) anarchy::LanPump(host);
+    if (client) anarchy::ReadCfg();
+    else if (host) anarchy::PublishSettings();
+    rfa::game::lua_pushboolean(L, client);
+    rfa::game::lua_pushnumber(L, anarchy::g_minutes);
+    rfa::game::lua_pushnumber(L, anarchy::g_killLimit);
+    rfa::game::lua_pushnumber(L, anarchy::g_botCount);
+    rfa::game::lua_pushnumber(L, anarchy::g_weapon);
+    rfa::game::lua_pushnumber(L, anarchy::g_difficulty);
+    rfa::game::lua_pushnumber(L, anarchy::g_respawnSeconds);
+    rfa::game::lua_pushboolean(L, anarchy::g_compass);
+    return 8;
+}
+
+std::string Utf8(const wchar_t* text) {
+    if (!text) return std::string();
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1) return std::string();
+    std::string out(static_cast<size_t>(size - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, &out[0], size, nullptr, nullptr);
+    return out;
+}
+
+// rfa_anarchy_bot(i) -> bot i's (1-based) name, portrait (mp_character.xtbl's list image), score (kills less suicides),
+// kills, deaths, alive; how many bots the match has; and whether it's a bot (online, in a match, the rows are the
+// other players and then the bots). Names are there in the lobby too.
+int __cdecl LuaAnarchyBot(lua_State* L) {
+    static const char* const kPortraits[] = {"ui_mp_port_marauder2", "ui_mp_port_darius", "ui_mp_port_kara", "ui_mp_port_marauder1"};
+    const int i = rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) - 1 : 0;
+    if (i < 0 || (i >= anarchy::kMaxBots && !(anarchy::Online() && anarchy::g_active))) {
+        rfa::game::lua_pushstring(L, "");
+        rfa::game::lua_pushstring(L, "");
+        for (int n = 0; n < 3; ++n) rfa::game::lua_pushnumber(L, 0);
+        rfa::game::lua_pushboolean(L, false);
+        rfa::game::lua_pushnumber(L, anarchy::Online() && anarchy::g_active ? static_cast<int>(anarchy::OtherRows().size()) : anarchy::g_botCount);
+        rfa::game::lua_pushboolean(L, true);
+        return 8;
+    }
+    if (anarchy::Online() && anarchy::g_active) {
+        // Online, in a match: the other players, then the bots (the host's; a client's from the host's lobby data)
+        const std::vector<anarchy::Row> rows = anarchy::OtherRows();
+        const int count = static_cast<int>(rows.size());
+        const bool real = i < count;
+        rfa::game::lua_pushstring(L, real ? Utf8(rows[i].name.c_str()).c_str() : "");
+        rfa::game::lua_pushstring(L, kPortraits[i % 4]);
+        rfa::game::lua_pushnumber(L, real ? rows[i].score : 0);
+        rfa::game::lua_pushnumber(L, real ? rows[i].kills : 0);
+        rfa::game::lua_pushnumber(L, real ? rows[i].deaths : 0);
+        rfa::game::lua_pushboolean(L, real && rows[i].alive);
+        rfa::game::lua_pushnumber(L, count);
+        rfa::game::lua_pushboolean(L, !real || rows[i].bot);
+        return 8;
+    }
+    const anarchy::Bot& bot = anarchy::g_bots[i];
+    rfa::game::lua_pushstring(L, Utf8(anarchy::SlotName(i)).c_str());
+    rfa::game::lua_pushstring(L, kPortraits[i % 4]);
+    rfa::game::lua_pushnumber(L, bot.kills);
+    rfa::game::lua_pushnumber(L, bot.kills + bot.suicides);
+    rfa::game::lua_pushnumber(L, bot.deaths);
+    rfa::game::lua_pushboolean(L, bot.alive);
+    rfa::game::lua_pushnumber(L, anarchy::g_botCount);
+    rfa::game::lua_pushboolean(L, true);
+    return 8;
+}
+
+// rfa_anarchy_player_name() -> the player's name from his network record (as the lobby shows it; the results list's
+// own has a character in front, which pushed the name onto two lines), or "".
+int __cdecl LuaAnarchyPlayerName(lua_State* L) {
+    rfa::game::lua_pushstring(L, Utf8(anarchy::PlayerName(anarchy::Player()).c_str()).c_str());
+    return 1;
+}
+
+// rfa_anarchy_player_kills(name) -> a player's kills and deaths for his stats card in Anarchy: the player's own career
+// (rfa_mods.ini [Anarchy]) when the name is his (the card's may have a character in front: matched by its end), else
+// that player's in the match now or last (the scoreboard's rows), else -1, -1.
+int __cdecl LuaAnarchyPlayerKills(lua_State* L) {
+    const char* const given = rfa::game::lua_gettop(L) >= 1 ? rfa::game::lua_tolstring(L, 1, nullptr) : nullptr;
+    const std::wstring name = given ? anarchy::Wide(given) : std::wstring();
+    auto same = [&](const std::wstring& other) {
+        return !other.empty() && name.size() >= other.size() && name.compare(name.size() - other.size(), other.size(), other) == 0;
+    };
+    int kills = -1, deaths = -1;
+    if (same(anarchy::PlayerName(anarchy::Player()))) {
+        kills = anarchy::CareerValue(L"Kills"), deaths = anarchy::CareerValue(L"Deaths");
+    } else {
+        for (const anarchy::Row& row : anarchy::OtherRows())
+            if (!row.bot && same(row.name)) { kills = row.score, deaths = row.deaths; break; }
+    }
+    rfa::game::lua_pushnumber(L, kills);
+    rfa::game::lua_pushnumber(L, deaths);
+    return 2;
+}
+
+// rfa_anarchy_last_match(name, bot) -> that player's (bot true: that bot's) kills and deaths in the last Anarchy match
+// (the lobby's slots show them), else -1, -1. Names are compared by their letters and digits alone, any case (the
+// lobby's carry bytes of the game's own in them, seen 2026-12-23: "\x80\xaaNot \xaaPark\ner" for "Not Parker"), exactly,
+// else when either ends with the other (either can carry more in front, a character's name say). A player's name with
+// no match is logged, once each.
+std::set<std::wstring> g_lastMatchMissed;
+int __cdecl LuaAnarchyLastMatch(lua_State* L) {
+    const int args = rfa::game::lua_gettop(L);
+    const char* const given = args >= 1 ? rfa::game::lua_tolstring(L, 1, nullptr) : nullptr;
+    const bool bot = args >= 2 && rfa::game::lua_toboolean(L, 2) != 0;
+    std::wstring name = given ? anarchy::Wide(given) : std::wstring();
+    int kills = -1, deaths = -1;
+    if (anarchy::g_on && !name.empty() && !anarchy::g_lastMatch.empty()) {
+        auto lower = [](const std::wstring& s) { return anarchy::NameKey(s); };
+        auto ends = [](const std::wstring& s, const std::wstring& end) {
+            return !end.empty() && s.size() >= end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0;
+        };
+        const std::wstring want = lower(name);
+        const anarchy::Row* found = nullptr;
+        for (const anarchy::Row& row : anarchy::g_lastMatch)
+            if (!want.empty() && row.bot == bot && lower(row.name) == want) { found = &row; break; }
+        if (!found)
+            for (const anarchy::Row& row : anarchy::g_lastMatch) {
+                const std::wstring have = lower(row.name);
+                if (row.bot == bot && (ends(want, have) || ends(have, want))) { found = &row; break; }
+            }
+        if (!found && !bot && !want.empty() && want == lower(anarchy::Wide(anarchy::HostName())))  // (the lobby has the player as his Steam name)
+            for (const anarchy::Row& row : anarchy::g_lastMatch)
+                if (row.me) { found = &row; break; }
+        if (found) kills = found->score, deaths = found->deaths;
+        else if (!bot && g_lastMatchMissed.insert(name).second)
+            rfa::Log("Anarchy: the lobby's \"%s\" wasn't in the last match's scores", given);
+    }
+    rfa::game::lua_pushnumber(L, kills);
+    rfa::game::lua_pushnumber(L, deaths);
+    return 2;
+}
+
+// rfa_anarchy_progress() -> the player's Anarchy level, XP into it, XP it needs, salvage (Anarchy's balance), how long
+// ago a level was gained in the match (ms; -1 none or over 10 s ago), that level, the XP this match has given, and the
+// XP in all. rfa_anarchy_xp_level(xp) -> the level, XP into it and XP it needs, at that much XP (the results' bar,
+// filling from the match's start to now).
+int __cdecl LuaAnarchyProgress(lua_State* L) {
+    int into = 0, need = 0;
+    const int xp = anarchy::CareerValue(L"XP");
+    const int level = anarchy::LevelOf(xp, &into, &need);
+    const DWORD age = anarchy::g_levelUpAt ? GetTickCount() - anarchy::g_levelUpAt : 0;
+    const bool recent = anarchy::g_on && anarchy::g_levelUpAt && age < 10000;
+    rfa::game::lua_pushnumber(L, level);
+    rfa::game::lua_pushnumber(L, into);
+    rfa::game::lua_pushnumber(L, need);
+    rfa::game::lua_pushnumber(L, anarchy::CareerValue(L"Salvage"));
+    rfa::game::lua_pushnumber(L, recent ? static_cast<double>(age) : -1);
+    rfa::game::lua_pushnumber(L, anarchy::g_levelUpTo);
+    rfa::game::lua_pushnumber(L, anarchy::g_matchXp);
+    rfa::game::lua_pushnumber(L, xp);
+    return 8;
+}
+// rfa_anarchy_bot_level(bot) -> a bot's (1-based slot) made-up level, XP into it and XP it needs: random, drawn once a
+// run of the game for each slot (levels 1 to 50, the low ones likelier), so a bot keeps its level all session.
+int __cdecl LuaAnarchyBotLevel(lua_State* L) {
+    static int levels[anarchy::kMaxBots] = {}, into[anarchy::kMaxBots] = {};
+    static DWORD seed = 0;
+    if (!seed) {
+        seed = GetTickCount() | 1;
+        auto next = [&]() { seed = seed * 1103515245u + 12345u; return (seed >> 16) & 0x7FFF; };
+        for (int i = 0; i < anarchy::kMaxBots; ++i) {
+            const int a = static_cast<int>(next() % 50), b = static_cast<int>(next() % 50);
+            levels[i] = 1 + std::min(a, b);  // (the lower of two: the low levels likelier)
+            into[i] = static_cast<int>(next() % 1000);  // (thousandths of the way to the next)
+        }
+    }
+    const int slot = rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) - 1 : -1;
+    const int i = slot >= 0 && slot < anarchy::kMaxBots ? slot : 0;
+    const int need = anarchy::XpForLevel(levels[i]);
+    rfa::game::lua_pushnumber(L, levels[i]);
+    rfa::game::lua_pushnumber(L, need * into[i] / 1000);
+    rfa::game::lua_pushnumber(L, need);
+    return 3;
+}
+
+// Camos. rfa_anarchy_camo(i) -> camo i's name (1..count; 0 NONE), price, owned, equipped, the count, and whether the
+// game has to be started again (no longer: always false).
+// rfa_anarchy_camo_buy(i) -> "bought" (the salvage taken; it's equipped), "owned" or "short" (too little salvage).
+// For testing, [Anarchy] FreePurchases=1 makes every purchase free.
+// rfa_anarchy_camo_equip(i) -> whether it's equipped now (0 none; else only an owned one).
+int __cdecl LuaAnarchyCamo(lua_State* L) {
+    const int i = rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) : 0;
+    const int camo = i - 1;
+    const bool valid = camo >= 0 && camo < anarchy::kCamoCount;
+    rfa::game::lua_pushstring(L, valid ? anarchy::kCamos[camo].label : "NONE");
+    rfa::game::lua_pushnumber(L, valid ? anarchy::kCamos[camo].price : 0);
+    rfa::game::lua_pushboolean(L, !valid || anarchy::CamoOwned(camo));
+    rfa::game::lua_pushboolean(L, anarchy::CamoEquipped() == (valid ? camo : -1));
+    rfa::game::lua_pushnumber(L, anarchy::kCamoCount);
+    rfa::game::lua_pushboolean(L, false);  // (no restart: camos are applied in the match, camos::Step)
+    return 6;
+}
+int __cdecl LuaAnarchyCamoBuy(lua_State* L) {
+    const int camo = (rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) : 0) - 1;
+    const char* result = "short";
+    if (camo >= 0 && camo < anarchy::kCamoCount) {
+        if (anarchy::CamoOwned(camo)) {
+            result = "owned";
+        } else {
+            const int balance = anarchy::CareerValue(L"Salvage");
+            // (testing: [Anarchy] FreePurchases=1 in rfa_mods.ini makes every camo free; the salvage isn't touched)
+            const bool freeBuy = anarchy::CareerValue(L"FreePurchases") != 0;
+            const int price = freeBuy ? 0 : anarchy::kCamos[camo].price;
+            if (balance >= price) {
+                std::string owned = anarchy::IniString(L"Camos");
+                owned += (owned.empty() ? "" : ",") + std::string(anarchy::kCamos[camo].key);
+                WritePrivateProfileStringW(L"Anarchy", L"Salvage", std::to_wstring(balance - price).c_str(), rfa::IniPath().c_str());
+                WritePrivateProfileStringW(L"Anarchy", L"Camos", anarchy::Wide(owned).c_str(), rfa::IniPath().c_str());
+                rfa::Log("Anarchy: bought the %s camo for %d salvage (%d left)%s", anarchy::kCamos[camo].key, price, balance - price,
+                         freeBuy ? " (FreePurchases is on)" : "");
+                anarchy::EquipCamo(camo);
+                result = "bought";
+            }
+        }
+    }
+    rfa::game::lua_pushstring(L, result);
+    return 1;
+}
+int __cdecl LuaAnarchyCamoEquip(lua_State* L) {
+    const int camo = (rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) : 0) - 1;
+    const bool ok = camo < 0 || anarchy::CamoOwned(camo);
+    if (ok) anarchy::EquipCamo(camo >= 0 && camo < anarchy::kCamoCount ? camo : -1);
+    rfa::game::lua_pushboolean(L, ok);
+    return 1;
+}
+
+// rfa_anarchy_kill_xp() -> the XP the latest kill(s) gave and how long ago (ms); 0, -1 when there's been none.
+int __cdecl LuaAnarchyKillXp(lua_State* L) {
+    const bool any = anarchy::g_on && anarchy::g_killXpAt;
+    rfa::game::lua_pushnumber(L, any ? anarchy::g_killXp : 0);
+    rfa::game::lua_pushnumber(L, any ? static_cast<double>(GetTickCount() - anarchy::g_killXpAt) : -1);
+    return 2;
+}
+int __cdecl LuaAnarchyXpLevel(lua_State* L) {
+    const int xp = rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) : 0;
+    int into = 0, need = 0;
+    const int level = anarchy::LevelOf(xp, &into, &need);
+    rfa::game::lua_pushnumber(L, level);
+    rfa::game::lua_pushnumber(L, into);
+    rfa::game::lua_pushnumber(L, need);
+    return 3;
+}
+
+// rfa_anarchy_is_me(name) -> whether a lobby slot's name is the player's: his name in the game (the last match's,
+// kept as [Anarchy] Name), his Steam name, or, offline, any player's (offline there's only him).
+int __cdecl LuaAnarchyIsMe(lua_State* L) {
+    const char* const given = rfa::game::lua_gettop(L) >= 1 ? rfa::game::lua_tolstring(L, 1, nullptr) : nullptr;
+    const std::wstring key = given ? anarchy::NameKey(anarchy::Wide(given)) : std::wstring();
+    bool me = false;
+    if (anarchy::g_on && !key.empty()) {
+        wchar_t saved[64] = {};
+        GetPrivateProfileStringW(L"Anarchy", L"Name", L"", saved, 64, rfa::IniPath().c_str());
+        const std::wstring names[] = {saved, anarchy::Wide(anarchy::HostName()), anarchy::PlayerName(anarchy::Player())};
+        for (const std::wstring& name : names) {
+            const std::wstring other = anarchy::NameKey(name);
+            if (!other.empty() && (other == key || (key.size() > other.size() && key.compare(key.size() - other.size(), other.size(), other) == 0)))
+                me = true;
+        }
+        if (!anarchy::Online()) me = true;
+    }
+    rfa::game::lua_pushboolean(L, me);
+    return 1;
+}
+
+// rfa_anarchy_pickup() -> the latest pickup message (ammo, weapons and the like: Anarchy's kill feed has only kills)
+// and how long ago it came (ms); "", -1 when there's none.
+int __cdecl LuaAnarchyPickup(lua_State* L) {
+    const bool any = anarchy::g_on && !anarchy::g_pickup.empty() && anarchy::g_pickupAt;
+    rfa::game::lua_pushstring(L, any ? Utf8(anarchy::g_pickup.c_str()).c_str() : "");
+    rfa::game::lua_pushnumber(L, any ? static_cast<double>(GetTickCount() - anarchy::g_pickupAt) : -1);
+    return 2;
+}
+
+// rfa_anarchy_compass() -> whether the HUD's compass shows in Anarchy (MATCH OPTIONS; online, the host's).
+int __cdecl LuaAnarchyCompass(lua_State* L) {
+    rfa::game::lua_pushboolean(L, !anarchy::g_on || anarchy::g_compass);
+    return 1;
+}
+
+// rfa_anarchy_respawn() -> seconds until the player respawns (-1 when not waiting), and who killed him last.
+int __cdecl LuaAnarchyRespawn(lua_State* L) {
+    rfa::game::lua_pushnumber(L, anarchy::g_on ? anarchy::RespawnSecondsLeft() : -1);
+    rfa::game::lua_pushstring(L, Utf8(anarchy::g_lastKiller.c_str()).c_str());
+    return 2;
+}
+
+// rfa_anarchy_scoreboard() -> true while the results screen is up as the match's scoreboard (Tab / Back held), the
+// player's suicides, and the first row it shows (scrolled with up / down).
+int __cdecl LuaAnarchyScoreboard(lua_State* L) {
+    rfa::game::lua_pushboolean(L, anarchy::g_on && anarchy::g_board);
+    rfa::game::lua_pushnumber(L, anarchy::g_suicides);
+    rfa::game::lua_pushnumber(L, anarchy::g_boardScroll);
+    return 3;
+}
+
+// rfa_anarchy_hud() -> playing (a match on), kills, kill limit, seconds left (-1 none), deaths, the bots' kills, over,
+// the time limit in minutes (0 none)
+int __cdecl LuaAnarchyHud(lua_State* L) {
+    const bool playing = anarchy::g_on && anarchy::g_active;
+    rfa::game::lua_pushboolean(L, playing);
+    rfa::game::lua_pushnumber(L, anarchy::g_kills);
+    rfa::game::lua_pushnumber(L, anarchy::g_killLimit);
+    rfa::game::lua_pushnumber(L, playing ? anarchy::SecondsLeft() : -1);
+    rfa::game::lua_pushnumber(L, anarchy::g_deaths);
+    rfa::game::lua_pushnumber(L, anarchy::g_botKills);
+    rfa::game::lua_pushboolean(L, anarchy::g_ended);
+    rfa::game::lua_pushnumber(L, anarchy::g_minutes);
+    return 8;
+}
+
+
+// rfa_lobbies_refresh(): asks Steam for the open Anarchy lobbies (the list fills in a moment later).
+int __cdecl LuaLobbiesRefresh(lua_State* L) {
+    anarchy::RefreshLobbies();
+    return 0;
+}
+
+// rfa_lobby(i) -> whether lobby i (1-based) of the list is there, and its label (the host's name, players/limit).
+int __cdecl LuaLobby(lua_State* L) {
+    const int i = rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) - 1 : -1;
+    DWORD low = 0, high = 0;
+    if (i < 0 || i >= 50 || !anarchy::LobbyAt(i, low, high)) {
+        rfa::game::lua_pushboolean(L, false);
+        rfa::game::lua_pushstring(L, "");
+        return 2;
+    }
+    rfa::game::lua_pushboolean(L, true);
+    rfa::game::lua_pushstring(L, anarchy::LobbyLabel(low, high).c_str());
+    return 2;
+}
+
+// rfa_lobby_join(i) -> true if lobby i (1-based) of the list is being joined (as an accepted invite is).
+int __cdecl LuaLobbyJoin(lua_State* L) {
+    const int i = rfa::game::lua_gettop(L) >= 1 ? static_cast<int>(rfa::game::lua_tonumber(L, 1)) - 1 : -1;
+    rfa::game::lua_pushboolean(L, anarchy::JoinListedLobby(i));
+    return 1;
+}
 
 void InstallInfestationSpecials() {
     const BYTE expected[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x8B, 0x45, 0x08, 0xA3, 0xB8, 0x84, 0x6A, 0x02};
@@ -3318,6 +6342,7 @@ void InstallCustomMissions() {
     InstallInfestationSpecials();
     infestation_extermination::Install();
     infestation_enemies::Install();
+    anarchy::Install();
     InstallNoPlayerGuard();
     InstallPlayerNotes();
     BYTE steam[5];  // mov edx,[eax+18h] / call edx  ->  call PackInstalled
@@ -4082,6 +7107,15 @@ int __cdecl LuaConsoleCommand(lua_State* L) {
     return 1;
 }
 
+// Lua: rfa_anarchy_build_ruin_maps() -> true if the editor was started to make Anarchy's Ruin maps (--anarchy-ruin-maps:
+// each Ruin map an Infestation level of its own, anarchy_<map>, with respawn points spread over it)
+int __cdecl LuaAnarchyBuildRuinMaps(lua_State* L) {
+    const bool started = StartEditor(L"--anarchy-ruin-maps", true, nullptr);
+    rfa::Log(started ? "Anarchy: the editor started to make the Ruin maps" : "Anarchy: the editor couldn't be started to make the Ruin maps");
+    rfa::game::lua_pushboolean(L, started);
+    return 1;
+}
+
 // Lua: rfa_open_guerrilla_builder() -> true if editor\GuerrillaBuilder.exe was started
 int __cdecl LuaOpenGuerrillaBuilder(lua_State* L) {
     const bool started = StartTool(L"GuerrillaBuilder.exe", L"", true, nullptr);
@@ -4403,6 +7437,7 @@ void __cdecl RegisterLuaFunctions(lua_State* L) {
     lua_register(L, "rfa_delete_custom_level_done", LuaDeleteCustomLevelDone);
     lua_register(L, "rfa_guerrilla_world_built", LuaGuerrillaWorldBuilt);
     lua_register(L, "rfa_open_guerrilla_builder", LuaOpenGuerrillaBuilder);
+    lua_register(L, "rfa_anarchy_build_ruin_maps", LuaAnarchyBuildRuinMaps);
     lua_register(L, "rfa_console_command", LuaConsoleCommand);
     lua_register(L, "rfa_custom_missions_start", LuaCustomMissionsStart);
     lua_register(L, "rfa_custom_missions_active", LuaCustomMissionsActive);
@@ -4435,6 +7470,29 @@ void __cdecl RegisterLuaFunctions(lua_State* L) {
     lua_register(L, "rfa_extermination_reset", LuaExterminationReset);
     lua_register(L, "rfa_extermination_wave_count", LuaExterminationWaveCount);
     lua_register(L, "rfa_infestation_enemy_set", LuaInfestationEnemySet);
+    lua_register(L, "rfa_anarchy", LuaAnarchy);
+    lua_register(L, "rfa_anarchy_settings", LuaAnarchySettings);
+    lua_register(L, "rfa_anarchy_hud", LuaAnarchyHud);
+    lua_register(L, "rfa_anarchy_bot", LuaAnarchyBot);
+    lua_register(L, "rfa_anarchy_scoreboard", LuaAnarchyScoreboard);
+    lua_register(L, "rfa_anarchy_respawn", LuaAnarchyRespawn);
+    lua_register(L, "rfa_anarchy_compass", LuaAnarchyCompass);
+    lua_register(L, "rfa_anarchy_player_name", LuaAnarchyPlayerName);
+    lua_register(L, "rfa_anarchy_pickup", LuaAnarchyPickup);
+    lua_register(L, "rfa_anarchy_sync", LuaAnarchySync);
+    lua_register(L, "rfa_anarchy_player_kills", LuaAnarchyPlayerKills);
+    lua_register(L, "rfa_anarchy_last_match", LuaAnarchyLastMatch);
+    lua_register(L, "rfa_anarchy_progress", LuaAnarchyProgress);
+    lua_register(L, "rfa_anarchy_xp_level", LuaAnarchyXpLevel);
+    lua_register(L, "rfa_anarchy_kill_xp", LuaAnarchyKillXp);
+    lua_register(L, "rfa_anarchy_bot_level", LuaAnarchyBotLevel);
+    lua_register(L, "rfa_anarchy_camo", LuaAnarchyCamo);
+    lua_register(L, "rfa_anarchy_camo_buy", LuaAnarchyCamoBuy);
+    lua_register(L, "rfa_anarchy_camo_equip", LuaAnarchyCamoEquip);
+    lua_register(L, "rfa_anarchy_is_me", LuaAnarchyIsMe);
+    lua_register(L, "rfa_lobbies_refresh", LuaLobbiesRefresh);
+    lua_register(L, "rfa_lobby", LuaLobby);
+    lua_register(L, "rfa_lobby_join", LuaLobbyJoin);
     rfa::Log("Added rfa_get_setting, rfa_set_setting, rfa_log and the level editor's functions to the game's menu Lua");
     WatchLuaErrors();
     rfa::Log("Lua script errors go to this log (\"Lua error: ...\")");

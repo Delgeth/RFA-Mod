@@ -34,6 +34,13 @@ local LEVEL_EDITOR_ID			= 11 -- [RFA]
 local CAMPAIGN_ID				= 12 -- [RFA] Red Faction: Armageddon
 local GUERRILLA_ID				= 13 -- [RFA] Red Faction: Guerrilla
 local CUSTOM_MISSIONS_ID		= 14 -- [RFA] missions made with RFA-Mod, on levels made with the editor
+local ANARCHY_MP_ID			= 15 -- [RFA] Multiplayer (RFG's modes in Armageddon: Anarchy)
+
+-- Multiplayer sub-menu -- [RFA]
+local ANARCHY_OFFLINE_ID		= 701 -- [RFA] Anarchy, offline against bots
+local ANARCHY_RUIN_MAPS_ID		= 702 -- [RFA] the editor makes Anarchy's Ruin maps
+local ANARCHY_ONLINE_ID		= 703 -- [RFA] Anarchy online, through Steam (Armageddon's own online lobby)
+local ANARCHY_LAN_ID			= 704 -- [RFA] Anarchy on a LAN (Armageddon's own System Link lobby)
 
 -- Red Faction: Guerrilla sub-menu -- [RFA]
 local GUERRILLA_WORLD_ID		= 601 -- [RFA]
@@ -77,6 +84,7 @@ local EXTRAS_TIER				= 5
 local LEVEL_EDITOR_TIER			= 6 -- [RFA]
 local CAMPAIGN_TIER				= 7 -- [RFA] Red Faction: Armageddon
 local GUERRILLA_TIER			= 8 -- [RFA] Red Faction: Guerrilla
+local ANARCHY_TIER				= 9 -- [RFA] Multiplayer (Anarchy)
 
 -- Demo Mode
 local DEMO_MODE = false
@@ -133,7 +141,15 @@ local MENU_DATA = {
 
 	ARMAGEDDON_MODES = { -- [RFA] Armageddon's modes, under Red Faction: Armageddon (they were at the top)
 		{label = "MENU_INFESTATION",	id = MULTIPLAYER_ID},
+		{label = "MULTIPLAYER",			id = ANARCHY_MP_ID}, -- [RFA] Anarchy, in its own lobby
 		{label = "MENU_RUIN_MODE",		id = WRECKING_CREW_ID},
+	}, -- [RFA]
+
+	ANARCHY_SUB_MENU = { -- [RFA]
+		{label = "ANARCHY (ONLINE)",		id = ANARCHY_ONLINE_ID}, -- [RFA]
+		{label = "ANARCHY (LAN)",			id = ANARCHY_LAN_ID}, -- [RFA]
+		{label = "ANARCHY (OFFLINE, BOTS)",	id = ANARCHY_OFFLINE_ID}, -- [RFA]
+		{label = "BUILD RUIN MAPS",			id = ANARCHY_RUIN_MAPS_ID}, -- [RFA]
 	}, -- [RFA]
 
 	GUERRILLA_SUB_MENU = { -- [RFA]
@@ -478,6 +494,7 @@ function ui_main_menu_update_top_menu_and_draw(saved_id, rfa_opening) -- [RFA] r
 	local rfa_tier_entry = {[CAMPAIGN_TIER] = CAMPAIGN_ID, [GUERRILLA_TIER] = GUERRILLA_ID, [LEVEL_EDITOR_TIER] = LEVEL_EDITOR_ID} -- [RFA]
 	local rfa_entry = rfa_tier_entry[Global_last_main_menu_tier] -- [RFA]
 	if Global_last_main_menu_tier == MULTIPLAYER_TIER and Rfa_mm.group then rfa_entry = CAMPAIGN_ID end -- [RFA]
+	if Global_last_main_menu_tier == ANARCHY_TIER then rfa_entry = Rfa_mm.group and CAMPAIGN_ID or ANARCHY_MP_ID end -- [RFA]
 	local rfa_entry_there = (rfa_entry == nil) -- [RFA]
 	for i, option in ipairs(Top_menu_data) do -- [RFA]
 		if option.id == rfa_entry then rfa_entry_there = true end -- [RFA]
@@ -665,6 +682,8 @@ function ui_main_menu_set_screen_hint(new_tier)
 		current_id = CAMPAIGN_ID -- [RFA]
 	elseif new_tier == GUERRILLA_TIER then -- [RFA]
 		current_id = GUERRILLA_ID -- [RFA]
+	elseif new_tier == ANARCHY_TIER then -- [RFA]
+		current_id = ANARCHY_MP_ID -- [RFA]
 	end
 	
 	-- Now for the huge-ass if/thens for each ID...
@@ -673,6 +692,9 @@ function ui_main_menu_set_screen_hint(new_tier)
 
 	elseif current_id == WRECKING_CREW_ID then
 		Hint_bar:set_value("MENU_DESC_RUIN")
+
+	elseif current_id == ANARCHY_MP_ID then -- [RFA]
+		Hint_bar:set_value("Red Faction: Guerrilla's Anarchy: everyone for themselves. Online through Steam, on a LAN, or offline against bots") -- [RFA]
 
 	elseif current_id == OPTIONS_ID then
 		Hint_bar:set_value("MENU_DESC_OPTIONS")
@@ -750,6 +772,21 @@ function ui_main_menu_button_a(event, acceleration)
 	if current_id == MULTIPLAYER_ID then
 		ui_main_menu_change_tier(MULTIPLAYER_TIER, 1)
 
+	elseif current_id == ANARCHY_MP_ID then -- [RFA]
+		ui_main_menu_change_tier(ANARCHY_TIER, 1) -- [RFA]
+
+	elseif current_id == ANARCHY_ONLINE_ID then -- [RFA] the online lobby, as Anarchy's: only RFA-Mod's Anarchy lobbies are found
+		if rfa_anarchy ~= nil then rfa_anarchy(1) end -- [RFA]
+		rf4_main_menu_start_live() -- [RFA]
+
+	elseif current_id == ANARCHY_LAN_ID then -- [RFA] the System Link lobby, as Anarchy's (host a game, or find one on the LAN)
+		if rfa_anarchy ~= nil then rfa_anarchy(0) rfa_anarchy(1, 1) end -- [RFA] (1, 1: Anarchy on a LAN)
+		rf4_main_menu_start_syslink() -- [RFA]
+
+	elseif current_id == ANARCHY_OFFLINE_ID then -- [RFA] the offline lobby, as Anarchy's (the loader's rfa_anarchy)
+		if rfa_anarchy ~= nil then rfa_anarchy(0) rfa_anarchy(1) end -- [RFA] (off first: no online lobby is kept)
+		rf4_main_menu_start_offline() -- [RFA]
+
 	elseif current_id == WRECKING_CREW_ID then
 		rf4_main_menu_start_wrecking_crew()
 
@@ -770,6 +807,13 @@ function ui_main_menu_button_a(event, acceleration)
 
 	elseif current_id == GUERRILLA_BUILD_ID then -- [RFA]
 		ui_main_menu_rfa_guerrilla_build() -- [RFA]
+
+	elseif current_id == ANARCHY_RUIN_MAPS_ID then -- [RFA] Anarchy's Ruin maps, made by the editor
+		if rfa_anarchy_build_ruin_maps ~= nil and rfa_anarchy_build_ruin_maps() then -- [RFA]
+			ui_main_menu_rfa_message("The editor is making Anarchy's Ruin maps in its own window (a minute or two, once it has read the game's files). Restart the game once its log says they're made.") -- [RFA]
+		else -- [RFA]
+			ui_main_menu_rfa_message("The editor couldn't be started: editor\\RfaEditor.exe wasn't found next to the mod. logs\\rfa_mods.log says more.") -- [RFA]
+		end -- [RFA]
 
 	elseif current_id == CUSTOM_MISSIONS_ID then -- [RFA]
 		ui_main_menu_rfa_custom_missions() -- [RFA]
@@ -826,14 +870,17 @@ function ui_main_menu_button_a(event, acceleration)
 
 	elseif current_id == MULTI_ONLINE_ID then
 		-- Don't animate out, just push to live
+		if rfa_anarchy ~= nil then rfa_anarchy(0) end -- [RFA] Infestation, not Anarchy
 		rf4_main_menu_start_live()
 
 	elseif current_id == MULTI_SYSLINK_ID then
 		-- Don't animate out, just push to syslink
+		if rfa_anarchy ~= nil then rfa_anarchy(0) end -- [RFA] Infestation, not Anarchy
 		rf4_main_menu_start_syslink()
 
 	elseif current_id == MULTI_OFFLINE_ID then
 		-- Don't animate out, just push to offline MP
+		if rfa_anarchy ~= nil then rfa_anarchy(0) end -- [RFA] Infestation, not Anarchy
 		rf4_main_menu_start_offline()
 
 	elseif current_id == OPTIONS_CONTROLS_ID then
@@ -876,6 +923,10 @@ function ui_main_menu_button_b(event, acceleration)
 		if Global_last_main_menu_tier == MULTIPLAYER_TIER and Rfa_mm.group then -- [RFA] Infestation's sub-menu: back to Armageddon's
 			local armageddon = ui_main_menu_construct_campaign_sub_menu() -- [RFA]
 			ui_main_menu_change_tier(CAMPAIGN_TIER, ui_main_menu_get_option_from_data(armageddon, MULTIPLAYER_ID)) -- [RFA]
+			play_ui_sound( "INT_BACK" ) -- [RFA]
+		elseif Global_last_main_menu_tier == ANARCHY_TIER and Rfa_mm.group then -- [RFA] Multiplayer's sub-menu: back to Armageddon's
+			local armageddon = ui_main_menu_construct_campaign_sub_menu() -- [RFA]
+			ui_main_menu_change_tier(CAMPAIGN_TIER, ui_main_menu_get_option_from_data(armageddon, ANARCHY_MP_ID)) -- [RFA]
 			play_ui_sound( "INT_BACK" ) -- [RFA]
 		elseif Global_last_main_menu_tier ~= MAIN_MENU_TIER then -- [RFA] (elseif)
 			ui_main_menu_change_tier(MAIN_MENU_TIER, 1)
@@ -1238,6 +1289,9 @@ function ui_main_menu_change_tier(new_tier, current_option, init_set)
 		elseif Global_last_main_menu_tier == GUERRILLA_TIER then -- [RFA]
 			current_option = ui_main_menu_get_option_from_data(Top_menu_data, GUERRILLA_ID) -- [RFA]
 			sub_data = MENU_DATA.GUERRILLA_SUB_MENU -- [RFA]
+		elseif Global_last_main_menu_tier == ANARCHY_TIER then -- [RFA]
+			current_option = ui_main_menu_get_option_from_data(Top_menu_data, Rfa_mm.group and CAMPAIGN_ID or ANARCHY_MP_ID) -- [RFA]
+			sub_data = MENU_DATA.ANARCHY_SUB_MENU -- [RFA]
 		elseif Global_last_main_menu_tier == DLC_TIER then
 			if dlc_sub_menu_is_valid() then
 				current_option = ui_main_menu_get_option_from_data(Top_menu_data, DLC_ID)
@@ -1295,6 +1349,8 @@ function ui_main_menu_change_tier(new_tier, current_option, init_set)
 			sub_data = ui_main_menu_construct_campaign_sub_menu() -- [RFA]
 		elseif new_tier == GUERRILLA_TIER then -- [RFA]
 			sub_data = MENU_DATA.GUERRILLA_SUB_MENU -- [RFA]
+		elseif new_tier == ANARCHY_TIER then -- [RFA]
+			sub_data = MENU_DATA.ANARCHY_SUB_MENU -- [RFA]
 		elseif new_tier == EXTRAS_TIER then
 			if is_signed_into_profile() then
 				sub_data = MENU_DATA.EXTRAS_SUB_MENU

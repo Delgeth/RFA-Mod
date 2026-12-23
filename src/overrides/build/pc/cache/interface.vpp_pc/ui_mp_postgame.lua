@@ -25,13 +25,31 @@ local Failed_wave = false
 local Extermination = false
 local Extermination_won = false
 
+-- RFA-Mod: Anarchy (the loader's rfa_anarchy_hud): the match is over once; the status line shows its kills. The list is
+-- the player and every bot, best score first (ui_mp_postgame_rfa_board). Held Tab / Back in the match brings this screen
+-- up as the scoreboard (rfa_anarchy_scoreboard): no buttons, no input, kept up to date.
+local Anarchy = false
+local Scoreboard = false
+local Rfa_player = nil
+local Rfa_board_thread = INVALID_THREAD_HANDLE
+local Rfa_xp_thread = INVALID_THREAD_HANDLE
+local Rfa_xp_lines = {}
+local Rfa_level = nil	-- (the player's Anarchy level, for his row: as the results' XP bar shows it)
+Rfa_xp_phase = false	-- (the results' first part: the match's XP alone, the rows hidden)
+RFA_LOBBY_SECONDS = 10
+local INVALID_PLAYER_HANDLE = UINT_MAX
+
 local function ui_mp_postgame_match_over()
-	return Extermination_won or rf4_mp_lobby_get_infestation_current_wave() >= 30
+	return Anarchy or Extermination_won or rf4_mp_lobby_get_infestation_current_wave() >= 30
 end
 
 function ui_mp_postgame_init()
 	Extermination = rfa_is_extermination_level ~= nil and rfa_is_extermination_level() == true
 	Extermination_won = Extermination and rfa_extermination_won ~= nil and rfa_extermination_won() == true
+	Anarchy = rfa_anarchy ~= nil and rfa_anarchy() == 1
+	Scoreboard = Anarchy and rfa_anarchy_scoreboard ~= nil and rfa_anarchy_scoreboard() == true
+	Rfa_player = nil
+	Rfa_xp_phase = Anarchy and not Scoreboard and rfa_anarchy_progress ~= nil and rfa_anarchy_xp_level ~= nil	-- RFA-Mod: the XP first
 	if is_pc() then
 		-- let's update input mode for this screen since
 		-- it's probably been a while
@@ -71,7 +89,9 @@ function ui_mp_postgame_init()
 		Input_tracker:add_input("next_wave",	"ui_mp_postgame_button_start", 40)
 	end
 
-	Input_tracker:subscribe(true)
+	if not Scoreboard then
+		Input_tracker:subscribe(true)
+	end
 
 	-- Retrieve the postgame info we need
 	vint_dataresponder_request("postgame_info_responder", "ui_mp_postgame_populate_info")
@@ -93,8 +113,19 @@ function ui_mp_postgame_init()
 		start_btn_grp:set_anchor(b_btn_text_w + b_btn_text_x + 25, 0)
 	end
 	
+	if Anarchy then
+		ui_mp_postgame_rfa_board()	-- RFA-Mod: the bots too (and the player even if the game sent none)
+	end
+	if Scoreboard then
+		Optional_buttons:set_visible(false)
+		Button_tips_line:set_visible(false)
+		Rfa_board_thread = thread_new("ui_mp_postgame_rfa_board_thread")
+	elseif Anarchy and rfa_anarchy_progress ~= nil and rfa_anarchy_xp_level ~= nil then
+		Rfa_xp_thread = thread_new("ui_mp_postgame_rfa_xp_thread")	-- RFA-Mod: the match's XP, then the rows, then back to the lobby
+	end
+
 	-- Add in mouse input tracking for the PC and initialize screen for PC
-	if is_pc() then
+	if is_pc() and not Scoreboard then
 		Mouse_input_tracker = Vdo_input_tracker:new()
 		
 		if Show_optional_buttons then
@@ -155,7 +186,7 @@ function ui_mp_postgame_init()
 	vint_dataitem_add_subscription("postgame_restore_item", "update", "ui_mp_postgame_restore_status")
 	
 	vint_dataitem_add_subscription("mp_postgame_streamed_images_update", "update", "ui_mp_postgame_update_streamed_image")
-	ui_mp_postgame_move_highlight(1)
+	ui_mp_postgame_move_highlight(Anarchy and Selected_player or 1)
 	
 	-- animations
 	local start_anim = Vdo_anim_object:new("start_anim")
@@ -166,6 +197,17 @@ function ui_mp_postgame_init()
 end
 
 function ui_mp_postgame_cleanup()
+	thread_kill(Rfa_board_thread)
+	Rfa_board_thread = INVALID_THREAD_HANDLE
+	thread_kill(Rfa_xp_thread)
+	Rfa_xp_thread = INVALID_THREAD_HANDLE
+	for i, line in pairs(Rfa_xp_lines) do
+		line:object_destroy()
+	end
+	Rfa_xp_lines = {}
+	Rfa_level = nil
+	Rfa_xp_phase = false
+	ui_mp_postgame_rfa_scroll_reset()
 	Input_tracker:subscribe(false)
 	
 	if Mouse_input_tracker ~= nil then
@@ -190,6 +232,10 @@ function ui_mp_postgame_populate_info(map, status, newly_unlocked_tier, new_leve
 	if Extermination and rfa_extermination_hives_destroyed ~= nil and rfa_extermination_hive_target ~= nil then
 		-- RFA-Mod: Extermination's count, the match's hives destroyed of all
 		mission_status_text:set_text("HIVES DESTROYED  " .. rfa_extermination_hives_destroyed() .. " / " .. rfa_extermination_hive_target())
+	end
+	if Anarchy and rfa_anarchy_hud ~= nil then
+		-- RFA-Mod: Anarchy's result: the player's kills of the limit, deaths, and the bots' kills
+		mission_status_text:set_text(ui_mp_postgame_rfa_status())
 	end
 	
 	Failed_wave = failed_wave
@@ -296,6 +342,15 @@ function ui_mp_postgame_populate_info(map, status, newly_unlocked_tier, new_leve
 		upgrade_text:set_visible(false)
 	end
 	
+	if Scoreboard then
+		Optional_buttons:set_visible(false)
+		Button_tips_line:set_visible(false)
+	end
+	if Anarchy then
+		unlock_group:set_visible(false)
+		return
+	end
+
 	if rf4_mp_lobby_get_infestation_current_wave() >= 30 and Failed_wave == false then
 		local wave_30_anim = Vdo_anim_object:new("wave_30_anim")
 		local wave_30_group = Vdo_base_object:new("wave_30_group")
@@ -329,6 +384,12 @@ function ui_mp_postgame_set_ready( di_h, event_type )
 end
 
 function ui_mp_postgame_populate_player_list(player_multi_handle, player_name, portrait, is_connected, salvage, kills, rescues, disables, is_dead, is_host)
+	if Anarchy then
+		-- RFA-Mod: Anarchy's list is its own (the player's line is this one)
+		Rfa_player = { handle = player_multi_handle, name = player_name, dead = is_dead }
+		ui_mp_postgame_rfa_board()
+		return
+	end
 	local player_table_entry = {}
 	player_table_entry.player_multi_handle = player_multi_handle
 	player_table_entry.player_name = player_name
@@ -419,8 +480,14 @@ function ui_mp_postgame_return_to_lobby_return(return_value)
 end
 
 function ui_mp_postgame_button_a(event, acceleration)
+	if Anarchy and event ~= nil then
+		play_ui_sound( "INT_SELECT" )	-- RFA-Mod: a sound for selecting a player (keys; the mouse's click plays its own)
+	end
 	-- Open a gamercard for the player selected
 	if not mp_is_syslink() or is_pc() then
+		if Endscore_lines[Selected_player] == nil or Endscore_lines[Selected_player]:get_player_multi_handle() == INVALID_PLAYER_HANDLE then
+			return	-- RFA-Mod: a bot's line
+		end
 		multi_player_show_gamercard( Endscore_lines[Selected_player]:get_player_multi_handle() )
 	end
 end
@@ -519,21 +586,32 @@ end
 function ui_mp_postgame_nav_up()
 	Selected_player = wrap_index(Selected_player, -1, Players_added)
 	ui_mp_postgame_move_highlight(Selected_player)
+	if Players_added > 1 then
+		play_ui_sound( "INT_TOGGLE_UD" )	-- RFA-Mod: a sound for moving through the players
+	end
 end
 
 function ui_mp_postgame_nav_down()
 	Selected_player = wrap_index(Selected_player, 1, Players_added)
 	ui_mp_postgame_move_highlight(Selected_player)
+	if Players_added > 1 then
+		play_ui_sound( "INT_TOGGLE_UD" )
+	end
 end
 
 function ui_mp_postgame_move_highlight(Selected_player)
 	-- unselect all entries, then finally highlight the real entry
 	for i = 1, Players_added do
-		Endscore_lines[i]:highlight_off()
+		if Endscore_lines[i] ~= nil then
+			Endscore_lines[i]:highlight_off()
+		end
 	end
 	
-	if not mp_is_syslink() or is_pc() then
+	if (not mp_is_syslink() or is_pc()) and Endscore_lines[Selected_player] ~= nil then
 		Endscore_lines[Selected_player]:highlight_on()
+	end
+	if Anarchy then
+		ui_mp_postgame_rfa_layout()	-- RFA-Mod: keep it in view
 	end
 end
 
@@ -599,10 +677,510 @@ function ui_mp_postgame_mouse_move(event, target_handle)
 	-- Finally check for the player line mouse is over
 	for idx, player_line in pairs(Endscore_lines) do
 		if target_handle == player_line.handle then
-			play_ui_sound( "INT_TOGGLE_UD" )
+			if idx ~= Selected_player then
+				play_ui_sound( "INT_TOGGLE_UD" )	-- (RFA-Mod: only onto another line)
+			end
 			Selected_player = idx
 			ui_mp_postgame_move_highlight(idx)
 			return
 		end
 	end
+end
+
+-- RFA-Mod: Anarchy's status line: the time left while it's the scoreboard, else who won.
+function ui_mp_postgame_rfa_status()
+	local playing, kills, limit, seconds = rfa_anarchy_hud()
+	local entries = ui_mp_postgame_rfa_entries()
+	if Scoreboard then
+		local text = "ANARCHY"
+		if seconds ~= nil and seconds >= 0 then
+			local s = seconds % 60
+			local m = (seconds - s) / 60
+			text = text .. "   " .. m .. (s < 10 and ":0" or ":") .. s .. " LEFT"
+		end
+		if limit > 0 then
+			text = text .. "   FIRST TO " .. limit .. " KILLS"
+		end
+		return text
+	end
+	local first = entries[1]
+	if first == nil then
+		return "ANARCHY"
+	end
+	if entries[2] ~= nil and entries[2].score == first.score then
+		return "MATCH TIED"
+	end
+	if first.me then
+		return "YOU WIN"
+	end
+	return first.name .. " WINS"
+end
+
+-- RFA-Mod: everyone in the match: {name, score, kills, deaths, dead, me}, best score first (then kills, then fewest
+-- deaths; the player first of equals).
+function ui_mp_postgame_rfa_entries()
+	local entries = {}
+	local playing, kills, limit, seconds, deaths = rfa_anarchy_hud()
+	local suicides = 0
+	if rfa_anarchy_scoreboard ~= nil then
+		local up
+		up, suicides = rfa_anarchy_scoreboard()
+	end
+	local me_name = "YOU"
+	if Rfa_player ~= nil and Rfa_player.name ~= nil and Rfa_player.name ~= "" then
+		me_name = Rfa_player.name
+	end
+	-- (the name as the lobby shows it: the results list's own has a character in front, which pushed it onto two lines)
+	if rfa_anarchy_player_name ~= nil then
+		local lobby_name = rfa_anarchy_player_name()
+		if lobby_name ~= nil and lobby_name ~= "" then
+			me_name = lobby_name
+		end
+	end
+	entries[1] = { name = me_name, score = kills, kills = kills + (suicides or 0), deaths = deaths, dead = Rfa_player ~= nil and Rfa_player.dead == true, me = true }
+	if rfa_anarchy_bot ~= nil then
+		local n1, p1, s1, k1, d1, a1, count = rfa_anarchy_bot(0)
+		for i = 1, count or 0 do
+			local name, portrait, score, bot_kills, bot_deaths, alive, total, is_bot = rfa_anarchy_bot(i)
+			entries[#entries + 1] = { name = name, score = score, kills = bot_kills, deaths = bot_deaths, dead = not alive, me = false, slot = i, bot = is_bot ~= false }
+		end
+	end
+	-- (an insertion sort: the game's Lua has no table library)
+	local function before(a, b)
+		if a.score ~= b.score then return a.score > b.score end
+		if a.kills ~= b.kills then return a.kills > b.kills end
+		if a.deaths ~= b.deaths then return a.deaths < b.deaths end
+		return a.me and not b.me
+	end
+	for i = 2, #entries do
+		local entry = entries[i]
+		local j = i - 1
+		while j >= 1 and before(entry, entries[j]) do
+			entries[j + 1] = entries[j]
+			j = j - 1
+		end
+		entries[j + 1] = entry
+	end
+	return entries
+end
+
+-- RFA-Mod: a K/D ratio, "1.50" (deaths 0 counts as 1; Anarchy's kills less suicides can be below 0: 0.00). No math
+-- library: whole numbers by "% 1".
+local function ui_mp_postgame_rfa_kd(kills, deaths)
+	local d = deaths
+	if d == nil or d < 1 then
+		d = 1
+	end
+	local r = (kills or 0) / d
+	if r < 0 then
+		r = 0
+	end
+	local n = r * 100 + 0.5
+	n = n - n % 1
+	local frac = n % 100
+	local whole = (n - frac) / 100
+	local text = "" .. frac
+	if frac < 10 then
+		text = "0" .. text
+	end
+	return whole .. "." .. text
+end
+
+function ui_mp_postgame_rfa_board()
+	local entries = ui_mp_postgame_rfa_entries()
+
+	-- As many lines as players; new ones fade in
+	local created = false
+	if #Endscore_lines ~= #entries then
+		for i, line in pairs(Endscore_lines) do
+			line:object_destroy()
+		end
+		Endscore_lines = {}
+		local line_x, line_y = Player_line:get_anchor()
+		for i = 1, #entries do
+			Endscore_lines[i] = Vdo_mp_endscore_line:clone(Player_line.handle)
+			Endscore_lines[i]:set_anchor(line_x, line_y + (i - 1) * (69 + PLAYER_SPACER))
+			Endscore_lines[i]:set_visible(true)
+		end
+		Players_added = #entries
+		created = true
+		-- RFA_BOARD_ROWS at most at once; the rest scroll (ui_mp_postgame_rfa_layout)
+		local shown = #entries
+		if shown > RFA_BOARD_ROWS then
+			shown = RFA_BOARD_ROWS
+		end
+		local lines_grp_x, lines_grp_y = Player_lines_grp:get_anchor()
+		local button_tips_grp_anchor_twn = Vdo_tween_object:new("button_tips_grp_anchor_twn")
+		button_tips_grp_anchor_twn:set_property("end_value", 0, lines_grp_y + shown * 69 + 10)
+	end
+
+	for i, entry in ipairs(entries) do
+		local line = Endscore_lines[i]
+		local level_label = ""
+		if entry.bot and entry.slot ~= nil and rfa_anarchy_bot_level ~= nil then
+			level_label = "[color:#3C8CFF]LV " .. rfa_anarchy_bot_level(entry.slot) .. "[color:#FFFFFF]  "	-- (its made-up level)
+		end
+		if entry.me then
+			if Rfa_level == nil and rfa_anarchy_progress ~= nil then
+				Rfa_level = rfa_anarchy_progress()
+			end
+			if Rfa_level ~= nil then
+				level_label = "[color:#3C8CFF]LV " .. Rfa_level .. "[color:#FFFFFF]  "	-- (the player's Anarchy level)
+			end
+		end
+		line.player_name_text:set_text(i .. ".  " .. (entry.bot and "[color:#3CDC46](BOT)[color:#FFFFFF] " or "") .. level_label .. entry.name)
+		-- (only kills and deaths: the kills less suicides, as the HUD counts them, in the first column)
+		line.salvage_text:set_text("KILLS: " .. entry.score)	-- (the number right after the label)
+		line.salvage_amt_text:set_visible(false)
+		line.kills_text:set_text("DEATHS: " .. entry.deaths)
+		line.kills_amt_text:set_visible(false)
+		line.revives_text:set_text("K/D: " .. ui_mp_postgame_rfa_kd(entry.score, entry.deaths))	-- (the third column)
+		line.revives_text:set_visible(true)
+		line.revives_amt_text:set_visible(false)
+		line.disabled_text:set_visible(false)
+		line.disabled_amt_text:set_visible(false)
+		line.connected:set_visible(false)
+		line.speaker:set_visible(false)
+		line.host:set_alpha(0)
+		line.a_button:set_visible(false)
+		if entry.dead then
+			line.skull:set_alpha(1)
+		else
+			line.skull:set_alpha(0)
+		end
+		local name_x, name_y = line.player_name_text:get_anchor()
+		local name_w, name_h = line.player_name_text:get_screen_size()
+		line.skull:set_anchor(name_x + name_w + 5, 1)
+		if entry.me and Rfa_player ~= nil and Rfa_player.handle ~= nil then
+			line.player_multi_handle = Rfa_player.handle
+			line.badge:set_badge_from_multi_handle(Rfa_player.handle)
+			line.badge:set_visible(true)
+		else
+			line.player_multi_handle = INVALID_PLAYER_HANDLE
+			if entry.slot ~= nil then
+				line.badge:set_visible(true)
+				rfa_anarchy_bot_badge(line.badge.handle, entry.slot)	-- (its emblem, as in the lobby)
+			else
+				line.badge:set_visible(false)
+			end
+		end
+		if entry.me then
+			line:highlight_on()
+			Selected_player = i
+		else
+			line:highlight_off()
+		end
+		if created then
+			if Scoreboard then
+				line:play_anim(-0.5)	-- (at once: the scoreboard is held for a moment)
+			else
+				line:play_anim((i - 1) * 0.05)
+			end
+		end
+	end
+
+	local mission_status_text = Vdo_base_object:new("mission_status_text")
+	mission_status_text:set_text(ui_mp_postgame_rfa_status())
+	ui_mp_postgame_rfa_layout()
+end
+
+-- RFA-Mod: an XP bar in text, 20 segments: the part done blue, the rest grey (a text's colour markup; no brackets).
+local function ui_mp_postgame_rfa_xp_bar(into, need)
+	local done = 0
+	if need ~= nil and need > 0 then
+		done = into * 20 / need
+		done = done - done % 1
+	end
+	if done > 20 then
+		done = 20
+	elseif done < 0 then
+		done = 0
+	end
+	local text = "[color:#3C8CFF]"
+	for i = 1, 20 do
+		if i == done + 1 then
+			text = text .. "[color:#505050]"
+		end
+		text = text .. "|"
+	end
+	return text .. "[color:#FFFFFF]"
+end
+
+-- RFA-Mod: an extra row on the results (a copy of the player line with only its name text showing) in row place
+-- "slot" (1 the top row).
+function ui_mp_postgame_rfa_xp_row(slot)
+	local row = Vdo_mp_endscore_line:clone(Player_line.handle)
+	local line_x, line_y = Player_line:get_anchor()
+	row:set_anchor(line_x, line_y + (slot - 1) * (69 + PLAYER_SPACER))
+	row.player_name_text:set_text("")
+	local hidden = {row.salvage_text, row.salvage_amt_text, row.kills_text, row.kills_amt_text, row.revives_text, row.revives_amt_text,
+		row.disabled_text, row.disabled_amt_text, row.connected, row.speaker, row.a_button, row.badge}
+	for i, object in ipairs(hidden) do
+		if object ~= nil then
+			object:set_visible(false)
+		end
+	end
+	row.host:set_alpha(0)
+	row.skull:set_alpha(0)
+	row:highlight_off()
+	row:set_visible(true)
+	row:play_anim(0)
+	row.set_text = function(self, text)
+		self.player_name_text:set_text(text)
+	end
+	return row
+end
+
+-- RFA-Mod: Anarchy's results come in two parts. First the match's XP alone (the players' rows hidden, Rfa_xp_phase):
+-- a second's pause, then the XP going onto the player's bar (rfa_anarchy_progress: the XP this match gave and all of
+-- it; rfa_anarchy_xp_level for each step) on the top row, "LEVEL UP!" when it passes a level, and under it where the XP
+-- came from (kills, finishing, winning). Then the rows come in as the results (the leaderboard), with a countdown
+-- back to the lobby on a row under them: at 0 the host takes everyone back (offline the player is the host), as B and
+-- accept would. The button tips move down under the countdown.
+function ui_mp_postgame_rfa_xp_thread()
+	delay(1)
+	Rfa_xp_lines[1] = ui_mp_postgame_rfa_xp_row(1)
+	Rfa_xp_lines[2] = ui_mp_postgame_rfa_xp_row(2)
+	local level, into, need, salvage, up_age, up_to, match_xp, total = rfa_anarchy_progress()
+	local start = total - match_xp
+	local start_level = rfa_anarchy_xp_level(start)
+	-- (where it came from: 500 for finishing, 1,000 more for winning, as the loader pays; the rest the kills)
+	local won = true
+	local mine = nil
+	local entries = ui_mp_postgame_rfa_entries()
+	for i, entry in ipairs(entries) do
+		if entry.me then
+			mine = entry.score
+		end
+	end
+	for i, entry in ipairs(entries) do
+		if not entry.me and mine ~= nil and entry.score > mine then
+			won = false
+		end
+	end
+	local match_part = 500
+	local win_part = 0
+	if won then
+		win_part = 1000
+	end
+	local kill_part = match_xp - match_part - win_part
+	if kill_part < 0 then
+		kill_part = 0
+	end
+	local breakdown = "KILLS +" .. add_commas_to_int(kill_part) .. " XP     MATCH +" .. add_commas_to_int(match_part) .. " XP"
+	if won then
+		breakdown = breakdown .. "     WIN +" .. add_commas_to_int(win_part) .. " XP"
+	end
+	Rfa_xp_lines[2]:set_text(breakdown)
+	local steps = 30
+	for i = 0, steps do
+		local xp = start + match_xp * i / steps
+		xp = xp - xp % 1
+		local now_level, now_into, now_need = rfa_anarchy_xp_level(xp)
+		local text = "LEVEL " .. now_level .. "   " .. ui_mp_postgame_rfa_xp_bar(now_into, now_need) .. "   +" .. add_commas_to_int(xp - start) .. " XP"
+		if now_level > start_level then
+			text = text .. "   [color:#3C8CFF]LEVEL UP![color:#FFFFFF]"
+		end
+		Rfa_xp_lines[1]:set_text(text)
+		delay(0.06)
+	end
+	delay(2)
+	-- the results
+	for i, line in pairs(Rfa_xp_lines) do
+		line:object_destroy()
+	end
+	Rfa_xp_lines = {}
+	Rfa_xp_phase = false
+	ui_mp_postgame_rfa_layout()
+	for i, line in ipairs(Endscore_lines) do
+		line:play_anim((i - 1) * 0.05)
+	end
+	local shown = #Endscore_lines
+	if shown > RFA_BOARD_ROWS then
+		shown = RFA_BOARD_ROWS
+	end
+	Rfa_xp_lines[1] = ui_mp_postgame_rfa_xp_row(shown + 1)
+	local tips_x, tips_y = Button_tips_line:get_anchor()
+	Button_tips_line:set_anchor(tips_x, tips_y + (69 + PLAYER_SPACER))
+	for seconds = RFA_LOBBY_SECONDS, 1, -1 do
+		Rfa_xp_lines[1]:set_text("RETURNING TO THE LOBBY IN " .. seconds)
+		delay(1)
+	end
+	Rfa_xp_lines[1]:set_text("RETURNING TO THE LOBBY")
+	if mp_is_host() and Show_optional_buttons then
+		rf4_mp_return_to_lobby()
+	end
+end
+
+-- RFA-Mod: the rows shown: RFA_BOARD_ROWS from the scroll. Held as the scoreboard, up and down (keys or D-pad) scroll it
+-- (the loader's rfa_anarchy_scoreboard third value); on the results, it follows the highlighted row.
+RFA_BOARD_ROWS = 8
+local Rfa_board_scroll = 0
+local Rfa_board_scroll_heard = -1
+local Rfa_scroll_rail = false
+local Rfa_scroll_tab = false
+
+function ui_mp_postgame_rfa_scroll_reset()
+	if Rfa_scroll_rail ~= false then
+		Rfa_scroll_rail:object_destroy()
+		Rfa_scroll_tab:object_destroy()
+	end
+	Rfa_scroll_rail = false
+	Rfa_scroll_tab = false
+	Rfa_board_scroll_heard = -1
+end
+
+-- RFA-Mod: a scrollbar beside the rows while they don't all fit: a rail the rows' height and a tab showing which are in
+-- view. Each is a copy of a whole row (a piece of a row copied stays inside the row, and rows copied after carried it,
+-- dep163) with all but its plain white square ("bg_white") hidden.
+function ui_mp_postgame_rfa_scroll_piece()
+	local piece = Vdo_base_object:clone(Player_line.handle)
+	local hidden = {"badge", "bg_black", "bg_black_2", "bg_red", "highlight_grp", "wait_rings", "text_grp", "skull", "speaker"}
+	for i, name in ipairs(hidden) do
+		local object = vint_object_find(name, piece.handle)
+		if object ~= nil and object ~= 0 then
+			vint_set_property(object, "visible", false)
+		end
+	end
+	for i, name in ipairs({"player_line_grp", "bg_white"}) do
+		local object = vint_object_find(name, piece.handle)
+		if object ~= nil and object ~= 0 then
+			vint_set_property(object, "anchor", 0, 0)	-- (the square at the piece's own place)
+			vint_set_property(object, "alpha", 1)
+			vint_set_property(object, "visible", true)
+		end
+	end
+	piece.square = Vdo_base_object:new("bg_white", piece.handle)
+	return piece
+end
+
+function ui_mp_postgame_rfa_scrollbar(count, scroll)
+	if count <= RFA_BOARD_ROWS then
+		if Rfa_scroll_rail ~= false then
+			Rfa_scroll_rail:set_visible(false)
+			Rfa_scroll_tab:set_visible(false)
+		end
+		return
+	end
+	if Rfa_scroll_rail == false then
+		Rfa_scroll_rail = ui_mp_postgame_rfa_scroll_piece()
+		Rfa_scroll_tab = ui_mp_postgame_rfa_scroll_piece()
+	end
+	local line_x, line_y = Player_line:get_anchor()
+	local white_w, white_h = Player_line.bg_white:get_screen_size()
+	local row = 69 + PLAYER_SPACER
+	local height = row * RFA_BOARD_ROWS - PLAYER_SPACER
+	local bar_x = line_x + white_w + 8
+	Rfa_scroll_rail.square:set_property("screen_size", 6, height)
+	Rfa_scroll_rail.square:set_color(70, 70, 70)
+	Rfa_scroll_rail:set_anchor(bar_x, line_y)
+	Rfa_scroll_rail:set_alpha(0.6)
+	Rfa_scroll_rail:set_visible(true)
+	local tab = height * RFA_BOARD_ROWS / count
+	if tab < 14 then
+		tab = 14
+	end
+	local place = (height - tab) * scroll / (count - RFA_BOARD_ROWS)
+	Rfa_scroll_tab.square:set_property("screen_size", 6, tab)
+	Rfa_scroll_tab.square:set_color(COLOR_HIGHLIGHT_BAR.R, COLOR_HIGHLIGHT_BAR.G, COLOR_HIGHLIGHT_BAR.B)
+	Rfa_scroll_tab:set_anchor(bar_x, line_y + place)
+	Rfa_scroll_tab:set_alpha(1)
+	Rfa_scroll_tab:set_visible(true)
+end
+
+function ui_mp_postgame_rfa_layout()
+	local count = #Endscore_lines
+	local most = count - RFA_BOARD_ROWS
+	if most < 0 then
+		most = 0
+	end
+	if Scoreboard and rfa_anarchy_scoreboard ~= nil then
+		local up, suicides, scroll = rfa_anarchy_scoreboard()
+		Rfa_board_scroll = scroll or 0
+	elseif Selected_player ~= nil then
+		if Selected_player > Rfa_board_scroll + RFA_BOARD_ROWS then
+			Rfa_board_scroll = Selected_player - RFA_BOARD_ROWS
+		elseif Selected_player <= Rfa_board_scroll then
+			Rfa_board_scroll = Selected_player - 1
+		end
+	end
+	if Rfa_board_scroll > most then
+		Rfa_board_scroll = most
+	end
+	if Rfa_board_scroll < 0 then
+		Rfa_board_scroll = 0
+	end
+	-- (held as the scoreboard, the loader scrolls it: a sound when it moves)
+	if Scoreboard and Rfa_board_scroll_heard >= 0 and Rfa_board_scroll ~= Rfa_board_scroll_heard then
+		play_ui_sound( "INT_TOGGLE_UD" )
+	end
+	Rfa_board_scroll_heard = Rfa_board_scroll
+	if Rfa_xp_phase then
+		ui_mp_postgame_rfa_scrollbar(0, Rfa_board_scroll)	-- (no rows yet: no scrollbar)
+	else
+		ui_mp_postgame_rfa_scrollbar(count, Rfa_board_scroll)
+	end
+	local line_x, line_y = Player_line:get_anchor()
+	for i, line in ipairs(Endscore_lines) do
+		local row = i - Rfa_board_scroll
+		line:set_anchor(line_x, line_y + (row - 1) * (69 + PLAYER_SPACER))
+		line:set_visible(row >= 1 and row <= RFA_BOARD_ROWS and not Rfa_xp_phase)	-- (none while the match's XP shows first)
+	end
+end
+
+function ui_mp_postgame_rfa_board_thread()
+	local tick = 0
+	while true do
+		delay(0.1)
+		ui_mp_postgame_rfa_layout()	-- (scrolling: quick)
+		tick = tick + 1
+		if tick >= 5 then
+			tick = 0
+			ui_mp_postgame_rfa_board()
+		end
+	end
+end
+
+-- RFA-Mod: an Anarchy bot's emblem (mp_badges.xtbl's icons, two of them over a backdrop, in colours of its own),
+-- the same for a bot wherever it shows (the lobby's slots, the scoreboard). badge_handle: a badge object.
+RFA_BADGE_ICONS = {"ui_badge_icon_volhead", "ui_badge_icon_amruko1", "ui_badge_icon_amruko2", "ui_badge_icon_bio", "ui_badge_icon_bird",
+	"ui_badge_icon_edf", "ui_badge_icon_fist", "ui_badge_icon_fiststar", "ui_badge_icon_foot", "ui_badge_icon_globe", "ui_badge_icon_hexstar",
+	"ui_badge_icon_miner", "ui_badge_icon_nano", "ui_badge_icon_plasma", "ui_badge_icon_rad", "ui_badge_icon_rfa", "ui_badge_icon_skull",
+	"ui_badge_icon_sopot", "ui_badge_icon_sr", "ui_badge_icon_star", "ui_badge_icon_ultor"}
+RFA_BADGE_COLORS = {{220, 40, 40}, {40, 120, 230}, {240, 200, 30}, {40, 180, 80}, {235, 235, 235}, {150, 60, 210}, {255, 130, 20},
+	{45, 45, 45}, {30, 200, 200}, {200, 90, 140}, {120, 80, 40}, {160, 200, 60}}
+
+function rfa_anarchy_bot_badge(badge_handle, bot_index)
+	-- (small whole numbers only: the game's Lua numbers may be single floats)
+	local icon_1 = (bot_index * 8 + 3) % #RFA_BADGE_ICONS + 1
+	local icon_2 = (bot_index * 13 + 11) % #RFA_BADGE_ICONS + 1
+	if icon_2 == icon_1 then
+		icon_2 = icon_1 % #RFA_BADGE_ICONS + 1
+	end
+	local color_1 = (bot_index * 5 + 1) % #RFA_BADGE_COLORS + 1
+	local color_2 = (bot_index * 7 + 4) % #RFA_BADGE_COLORS + 1
+	if color_2 == color_1 then
+		color_2 = color_1 % #RFA_BADGE_COLORS + 1
+	end
+	local color_3 = (bot_index * 11 + 7) % #RFA_BADGE_COLORS + 1
+	while color_3 == color_1 or color_3 == color_2 do
+		color_3 = color_3 % #RFA_BADGE_COLORS + 1
+	end
+	local image_1 = Vdo_base_object:new("badge_icon_1", badge_handle)
+	local image_2 = Vdo_base_object:new("badge_icon_2", badge_handle)
+	local image_bg = Vdo_base_object:new("badge_icon_bg", badge_handle)
+	local level = Vdo_base_object:new("badge_level", badge_handle)
+	image_1:set_image(RFA_BADGE_ICONS[icon_1])
+	image_2:set_image(RFA_BADGE_ICONS[icon_2])
+	local c = RFA_BADGE_COLORS[color_1]
+	image_1:set_property("tint", c[1], c[2], c[3])
+	c = RFA_BADGE_COLORS[color_2]
+	image_2:set_property("tint", c[1], c[2], c[3])
+	c = RFA_BADGE_COLORS[color_3]
+	image_bg:set_property("tint", c[1], c[2], c[3])
+	local bot_level = ""
+	if rfa_anarchy_bot_level ~= nil then
+		bot_level = "" .. rfa_anarchy_bot_level(bot_index)	-- (its made-up Anarchy level, the same all session)
+	end
+	level:set_text(bot_level)
 end
