@@ -77,9 +77,14 @@ XInputGetStateFn o_XInputGetState;
 // The editor has docked the game's window inside its own (see the top).
 bool Docked() { return g_hwnd && (GetWindowLongW(g_hwnd, GWL_STYLE) & WS_CHILD) != 0; }
 bool Borderless() { return g_enabled && g_gameWindowed && !Docked(); }
-bool HidingFocus() { return Borderless() && g_ignoreFocusLoss; }
-// Input is muted while the game is in the background, if focus loss is hidden from it or it is docked.
-bool Muting() { return g_inBackground && (HidingFocus() || Docked()); }
+// In a multiplayer game (the game's byte 0x2685118: Infestation, Anarchy, online or LAN) switching away (Alt+Tab, Steam
+// chat, another window) must never cost a player his game: the game isn't told (in its own Windowed mode too, borderless
+// or not), it never pauses or opens its pause menu for it, and what you type elsewhere never reaches it (its keyboard
+// hook sees every key on the system; Steam chat's Enter and arrows went to its menus).
+bool InMultiplayer() { return g_enabled && *reinterpret_cast<const BYTE*>(0x2685118) != 0; }
+bool HidingFocus() { return (Borderless() && g_ignoreFocusLoss) || (InMultiplayer() && g_gameWindowed && !Docked()); }
+// Input is muted while the game is in the background, if focus loss is hidden from it, it is docked, or in multiplayer.
+bool Muting() { return g_inBackground && (HidingFocus() || Docked() || InMultiplayer()); }
 
 // ---------------------------------------------------------------------------------------------
 // Window
@@ -230,11 +235,11 @@ void OnFocusChanged(bool active) {
     if (g_inBackground == !active) return;
     g_inBackground = !active;
     bool docked = Docked();
-    if (!HidingFocus() && !docked) return;
+    if (!HidingFocus() && !docked && !InMultiplayer()) return;
     rfa::LogDetail("You %s the game%s", active ? "returned to" : "switched away from", docked ? " (docked in the editor)" : "");
     if (!active) o_ClipCursor(nullptr);  // never leave the cursor trapped while you're in another app
     else if (g_gameClipSet) o_ClipCursor(&g_gameClip);
-    if (!docked) RequestPauseMenu(!active);  // docked, it keeps running while you edit
+    if (!docked && (!InMultiplayer() || active)) RequestPauseMenu(!active);  // docked, or in multiplayer, it keeps running
     else {
         GivePointerToEditor(!active || !g_mouseInside);
         if (!active) {
@@ -507,6 +512,7 @@ LRESULT CALLBACK KeyboardHookFilter(int code, WPARAM wp, LPARAM lp) {
         return CallNextHookEx(nullptr, code, wp, lp);
     }
     if (Docked() && g_inBackground) return CallNextHookEx(nullptr, code, wp, lp);  // you're typing in the editor
+    if (InMultiplayer() && g_inBackground) return CallNextHookEx(nullptr, code, wp, lp);  // you're typing elsewhere (Steam chat)
     if (HidingFocus() || Docked()) {
         bool alt = (key->flags & LLKHF_ALTDOWN) != 0;
         bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;

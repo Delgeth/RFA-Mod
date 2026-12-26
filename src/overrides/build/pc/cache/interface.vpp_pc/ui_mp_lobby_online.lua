@@ -262,12 +262,11 @@ function get_client_online_lobby_data()
 			}
 		end
 	elseif ui_mp_lobby_rfa_anarchy() then
-		return {	-- RFA-Mod: Anarchy has no upgrades (its camos instead)
+		return ui_mp_lobby_rfa_client_list({	-- RFA-Mod: Anarchy has no upgrades (its camos and reticles are in CUSTOMIZATION); the map vote first while it's on
 			Mp_lobby_options_data.invite_friends,
-			Mp_lobby_options_data.rfa_camos,
 			Mp_lobby_options_data.customization,
 			Mp_lobby_options_data.options,
-		}
+		})
 	else
 		return {
 			Mp_lobby_options_data.invite_friends,
@@ -391,6 +390,16 @@ function lobby_online_button_a(event, acceleration)
 		rf4_push_ui("ui_player_upgrades")
 		return true
 
+	elseif selected_id == ID_CUSTOMIZATION and ui_mp_lobby_rfa_anarchy() then
+		ui_mp_lobby_rfa_customize_open()	-- RFA-Mod: Anarchy's CUSTOMIZATION: EMBLEM, CAMOS, RETICLES
+
+	elseif selected_id == ID_RFA_EMBLEM then
+		ui_mp_lobby_rfa_emblem_open()	-- RFA-Mod
+		return true
+
+	elseif selected_id == ID_RFA_RETICLES then
+		ui_mp_lobby_rfa_reticles_open()	-- RFA-Mod
+
 	elseif selected_id == ID_CUSTOMIZATION then
 		if Mp_player_list_mouse_input_tracker ~= 0 then
 			Mp_player_list_update_mouse_inputs = false
@@ -434,7 +443,7 @@ function lobby_online_button_a(event, acceleration)
 	elseif selected_id == ID_RFA_CAMOS then
 		ui_mp_lobby_rfa_camos_open()	-- RFA-Mod: Anarchy's weapon camos, a list of their own
 
-	elseif selected_id >= ID_RFA_CAMO_ITEM and selected_id <= ID_RFA_CAMO_ITEM + 20 then
+	elseif selected_id >= ID_RFA_CAMO_ITEM and selected_id <= ID_RFA_CAMO_ITEM + 40 then
 		ui_mp_lobby_rfa_camos_select(selected_id)	-- RFA-Mod: buy or equip
 
 	elseif selected_id == ID_INVITE_FRIENDS then
@@ -563,6 +572,17 @@ function lobby_online_button_b(event, acceleration)
 		play_ui_sound( "INT_BACK" )
 		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
 		last_selection = ui_mp_lobby_find_selection_for_data_id(get_host_online_lobby_data(), ID_RFA_MATCH_OPTIONS)
+		online_build_menu(last_selection)
+
+	elseif Mp_lobby_current_tier == RFA_CUSTOMIZE_TIER then
+		-- RFA-Mod: back from Anarchy's CUSTOMIZATION list (the host's or a joiner's)
+		play_ui_sound( "INT_BACK" )
+		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
+		if mp_is_host() then
+			last_selection = ui_mp_lobby_find_selection_for_data_id(get_host_online_lobby_data(), ID_CUSTOMIZATION)
+		else
+			last_selection = ui_mp_lobby_find_selection_for_data_id(get_client_online_lobby_data(), ID_CUSTOMIZATION)
+		end
 		online_build_menu(last_selection)
 
 	elseif Mp_lobby_current_tier == RFA_CAMOS_TIER then

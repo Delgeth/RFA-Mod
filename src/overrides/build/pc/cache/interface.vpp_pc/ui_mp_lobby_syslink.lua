@@ -71,8 +71,7 @@ function lobby_syslink_init()
 		Mp_lobby_options_data.options,
 	}
 	if rfa_anarchy_on then
-		Syslink_client_lobby_data = {	-- RFA-Mod: Anarchy has no upgrades (its camos instead)
-			Mp_lobby_options_data.rfa_camos,
+		Syslink_client_lobby_data = {	-- RFA-Mod: Anarchy has no upgrades (its camos and reticles are in CUSTOMIZATION)
 			Mp_lobby_options_data.customization,
 			Mp_lobby_options_data.options,
 		}
@@ -167,6 +166,16 @@ function lobby_syslink_button_a(event, acceleration)
 		rf4_push_ui("ui_player_upgrades")
 		return true
 
+	elseif selected_id == ID_CUSTOMIZATION and ui_mp_lobby_rfa_anarchy() then
+		ui_mp_lobby_rfa_customize_open()	-- RFA-Mod: Anarchy's CUSTOMIZATION: EMBLEM, CAMOS, RETICLES
+
+	elseif selected_id == ID_RFA_EMBLEM then
+		ui_mp_lobby_rfa_emblem_open()	-- RFA-Mod
+		return true
+
+	elseif selected_id == ID_RFA_RETICLES then
+		ui_mp_lobby_rfa_reticles_open()	-- RFA-Mod
+
 	elseif selected_id == ID_CUSTOMIZATION then
 		play_ui_sound( "INT_SELECT" )
 		-- Switching to an upgrade screen, save out the tier and value for when we come back
@@ -199,7 +208,7 @@ function lobby_syslink_button_a(event, acceleration)
 	elseif selected_id == ID_RFA_CAMOS then
 		ui_mp_lobby_rfa_camos_open()	-- RFA-Mod: Anarchy's weapon camos, a list of their own
 
-	elseif selected_id >= ID_RFA_CAMO_ITEM and selected_id <= ID_RFA_CAMO_ITEM + 20 then
+	elseif selected_id >= ID_RFA_CAMO_ITEM and selected_id <= ID_RFA_CAMO_ITEM + 40 then
 		ui_mp_lobby_rfa_camos_select(selected_id)	-- RFA-Mod: buy or equip
 
 	elseif selected_id == ID_MISSION then
@@ -329,6 +338,17 @@ function lobby_syslink_button_b(event, acceleration)
 		last_selection = ui_mp_lobby_find_selection_for_data_id(Syslink_host_lobby_data, ID_RFA_MATCH_OPTIONS)
 		syslink_build_menu(last_selection)
 
+	elseif Mp_lobby_current_tier == RFA_CUSTOMIZE_TIER then
+		-- RFA-Mod: back from Anarchy's CUSTOMIZATION list (the host's or a joiner's)
+		play_ui_sound( "INT_BACK" )
+		Global_last_lobby_tier = ui_mp_lobby_get_base_lobby_tier()
+		if mp_is_host() then
+			last_selection = ui_mp_lobby_find_selection_for_data_id(Syslink_host_lobby_data, ID_CUSTOMIZATION)
+		else
+			last_selection = ui_mp_lobby_find_selection_for_data_id(Syslink_client_lobby_data, ID_CUSTOMIZATION)
+		end
+		syslink_build_menu(last_selection)
+
 	elseif Mp_lobby_current_tier == RFA_CAMOS_TIER then
 		-- RFA-Mod: back from Anarchy's CAMOS (the host's list or a joiner's)
 		play_ui_sound( "INT_BACK" )
@@ -452,7 +472,19 @@ function lobby_syslink_set_no_server_data()
 	}
 end
 
+-- RFA-Mod: Anarchy's lists made again each time they're drawn (the map vote's rows come and go with MAP VOTING).
+function lobby_syslink_rfa_lists()
+	if ui_mp_lobby_rfa_anarchy() then
+		Syslink_host_lobby_data = ui_mp_lobby_rfa_anarchy_list()
+		Syslink_client_lobby_data = ui_mp_lobby_rfa_client_list({
+			Mp_lobby_options_data.customization,
+			Mp_lobby_options_data.options,
+		})
+	end
+end
+
 function syslink_build_menu(menu_selection_idx)
+	lobby_syslink_rfa_lists()	-- RFA-Mod
 
 		local salvage_group = Vdo_base_object:new("salvage_group")
 

@@ -63,6 +63,7 @@ local Mp_stats_muted_monitor_thread_handle = INVALID_THREAD_HANDLE
 function ui_mp_playerstats_init()
 
 	Kicking_current_player = false
+	ui_mp_playerstats_rfa_vote_keeper_start()	-- RFA-Mod
 	Finish_animation = Vdo_anim_object:new("popup_anim_finish")
 	local finish_tween = Vdo_tween_object:new("popup_alpha_out")
 	finish_tween:set_end_event("ui_mp_playerstats_finishclose")
@@ -154,7 +155,7 @@ function ui_mp_playerstats_rfa_bot(bot_index)
 	Current_player_multi_handle = -1
 	local name, portrait = "BOT", ""
 	if rfa_anarchy_bot ~= nil then
-		name, portrait = rfa_anarchy_bot(bot_index)
+		name, portrait = rfa_anarchy_bot(bot_index, true)
 	end
 	Vdo_base_object:new("stat_gamertag"):set_text(name)
 	if portrait ~= nil and portrait ~= "" then
@@ -182,8 +183,60 @@ function ui_mp_playerstats_rfa_bot(bot_index)
 	Stat_options_list:set_visible(false)
 	ui_mp_playerstats_rfa_anarchy_card(200 + made_up(53, 17, 800))
 	if rfa_anarchy_bot_level ~= nil then
-		ui_mp_playerstats_rfa_show_level(rfa_anarchy_bot_level(bot_index))	-- (its made-up level and XP)
+		local level, into, need = rfa_anarchy_bot_level(bot_index)
+		ui_mp_playerstats_rfa_show_level(level, into, need)	-- (its made-up level and XP)
+		ui_mp_playerstats_rfa_bot_extras(bot_index, level)
 	end
+end
+
+-- RFA-Mod: a bot's made-up Anarchy stats, in keeping with its level (the same each time its card opens, new each time
+-- the game starts, as its level): its kills (about 25 a level), deaths (a K/D from 0.5 to 2), camos (the level camos it's
+-- reached and some bought) and its next level camo.
+function ui_mp_playerstats_rfa_bot_extras(bot_index, level)
+	local function made_up(a, b, range)
+		return (bot_index * a + level * b) % range
+	end
+	local kills = level * 25 + made_up(41, 17, 25 + level * 10)
+	local kd = 50 + made_up(19, 7, 151)	-- (hundredths)
+	local deaths = floor(kills * 100 / kd + 0.5)
+	local owned, total = 0, 0
+	local career = _GetAnyGlobalSilent("rfa_anarchy_career")
+	local level_owned, level_total = 0, 0
+	if career ~= nil then
+		local k, d, o, t, lo, lt = career()
+		total = t or 0
+		level_total = lt or 0
+	end
+	local level_camo = _GetAnyGlobalSilent("rfa_anarchy_level_camo")
+	if level_camo ~= nil then
+		for l = 1, level do
+			local name = level_camo(l)
+			if name ~= nil and name ~= "" then
+				level_owned = level_owned + 1
+			end
+		end
+	end
+	local sold = total - level_total
+	if sold > 0 then
+		owned = level_owned + made_up(13, 3, sold + 1)
+	else
+		owned = level_owned
+	end
+	ui_mp_playerstats_rfa_extras_show(kills, deaths, owned, total, level)
+end
+
+-- RFA-Mod: the next level camo after "level": its name, level and number ("", 0, 0: none left).
+function ui_mp_playerstats_rfa_next_camo(level)
+	local level_camo = _GetAnyGlobalSilent("rfa_anarchy_level_camo")
+	if level_camo ~= nil then
+		for l = level + 1, 100 do
+			local name, number = level_camo(l)
+			if name ~= nil and name ~= "" then
+				return name, l, number or 0
+			end
+		end
+	end
+	return "", 0, 0
 end
 
 -- RFA-Mod: in Anarchy the card shows only the player's kills (of players and bots): the game's stats are Infestation's
@@ -243,11 +296,37 @@ end
 -- RFA-Mod: the player's own card in Anarchy: his level (rfa_anarchy_progress) and an XP bar to the next, where the
 -- favourite campaign's label and value were (hidden in Anarchy), and the level as the number by the card's emblem.
 function ui_mp_playerstats_rfa_level(name)
-	if name == nil or rfa_anarchy_progress == nil or rfa_anarchy_is_me == nil or not rfa_anarchy_is_me(name) then
+	if name == nil then
+		return
+	end
+	Rfa_card_name = name
+	-- (another player's: his stats as he sent them, the loader's rfa_anarchy_player_stats; the player's own as ever)
+	local stats = _GetAnyGlobalSilent("rfa_anarchy_player_stats")
+	local is_me = rfa_anarchy_is_me ~= nil and rfa_anarchy_is_me(name)
+	if not is_me then
+		if stats == nil then
+			return
+		end
+		local known, level, into, need, kills, deaths, owned, total, next_name, next_level, next_camo = stats(name)
+		if not known then
+			return
+		end
+		ui_mp_playerstats_rfa_show_level(level, into, need)
+		ui_mp_playerstats_rfa_extras_show(kills, deaths, owned, total, level)
+		ui_mp_playerstats_rfa_badge_level(level)
+		return
+	end
+	if rfa_anarchy_progress == nil then
 		return
 	end
 	local level, into, need = rfa_anarchy_progress()
 	ui_mp_playerstats_rfa_show_level(level, into, need)
+	ui_mp_playerstats_rfa_extras(level)
+	ui_mp_playerstats_rfa_badge_level(level)
+end
+
+-- RFA-Mod: the level as the number by the card's emblem.
+function ui_mp_playerstats_rfa_badge_level(level)
 	if Stat_badge ~= 0 and Stat_badge ~= nil and Stat_badge.handle ~= nil then
 		local badge_level = vint_object_find("badge_level", Stat_badge.handle)
 		if badge_level ~= nil and badge_level ~= 0 then
@@ -258,21 +337,202 @@ function ui_mp_playerstats_rfa_level(name)
 end
 
 -- RFA-Mod: a level and an XP bar on the card (Anarchy: the player's, or a bot's made-up one).
+-- (bottom right: LEVEL 11, the XP figures under it, small, and the bar under them, each on its own line)
+RFA_LEVEL_Y = 190
 function ui_mp_playerstats_rfa_show_level(level, into, need)
 	local label = vint_object_find("fav_campaign")
 	if label ~= nil and label ~= 0 then
 		vint_set_property(label, "text_tag", "LEVEL " .. level)
+		vint_set_property(label, "anchor", RFA_BAR_RIGHT, RFA_LEVEL_Y)
+		Vdo_base_object:new_base(label):set_color(220, 220, 220)
 		vint_set_property(label, "visible", true)
 	end
 	local value = vint_object_find("fav_campaign_val")
 	if value ~= nil and value ~= 0 then
-		vint_set_property(value, "text_tag", ui_mp_playerstats_rfa_xp_bar(into, need) .. "  " .. add_commas_to_int(into) .. " / " .. add_commas_to_int(need) .. " XP")
+		vint_set_property(value, "text_tag", add_commas_to_int(into) .. " / " .. add_commas_to_int(need) .. " XP")
+		vint_set_property(value, "anchor", RFA_BAR_RIGHT, RFA_LEVEL_Y + 23)
+		vint_set_property(value, "text_scale", 0.5, 0.5)
 		vint_set_property(value, "visible", true)
+	end
+	ui_mp_playerstats_rfa_bar(into, need)
+end
+
+-- RFA-Mod: the XP bar, solid: two copies of the card's plain square (ui_hud_square: 1 x 1, its scale its size) in the
+-- stats group, under the XP figures (right-aligned at RFA_BAR_RIGHT): a dark track and the blue part done over it.
+RFA_BAR_RIGHT = 388
+RFA_BAR_W = 180
+RFA_BAR_Y = 240
+RFA_BAR_H = 6
+Rfa_bar_track = false
+Rfa_bar_fill = false
+function ui_mp_playerstats_rfa_bar_piece(group, r, g, b, depth)
+	local piece = vint_object_clone(vint_object_find("stat_background"), group)
+	vint_set_property(piece, "auto_offset", "nw")
+	vint_set_property(piece, "anchor", RFA_BAR_RIGHT - RFA_BAR_W, RFA_BAR_Y)
+	vint_set_property(piece, "scale", RFA_BAR_W, RFA_BAR_H)
+	vint_set_property(piece, "tint", r, g, b)
+	vint_set_property(piece, "alpha", 1)
+	vint_set_property(piece, "depth", depth)
+	vint_set_property(piece, "visible", true)
+	return piece
+end
+function ui_mp_playerstats_rfa_bar(into, need)
+	local group = vint_object_find("stat_info_group")
+	if group == nil or group == 0 then
+		return
+	end
+	if Rfa_bar_track == false then
+		Rfa_bar_track = ui_mp_playerstats_rfa_bar_piece(group, 50, 50, 50, -2)
+		Rfa_bar_fill = ui_mp_playerstats_rfa_bar_piece(group, 60, 140, 255, -3)
+	end
+	local part = 0
+	if need ~= nil and need > 0 then
+		part = into / need
+	end
+	if part > 1 then
+		part = 1
+	elseif part < 0 then
+		part = 0
+	end
+	vint_set_property(Rfa_bar_fill, "visible", part > 0)
+	vint_set_property(Rfa_bar_fill, "scale", RFA_BAR_W * part, RFA_BAR_H)
+end
+
+-- RFA-Mod: "1.50" (no string library): a K/D to two places.
+function ui_mp_playerstats_rfa_ratio(kills, deaths)
+	if deaths < 1 then
+		deaths = 1
+	end
+	if kills < 0 then
+		kills = 0
+	end
+	local hundredths = floor(kills * 100 / deaths + 0.5)
+	local whole = floor(hundredths / 100)
+	local part = hundredths - whole * 100
+	if part < 10 then
+		return whole .. ".0" .. part
+	end
+	return whole .. "." .. part
+end
+
+-- RFA-Mod: the player's own Anarchy card, the rest of it (the loader's rfa_anarchy_career, _level_camo, _camo_swatch):
+-- the stats rows (Infestation's, hidden in Anarchy) as DEATHS, K/D and CAMOS (those owned, of all), and
+-- the favourite weapon's corner as the next level camo: its name (NEXT CAMO: CHROME (LV 30)) and its swatch (the
+-- pattern itself; the loader's rfa_anarchy_camo_swatch).
+Rfa_preview_camo = 0
+Rfa_preview_thread = INVALID_THREAD_HANDLE
+RFA_PREVIEW_WEAPON = 2	-- (the assault rifle)
+RFA_PREVIEW_SCALE = 0.6	-- (the 128 x 128 swatch, where the 105 x 105 weapon icon was at 0.7)
+function ui_mp_playerstats_rfa_extras(level)
+	local career = _GetAnyGlobalSilent("rfa_anarchy_career")
+	if career == nil then
+		return
+	end
+	local kills, deaths, owned, total = career()
+	ui_mp_playerstats_rfa_extras_show(kills, deaths, owned, total, level)
+end
+
+-- RFA-Mod: those stats on the card (the player's own, or another's as he sent them).
+RFA_CAMO_TEXT_Y = 64	-- (the next camo block, top right: NEXT CAMO UNLOCK, its name and level under it, then its swatch)
+RFA_CAMO_SWATCH_X = 344	-- (the swatch's middle: 128 x 128 at RFA_PREVIEW_SCALE)
+RFA_CAMO_SWATCH_Y = 140
+Rfa_camo_line = false	-- (the second line, a copy of the first: kept, not found by name)
+Rfa_camo_title = false
+-- (level: his level, for the next unlock after it: the loader's rfa_next_unlock, a level camo or a reticle)
+Rfa_preview_level = 0
+function ui_mp_playerstats_rfa_extras_show(kills, deaths, owned, total, level)
+	Vdo_base_object:new("stat_salvage_num"):set_text(add_commas_to_int(kills))	-- (his career's player kills)
+	local rows = {
+		{"mini_rescues", "DEATHS", add_commas_to_int(deaths)},
+		{"mini_spree", "K/D", ui_mp_playerstats_rfa_ratio(kills, deaths)},
+		{"mini_melee", "CAMOS", owned .. " / " .. total},
+	}
+	for i, row in ipairs(rows) do
+		local stat = Vdo_mini_stat:new(row[1])
+		if stat.handle ~= nil and stat.handle ~= 0 then
+			stat:set_data(row[2], row[3])
+			stat:set_visible(true)
+		end
+	end
+	local title = "UNLOCKS"
+	local text = "EVERYTHING UNLOCKED"
+	local camo = 0	-- (1: a next unlock to show)
+	local next_unlock = _GetAnyGlobalSilent("rfa_next_unlock")
+	if next_unlock ~= nil then
+		local name, at = next_unlock(level or 1, 0)
+		if name ~= nil and name ~= "" then
+			title = "NEXT UNLOCK"
+			text = name .. "  -  LEVEL " .. at
+			camo = 1
+		end
+	end
+	Rfa_preview_level = level or 1
+	for i, name in ipairs({"stat_fav_weapon"}) do	-- (the gun grids behind the old weapon icon stay hidden: cleaner)
+		local object = vint_object_find(name)
+		if object ~= nil and object ~= 0 then
+			vint_set_property(object, "visible", true)
+		end
+	end
+	if Rfa_camo_title == false then
+		Rfa_camo_title = Vdo_base_object:new("stat_fav_weapon")
+		Rfa_camo_line = Vdo_base_object:clone(Rfa_camo_title.handle)
+		Rfa_camo_title:set_anchor(RFA_BAR_RIGHT - 3, RFA_CAMO_TEXT_Y)
+		Rfa_camo_line:set_anchor(RFA_BAR_RIGHT - 3, RFA_CAMO_TEXT_Y + 22)
+		Rfa_camo_title:set_color(150, 150, 150)
+		Rfa_camo_line:set_color(230, 230, 230)
+	end
+	Rfa_camo_title:set_text(title)
+	Rfa_camo_line:set_text(text)
+	Rfa_camo_line:set_visible(true)
+	Rfa_preview_camo = camo
+	local picture = Vdo_base_object:new("fav_weapon_map")
+	picture:set_anchor(RFA_CAMO_SWATCH_X, RFA_CAMO_SWATCH_Y)
+	picture:set_visible(false)
+	if camo > 0 and Rfa_preview_thread == INVALID_THREAD_HANDLE then
+		picture:set_scale(RFA_PREVIEW_SCALE, RFA_PREVIEW_SCALE)
+		Rfa_preview_thread = thread_new("ui_mp_playerstats_rfa_preview_spin")
+	end
+end
+
+-- RFA-Mod: the next camo's swatch (an animated one's frames in turn; a wait by frames when the clock's stopped: delay
+-- waits on the frame time alone).
+function ui_mp_playerstats_rfa_preview_spin()
+	local picture = Vdo_base_object:new("fav_weapon_map")
+	local frame = 0
+	local shown = ""
+	while true do
+		local wait = 0.25
+		local unlock_name, at, name, frames, frame_ms = rfa_next_unlock(Rfa_preview_level, frame)	-- (with its padlock: not his yet)
+		if name ~= nil and name ~= "" then
+			if name ~= shown then
+				picture:set_image(name)
+				shown = name
+			end
+			picture:set_visible(true)
+		else
+			picture:set_visible(false)
+		end
+		if frames ~= nil and frames > 0 then
+			frame = frame + 1
+			if frame_ms ~= nil and frame_ms > 0 then
+				wait = frame_ms / 1000
+			end
+		end
+		local waited = 0
+		repeat
+			thread_yield()
+			local dt = get_frame_time()
+			if dt == nil or dt <= 0 then
+				dt = 1 / 60
+			end
+			waited = waited + dt
+		until waited >= wait
 	end
 end
 
 function ui_mp_playerstats_cleanup()
 	rf4_popup_close()
+	ui_mp_playerstats_rfa_vote_keeper_stop()	-- RFA-Mod
 	
 	Input_tracker:subscribe(false)
 	if Mouse_input_tracker ~= nil then
@@ -284,6 +544,10 @@ function ui_mp_playerstats_cleanup()
 	
 	thread_kill(Mp_stats_muted_monitor_thread_handle)
 	Mp_stats_muted_monitor_thread_handle = INVALID_THREAD_HANDLE
+	if Rfa_preview_thread ~= INVALID_THREAD_HANDLE then	-- RFA-Mod
+		thread_kill(Rfa_preview_thread)
+		Rfa_preview_thread = INVALID_THREAD_HANDLE
+	end
 end
 
 function ui_mp_playerstats_finishclose()
@@ -381,6 +645,19 @@ function set_stat_options(select_mute_option, select_kicking_id)
 		end
 	end
 
+	-- RFA-Mod: the player's own Anarchy card: RESET PROGRESS after the profile's line (asks first: YES / NO)
+	Rfa_reset_option = 0
+	if ui_mp_playerstats_rfa_is_anarchy() and _GetAnyGlobalSilent("rfa_anarchy_reset_progress") ~= nil
+		and multi_is_same_player(multi_get_local_player_multi_game_handle(), Current_player_multi_handle) == true then
+		local with_reset = {}
+		for i, option in ipairs(stat_options) do
+			with_reset[i] = option
+		end
+		with_reset[#with_reset + 1] = "RESET PROGRESS"
+		Rfa_reset_option = #with_reset
+		stat_options = with_reset
+	end
+
 	if #stat_options > 0 then
 		Stat_options_list:set_visible(true)
 		Stat_options_list:draw_items(stat_options, selected_option_index, 250, 5)
@@ -419,6 +696,14 @@ function ui_mp_playerstats_button_a(event, acceleration)
 	
 	play_ui_sound( "INT_SELECT" )
 	local selected_id = Stat_options_list:get_selection()
+	if Rfa_reset_option > 0 and selected_id == Rfa_reset_option then	-- RFA-Mod: RESET PROGRESS, once he's sure
+		if Mouse_input_tracker ~= nil then
+			Mouse_input_tracker:subscribe(false)
+		end
+		rf4_popup_create("ARE YOU SURE? This resets your Anarchy level to 1 and takes away every camo and reticle you've unlocked or bought. Your salvage, kills and deaths stay. It can't be undone here.",
+			"ui_mp_playerstats_rfa_reset_confirm", {"YES", "NO"}, 2)
+		return
+	end
 	if mp_is_syslink() and not is_pc() then
 		selected_id = selected_id + 1
 	end
@@ -647,6 +932,23 @@ function ui_mp_playerstats_populate(player_multi_handle, player_name_val, player
 	end
 end
 
+-- RFA-Mod: RESET PROGRESS answered: YES (1) resets it (the loader's rfa_anarchy_reset_progress) and the card shows it.
+Rfa_reset_option = 0
+Rfa_card_name = false	-- (the card's player, for showing it again)
+function ui_mp_playerstats_rfa_reset_confirm(return_value)
+	if Mouse_input_tracker ~= nil then
+		Mouse_input_tracker:subscribe(true)
+	end
+	if return_value ~= 1 then
+		return
+	end
+	rfa_anarchy_reset_progress()
+	play_ui_sound("INT_SELECT")
+	if Rfa_card_name ~= false then
+		ui_mp_playerstats_rfa_level(Rfa_card_name)
+	end
+end
+
 function kick_player_confirm(return_value)
 	if Mouse_input_tracker ~= nil then
 		Mouse_input_tracker:subscribe(true)
@@ -698,4 +1000,41 @@ function ui_mp_playerstats_monitor_mute_status_thread()
 		delay(.5)
 	end
 
+end
+
+-- RFA-Mod: the lobby's map vote keeps counting while this screen is open from the lobby (the lobby's script is
+-- unloaded meanwhile): the loader's vote is kept up from here (the host's countdown and the votes put in the lobby's data, a
+-- joiner's read), and when the host's countdown reaches 0 this screen closes so the lobby starts the match. (Frames
+-- counted, not delay(): the clock can stand still.)
+Rfa_vote_keeper = false
+function ui_mp_playerstats_rfa_vote_keeper_start()
+	if _GetAnyGlobalSilent("rfa_anarchy_vote_state") == nil then	-- (the lobby itself is unloaded while this screen shows; in a match there's no round)
+		return
+	end
+	Rfa_vote_keeper = thread_new("ui_mp_playerstats_rfa_vote_keeper")
+end
+function ui_mp_playerstats_rfa_vote_keeper()
+	local state = _GetAnyGlobalSilent("rfa_anarchy_vote_state")
+	local is_host = _GetAnyGlobalSilent("mp_is_host")
+	while true do
+		for i = 1, 10 do
+			thread_yield()
+		end
+		local host = false
+		if is_host ~= nil then
+			host = is_host()
+		end
+		local on, seconds, n1, n2, n3, f1, f2, f3, c1, c2, c3, vetoes, players, mine, vetoed, rerolled, round, voting = state(host)
+		if on and voting and host and seconds <= 0 then
+			Rfa_vote_keeper = false
+			ui_mp_playerstats_button_b(true)
+			return
+		end
+	end
+end
+function ui_mp_playerstats_rfa_vote_keeper_stop()
+	if Rfa_vote_keeper ~= false then
+		thread_kill(Rfa_vote_keeper)
+		Rfa_vote_keeper = false
+	end
 end

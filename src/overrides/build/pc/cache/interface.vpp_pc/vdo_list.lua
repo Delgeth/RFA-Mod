@@ -163,6 +163,22 @@ function Vdo_list:rfa_scroll_to(index) -- [RFA]
 		data.window_start = index - RFA_LIST_SHOWN + 1 -- [RFA]
 	end -- [RFA]
 	local window_end = data.window_start + RFA_LIST_SHOWN - 1 -- [RFA]
+	local inputs = data.rfa_inputs -- [RFA] (the choices scrolled into view get their inputs now, once each)
+	if inputs ~= nil then -- [RFA]
+		local any = false -- [RFA]
+		for i = data.window_start, window_end do -- [RFA]
+			local button = data.buttons[i] -- [RFA]
+			if button ~= nil and not inputs.added[i] then -- [RFA]
+				inputs.tracker:add_mouse_input("mouse_click", inputs.click, inputs.priority, button.handle) -- [RFA]
+				inputs.tracker:add_mouse_input("mouse_move", inputs.move, inputs.priority, button.handle) -- [RFA]
+				inputs.added[i] = true -- [RFA]
+				any = true -- [RFA]
+			end -- [RFA]
+		end -- [RFA]
+		if any then -- [RFA]
+			inputs.tracker:subscribe(true) -- [RFA]
+		end -- [RFA]
+	end -- [RFA]
 	for i, button in pairs(data.buttons) do -- [RFA]
 		local shown = (i >= data.window_start and i <= window_end) -- [RFA]
 		button:set_property("visible", shown) -- [RFA]
@@ -210,8 +226,17 @@ function Vdo_list:add_mouse_input(func_prefix, Input_tracker, priority)
 	local mouse_click_function = func_prefix.."_mouse_click"
 	local mouse_move_function = func_prefix.."_mouse_move"
 
+	-- [RFA] A long list (more than RFA_LIST_SHOWN) gets inputs for the choices in view only, and for others as they
+	-- [RFA] scroll into view (rfa_scroll_to): every choice's at once ran Vint out of input subscriptions with Anarchy's
+	-- [RFA] four weapon lists (23 choices, 46 subscriptions each time one opened; 2026-12-24).
+	local data = self.list_data -- [RFA]
+	data.rfa_inputs = {tracker = Input_tracker, click = mouse_click_function, move = mouse_move_function, priority = priority, added = {}} -- [RFA]
 	for idx, button in pairs(self.list_data.buttons) do
-		Input_tracker:add_mouse_input("mouse_click", mouse_click_function, priority, button.handle)
-		Input_tracker:add_mouse_input("mouse_move", mouse_move_function, priority, button.handle)
+		if data.num_buttons == nil or data.num_buttons <= RFA_LIST_SHOWN or data.window_start == nil -- [RFA]
+			or (idx >= data.window_start and idx <= data.window_start + RFA_LIST_SHOWN - 1) then -- [RFA]
+			Input_tracker:add_mouse_input("mouse_click", mouse_click_function, priority, button.handle)
+			Input_tracker:add_mouse_input("mouse_move", mouse_move_function, priority, button.handle)
+			data.rfa_inputs.added[idx] = true -- [RFA]
+		end -- [RFA]
 	end
 end

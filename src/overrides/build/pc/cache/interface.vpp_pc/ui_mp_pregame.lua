@@ -38,6 +38,43 @@ function ui_mp_pregame_rfa_anarchy()
 	Screen_data.mode_icons = {{"map_icon_skull", "nano_circle_2"}}
 	Screen_data.mode_icon_info = {{"ANARCHY", "A FREE-FOR-ALL FESTIVAL OF DESTRUCTION."}}
 	Screen_data.mode_info = {"THE PLAYER WITH THE MOST KILLS WINS.", "SELF-INFLICTED DEATHS SUBTRACT FROM YOUR SCORE."}
+	if rfa_anarchy_team ~= nil then	-- (Team Anarchy: RFG's own lines for it)
+		local mode, team = rfa_anarchy_team()
+		if mode >= 1 and mode <= 3 then
+			local side = "RED FACTION"
+			if team == 1 then
+				side = "THE CULTISTS"
+			end
+			Screen_data.mode_name = "TEAM ANARCHY"
+			Screen_data.mode_icon_info = {{"TEAM ANARCHY", "TWO TEAMS, ONE BATTLEFIELD. YOU ARE ON " .. side .. "."}}
+			Screen_data.mode_info = {"THE TEAM WITH THE MOST KILLS WINS.", "TEAMMATES CAN'T HURT EACH OTHER."}
+			limits = ""
+			if limit ~= nil and limit > 0 then
+				limits = "FIRST TEAM TO " .. limit .. " KILLS WINS."
+			end
+			if mode == 3 then	-- (Capture the Flag)
+				Screen_data.mode_name = "CAPTURE THE FLAG"
+				Screen_data.mode_icon_info = {{"CAPTURE THE FLAG", "STEAL THEIR FLAG, BRING IT HOME. YOU ARE ON " .. side .. "."}}
+				Screen_data.mode_info = {"TAKE THE ENEMY FLAG TO YOUR BASE WHILE YOUR OWN FLAG IS THERE.", "TOUCH YOUR DROPPED FLAG TO SEND IT HOME."}
+				limits = ""
+				if limit ~= nil and limit > 0 then
+					limits = "FIRST TEAM TO " .. limit .. " CAPTURES WINS."
+				end
+			end
+			if mode == 2 then	-- (Damage Control: RFG's king of the hill)
+				Screen_data.mode_name = "DAMAGE CONTROL"
+				Screen_data.mode_icon_info = {{"DAMAGE CONTROL", "HOLD THE CONTROL POINTS. YOU ARE ON " .. side .. "."}}
+				Screen_data.mode_info = {"STAND IN A POINT TO TAKE IT. EACH POINT YOUR TEAM HOLDS SCORES.", "THE TEAM WITH THE MOST POINTS WINS."}
+				limits = ""
+				if limit ~= nil and limit > 0 then
+					limits = "FIRST TEAM TO " .. limit .. " POINTS WINS."
+				end
+			end
+			if minutes ~= nil and minutes > 0 then
+				limits = limits .. (limits ~= "" and " " or "") .. "TIME LIMIT: " .. minutes .. " MINUTES."
+			end
+		end
+	end
 	if limits ~= "" then
 		Screen_data.mode_info[3] = limits
 	end

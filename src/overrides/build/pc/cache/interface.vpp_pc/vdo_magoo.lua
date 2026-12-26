@@ -301,6 +301,9 @@ function vdo_magoo_rfa_stop_hive_thread()
 end
 
 function vdo_magoo_rfa_is_extermination()
+	if vdo_magoo_rfa_is_anarchy() then
+		return false	-- (an Anarchy match on an Extermination level: Anarchy's counter, not the hives)
+	end
 	return rfa_is_extermination_level ~= nil and rfa_extermination_hives_destroyed ~= nil and rfa_extermination_hive_target ~= nil
 		and rfa_is_extermination_level() == true and rfa_extermination_hive_target() > 0
 end
@@ -331,6 +334,175 @@ function vdo_magoo_rfa_is_anarchy()
 	return playing == true
 end
 
+-- RFA-Mod: a team's logo (the team modes) for a text's markup: Red Faction's star and fist, the blue team's EDF badge
+-- (Armageddon's own white badge pictures, as the loader's rfa_anarchy_logos names them), in the team's colour.
+function vdo_magoo_rfa_logo(team, scale)
+	local logos = _GetAnyGlobalSilent("rfa_anarchy_logos")
+	if logos == nil or (team ~= 0 and team ~= 1) then
+		return ""
+	end
+	local red, blue, size = logos()
+	if red == nil or blue == nil then
+		return ""
+	end
+	scale = (scale or 0.5) * (size or 1)
+	local picture = blue
+	local colour = "#4090FF"
+	if team == 0 then
+		picture = red
+		colour = "#FF5040"
+	end
+	return "[color:" .. colour .. "][format][scale:" .. (scale or 0.5) .. "][image:" .. picture .. "][/format][color:#FFFFFF] "
+end
+
+-- RFA-Mod: Damage Control's points for the HUD: the letters "A  B  C", each in its owner's colour (white: no one's), and
+-- what the player's doing in one: "TAKING B 45%", "HOLDING B" ("" in none).
+RFA_POINT_COLOURS = {[-1] = "[color:#FFFFFF]", [0] = "[color:#FF5040]", [1] = "[color:#4090FF]"}
+function vdo_magoo_rfa_points()
+	local points = _GetAnyGlobalSilent("rfa_anarchy_points")
+	if points == nil then
+		return "", ""
+	end
+	local count, mine, o1, p1, o2, p2, o3, p3 = points()
+	if count == nil or count < 1 then
+		return "", ""
+	end
+	local owners = {o1, o2, o3}
+	local progress = {p1, p2, p3}
+	local letters = {"A", "B", "C"}
+	local text = ""
+	for i = 1, count do
+		local colour = RFA_POINT_COLOURS[owners[i]] or "[color:#FFFFFF]"
+		if i > 1 then
+			text = text .. "   "
+		end
+		text = text .. colour .. letters[i]
+	end
+	text = text .. "[color:#FFFFFF]"
+	local doing = ""
+	if mine ~= nil and mine >= 1 and mine <= count then
+		local p = progress[mine] or 0
+		if p < 0 then
+			p = -p
+		end
+		if p >= 100 then
+			doing = "HOLDING " .. letters[mine]
+		else
+			doing = "TAKING " .. letters[mine] .. "  " .. p .. "%"
+		end
+	end
+	return text, doing
+end
+
+-- RFA-Mod: Capture the Flag's flags for the HUD: each team's flag's state (HOME, TAKEN, DROP n: the seconds before it
+-- goes home), and whether the player carries one.
+function vdo_magoo_rfa_flags()
+	local flags = _GetAnyGlobalSilent("rfa_anarchy_flags")
+	if flags == nil then
+		return "", "", false
+	end
+	local s0, mine0, secs0, s1, mine1, secs1 = flags()
+	if s0 == nil or s0 < 0 then
+		return "", "", false
+	end
+	local function state(s, secs)
+		if s == 1 then
+			return "TAKEN"
+		elseif s == 2 then
+			return "DROP " .. (secs or 0)
+		end
+		return "HOME"
+	end
+	return state(s0, secs0), state(s1, secs1), (mine0 or mine1) == true
+end
+
+-- RFA-Mod: a magoo line lined up on the right (its right end where the game's "TIME LEFT  10:00" ends on magoo_line_1),
+-- dy over or under magoo_line_1's own place; hidden for no text.
+RFA_COUNT_GAP = 10	-- (the kill counter's gap left of its icon)
+RFA_TEAMS_LINE_BELOW = 100	-- (the teams' line: under the counter and its label)
+function Vdo_magoo:rfa_right_line(line, text, dy)
+	if self.rfa_line_x == nil then
+		local first = Vdo_magoo_line:new("magoo_line_1", self.handle)
+		self.rfa_line_x, self.rfa_line_y = first:get_property("anchor")
+		first:update(WIDGET_TYPE_TEXT, "TIME LEFT  10:00")
+		local first_label = Vdo_base_object:new("label", first.handle)
+		self.rfa_line_fit = first_label:get_screen_size() or 0
+	end
+	if text == nil or text == "" then
+		line:set_visible(false)
+		return
+	end
+	line:update(WIDGET_TYPE_TEXT, text)
+	line:set_visible(true)
+	local label = Vdo_base_object:new("label", line.handle)
+	local w = label:get_screen_size() or 0
+	local x = self.rfa_line_x + self.rfa_line_fit - w
+	line:set_property("anchor", x, self.rfa_line_y + dy)
+end
+
+-- RFA-Mod: the teams' line under the counter: each team's logo (a picture of its own, RFA_TEAM_LOGO across: the logos
+-- in a text's markup stayed small whatever their scale) and its score, lined up on the right as the other lines.
+-- Made on magoo_line_2 (its own text and box hidden): the logos copies of the counter's icon, the scores copies of
+-- magoo_line_1's text.
+RFA_TEAM_LOGO = 36
+RFA_TEAM_LOGO_GAP = 6
+RFA_TEAM_GAP = 30
+function Vdo_magoo:rfa_teams_line(line, scores)
+	local parts = self.rfa_team_parts
+	if scores == nil or self.rfa_line_x == nil then
+		line:set_visible(false)
+		return
+	end
+	local logos = _GetAnyGlobalSilent("rfa_anarchy_logos")
+	local red_pic, blue_pic = nil, nil
+	if logos ~= nil then
+		red_pic, blue_pic = logos()
+	end
+	if parts == nil then
+		local text_from = Vdo_base_object:new("label", Vdo_magoo_line:new("magoo_line_1", self.handle).handle)
+		local icon_from = Vdo_base_object:new("iw_icon", self.icon_objects[RFA_HIVE_LINE].handle)
+		Vdo_base_object:new("label", line.handle):set_visible(false)
+		Vdo_base_object:new("label_shdw", line.handle):set_visible(false)
+		Vdo_base_object:new("label_bg", line.handle):set_visible(false)
+		Vdo_base_object:new("percent_grp", line.handle):set_visible(false)
+		Vdo_base_object:new("meter_grp", line.handle):set_visible(false)
+		parts = {}
+		parts.logos = {Vdo_base_object:clone(icon_from.handle, line.handle), Vdo_base_object:clone(icon_from.handle, line.handle)}
+		parts.texts = {Vdo_base_object:clone(text_from.handle, line.handle), Vdo_base_object:clone(text_from.handle, line.handle)}
+		for i = 1, 2 do
+			parts.logos[i]:set_property("auto_offset", "c")
+			parts.texts[i]:set_property("auto_offset", "w")
+			parts.texts[i]:set_visible(true)
+		end
+		self.rfa_team_parts = parts
+	end
+	line:set_visible(true)
+	line:set_property("anchor", self.rfa_line_x, self.rfa_line_y + RFA_TEAMS_LINE_BELOW)
+	local pictures = {red_pic, blue_pic}
+	local tints = {{255, 80, 64}, {64, 144, 255}}
+	local x = self.rfa_line_fit	-- (the right end; from the right: blue's score, blue's logo, the gap, red's score, red's logo)
+	local mid = 11
+	for i = 2, 1, -1 do
+		local text = parts.texts[i]
+		text:set_text(scores[i])
+		local w = text:get_screen_size() or 0
+		x = x - w
+		text:set_anchor(x, mid)
+		local logo = parts.logos[i]
+		if pictures[i] ~= nil then
+			logo:set_image(pictures[i])
+			logo:set_actual_size(RFA_TEAM_LOGO, RFA_TEAM_LOGO)
+			logo:set_color(tints[i][1], tints[i][2], tints[i][3])
+			logo:set_anchor(x - RFA_TEAM_LOGO_GAP - RFA_TEAM_LOGO / 2, mid)
+			logo:set_visible(true)
+			x = x - RFA_TEAM_LOGO_GAP - RFA_TEAM_LOGO
+		else
+			logo:set_visible(false)
+		end
+		x = x - RFA_TEAM_GAP
+	end
+end
+
 function Vdo_magoo:rfa_draw_anarchy()
 	local playing, kills, limit, seconds = rfa_anarchy_hud()
 	self:set_visible(true)	-- (no objective keeps the magoo up in Anarchy: it's up for the round timer)
@@ -345,23 +517,86 @@ function Vdo_magoo:rfa_draw_anarchy()
 	self.icon_objects[RFA_HIVE_LINE]:set_visible(true)
 	local grp_x, grp_y = self.magoo_updates_grp:get_property("anchor")
 	self.magoo_updates_grp:set_property("anchor", grp_x, 515)
-	self.icon_objects[RFA_HIVE_LINE]:draw(kills, limit, "map_icon_skull", "KILLS")	-- (a skull: kills)
+	-- The counter: the mode's own icon, your score (yours, or your team's) of the limit, and a short label: Anarchy
+	-- KILLS (a skull); the team modes both teams' logos and scores (Team Anarchy a crosshair, Damage Control the
+	-- defend shield, Capture the Flag the waypoint flag). What's going on in the mode (the points, the flags) goes on
+	-- the line under it, after the time.
+	-- The layout, top to bottom, every line lined up on the right: the time; the counter (the mode's own icon, your
+	-- score, or your team's, of the limit) with a short label under it (KILLS, CAPTURES, the points' letters, or what
+	-- you're doing: TAKING B 45%, CARRYING THE FLAG); then, in the team modes, the teams' line: each team's logo and
+	-- score (and its flag's state). Short lines, so none wraps or runs off the screen.
+	local label = "KILLS"
+	local icon = "map_icon_skull"
+	local teams_line = nil
+	if rfa_anarchy_team ~= nil then
+		local mode, team, red, blue = rfa_anarchy_team()
+		if mode >= 1 and mode <= 3 then
+			if team == 1 then
+				kills = blue
+			else
+				kills = red
+			end
+			local red_extra, blue_extra = "", ""
+			if mode == 1 then
+				icon = "map_icon_kill"
+				label = "TEAM KILLS"
+			elseif mode == 2 then
+				icon = "map_icon_defend"
+				local letters, doing = vdo_magoo_rfa_points()
+				label = letters
+				if doing ~= "" then
+					label = doing
+				end
+			elseif mode == 3 then
+				icon = "map_icon_waypoint"
+				label = "CAPTURES"
+				local red_state, blue_state, carrying = vdo_magoo_rfa_flags()
+				if carrying then
+					label = "[color:#FFD040]CARRYING THE FLAG[color:#FFFFFF]"
+				end
+				if red_state ~= "" then
+					red_extra, blue_extra = "  " .. red_state, "  " .. blue_state
+				end
+			end
+			teams_line = {"[color:#FF5040]" .. red .. red_extra .. "[color:#FFFFFF]", "[color:#4090FF]" .. blue .. blue_extra .. "[color:#FFFFFF]"}
+		end
+	end
+	local widget = self.icon_objects[RFA_HIVE_LINE]
+	widget:draw(kills, limit, icon, label)
+	local widget_label = Vdo_base_object:new("iw_label", widget.handle)
+	widget_label:set_scale(1, 1)
+	local widget_tech = Vdo_base_object:new("iw_tech", widget.handle)
+	widget_tech:set_visible(false)	-- (the bracket mark by the label: it sat in the team scores)
+	local widget_num = Vdo_base_object:new("iw_num", widget.handle)
+	local count_text = kills .. "/" .. limit
+	if #count_text >= 6 then
+		widget_num:set_scale(0.7, 0.7)
+	elseif #count_text >= 5 then
+		widget_num:set_scale(0.82, 0.82)
+	else
+		widget_num:set_scale(0.9, 0.9)
+	end
+	-- (a gap between the count and the icon: "0/15" ran into the crosshair, 2026-12-24; the count's own place kept
+	-- once and moved RFA_COUNT_GAP left of it)
+	if self.rfa_num_x == nil then
+		self.rfa_num_x, self.rfa_num_y = widget_num:get_property("anchor")
+	end
+	widget_num:set_property("anchor", self.rfa_num_x - RFA_COUNT_GAP, self.rfa_num_y)
 	local timer_line = Vdo_magoo_line:new("magoo_line_2", self.handle)
-	timer_line:set_visible(false)
 	local text_line = Vdo_magoo_line:new("magoo_line_1", self.handle)
 	local respawn = -1
 	if rfa_anarchy_respawn ~= nil then
 		respawn = rfa_anarchy_respawn()
 	end
 	vdo_magoo_rfa_respawn_countdown(respawn)
+	local time_text = ""
 	if seconds ~= nil and seconds >= 0 then
 		local s = seconds % 60
 		local m = (seconds - s) / 60
-		text_line:update(WIDGET_TYPE_TEXT, "TIME LEFT  " .. m .. (s < 10 and ":0" or ":") .. s)
-		text_line:set_visible(true)
-	else
-		text_line:set_visible(false)
+		time_text = "TIME LEFT  " .. m .. (s < 10 and ":0" or ":") .. s
 	end
+	self:rfa_right_line(text_line, time_text, 0)
+	self:rfa_teams_line(timer_line, teams_line)
 	-- No lives in Anarchy (the HUD's Infestation lives counter)
 	local hud = vint_document_find("ui_hud")
 	if hud ~= nil and hud ~= 0 then

@@ -5,7 +5,8 @@
 -- Rfa_options_page set to "experimentals", which makes it show RFA-Mod's own settings (see
 -- ui_options_gameplay.lua). In the Guerrilla world, SAVE GAME saves the moment you're in (guerrilla_save's
 -- rfg_save_can_save, rfg_save_game and rfg_save_state), and HANDBOOK opens Guerrilla's handbook (guerrilla_hud's
--- rfg_handbook_available and rfg_handbook_open). Every line we added or changed is marked [RFA]; everything else is the
+-- rfg_handbook_available and rfg_handbook_open). CAMOS opens the Anarchy lobby's CAMOS screen (ui_mp_map_select.lua,
+-- after the loader's rfa_anarchy_camo_screen(true)): the weapons, each section's camos in a dropdown, the gun turning. Every line we added or changed is marked [RFA]; everything else is the
 -- game's original script. Only the [RFA] lines are this project's (GNU GPL version 3 or later, see
 -- LICENSE); the rest belongs to the game's owners. To compare with the original, extract it with the
 -- editor.
@@ -28,6 +29,17 @@ local CHEATS_ID					= 11
 local PLAYER_STATS_ID			= 12
 local RFG_SAVE_GAME_ID			= 13 -- [RFA] SAVE GAME in the Guerrilla world (guerrilla_save)
 local RFG_HANDBOOK_ID			= 14 -- [RFA] HANDBOOK in the Guerrilla world (guerrilla_hud)
+local RFA_CAMOS_ID				= 15 -- [RFA] CAMOS in an Anarchy match: the camos you own, to change each weapon's
+local RFA_CUSTOMIZE_ID			= 16 -- [RFA] CUSTOMIZATION: CAMOS and RETICLES
+local RFA_RETICLES_ID			= 17 -- [RFA] CUSTOMIZATION > RETICLES (ui_mp_map_select.lua's reticles screen)
+local RFA_TEST_UNLOCK_ID		= 18 -- [RFA] TEST UNLOCK POPUP: one of the mid-match unlock popups, to see it (the loader's rfa_unlock_test)
+local RFA_CAMO_ITEM_ID			= 300 -- [RFA] 300 + the camo (the loader's rfa_anarchy_camo_info; 300 none)
+local RFA_CAMO_WEAPON_ID		= 400 -- [RFA] 400 + the weapon (the loader's rfa_anarchy_camo_weapon)
+local RFA_CAMO_MORE_ID			= 398 -- [RFA] MORE: the next page of a long list
+local RFA_CAMO_NOTHING_ID		= 399 -- [RFA] (a line that does nothing)
+local RFA_CAMO_PAGE				= 9 -- [RFA] lines a page
+Rfa_camo_weapon = 0 -- [RFA] the weapon whose camos are listed (0: the weapons are)
+Rfa_camo_page = 1 -- [RFA]
 
 -- Options menu
 local OPTIONS_CONTROLS_ID		= 101
@@ -44,6 +56,8 @@ local EXTRAS_AUDIO_LOGS_ID		= 202
 local PAUSE_MENU_TIER			= 1
 local OPTIONS_TIER				= 2
 local EXTRAS_TIER					= 3
+local RFA_CAMOS_TIER				= 4 -- [RFA]
+local RFA_CUSTOMIZE_TIER			= 5 -- [RFA]
 
 -- Demo Mode
 local DEMO_MODE = false
@@ -288,6 +302,15 @@ function ui_pause_menu_construct_top_menu_from_flags()
 	if mp_is_multiplayer() then
 		-- Set up the online version of the pause menu
 		Hint_bar:set_header("MENU_OPTIONS_UC")
+		if ui_pause_menu_rfa_anarchy() then -- [RFA] Anarchy: CAMOS first
+			tack_on_infos({ {label = "CUSTOMIZATION", id = RFA_CUSTOMIZE_ID} }) -- [RFA] (CAMOS and RETICLES)
+			if _GetAnyGlobalSilent("rfa_unlock_test") ~= nil then -- [RFA]
+				tack_on_infos({ {label = "TEST UNLOCK POPUP", id = RFA_TEST_UNLOCK_ID} }) -- [RFA]
+			end -- [RFA]
+		end -- [RFA]
+		if not ui_pause_menu_rfa_anarchy() and ui_pause_menu_rfa_camos_here() then -- [RFA] camos game wide: CAMOS first
+			tack_on_infos({ {label = "CUSTOMIZATION", id = RFA_CUSTOMIZE_ID} }) -- [RFA] (CAMOS and RETICLES)
+		end -- [RFA]
 		if mp_is_host() then
 			tack_on_infos(MENU_INFOS.MULTIPLAYER_HOST)
 		else
@@ -297,6 +320,9 @@ function ui_pause_menu_construct_top_menu_from_flags()
 	elseif rf4_wrecking_crew_is_initialized() then
 		-- Set up the wrecking crew version of the pause menu
 		Hint_bar:set_header("MENU_PAUSED")
+		if ui_pause_menu_rfa_camos_here() then -- [RFA] camos game wide: CAMOS first
+			tack_on_infos({ {label = "CUSTOMIZATION", id = RFA_CUSTOMIZE_ID} }) -- [RFA] (CAMOS and RETICLES)
+		end -- [RFA]
 
 		if rf4_cheats_options_allow_cheats_screen() then
 			tack_on_infos(MENU_INFOS.WRECKING_CREW_CHEATS)
@@ -315,11 +341,16 @@ function ui_pause_menu_construct_top_menu_from_flags()
 		else
 			-- [RFA] In the Guerrilla world, Guerrilla's handbook first, as its pause menu had it: rfg_handbook_available()
 			-- [RFA] says whether it shows there, and its word (guerrilla_hud); nil without that mod
+			local rfa_guerrilla = false -- [RFA]
 			if rfg_handbook_available ~= nil then -- [RFA]
 				local rfg_handbook, rfg_handbook_label = rfg_handbook_available() -- [RFA]
 				if rfg_handbook == true then -- [RFA]
 					tack_on_infos({ {label = rfg_handbook_label, id = RFG_HANDBOOK_ID} }) -- [RFA]
+					rfa_guerrilla = true -- [RFA]
 				end -- [RFA]
+			end -- [RFA]
+			if not rfa_guerrilla and ui_pause_menu_rfa_camos_here() then -- [RFA] camos game wide: CAMOS (not Guerrilla's guns)
+				tack_on_infos({ {label = "CUSTOMIZATION", id = RFA_CUSTOMIZE_ID} }) -- [RFA] (CAMOS and RETICLES)
 			end -- [RFA]
 
 			if is_signed_into_profile() then
@@ -441,6 +472,9 @@ function ui_pause_menu_initiate_return_to_lobby()
 	Input_tracker:subscribe(false)
 
 	local quit_string = "PLT_RETURN_TO_LOBBY_WARNING"
+	if ui_pause_menu_rfa_anarchy() then -- [RFA] Anarchy has no waves: the game's text speaks of the current wave
+		quit_string = "All players will be returned to the game lobby and the match will end with no winner. Are you sure you want to continue?" -- [RFA]
+	end -- [RFA]
 
 	-- Start the sequence by asking the player if they really want to quit
 	rf4_popup_create(quit_string, "ui_pause_menu_return_to_lobby_return", {"MENU_ACCEPT", "MENU_CANCEL"}, 2)
@@ -543,6 +577,43 @@ function ui_pause_menu_button_a(event, acceleration)
 
 	elseif current_id == OPTIONS_ID then
 		ui_pause_menu_change_tier(OPTIONS_TIER, 1)
+
+	elseif current_id == RFA_TEST_UNLOCK_ID then -- [RFA] a test popup, then back to the match to see it
+		rfa_unlock_test() -- [RFA]
+		pause_menu_reset_selections() -- [RFA]
+		rf4_pop_ui() -- [RFA]
+
+	elseif current_id == RFA_CUSTOMIZE_ID then -- [RFA] CAMOS and RETICLES
+		ui_pause_menu_change_tier(RFA_CUSTOMIZE_TIER, 1) -- [RFA]
+
+	elseif current_id == RFA_RETICLES_ID and _GetAnyGlobalSilent("rfa_reticle_screen") ~= nil then -- [RFA]
+		rfa_reticle_screen(true) -- [RFA] the reticles screen (ui_mp_map_select.lua's): the styles with previews, the colour
+		set_next_screen("ui_mp_map_select", PAUSE_MENU_TIER) -- [RFA]
+
+	elseif current_id == RFA_CAMOS_ID and _GetAnyGlobalSilent("rfa_anarchy_camo_screen") ~= nil and _GetAnyGlobalSilent("rfa_anarchy_camo_view") ~= nil then -- [RFA]
+		rfa_anarchy_camo_screen(true) -- [RFA] the lobby's CAMOS screen (ui_mp_map_select.lua's camos): the turning gun,
+		set_next_screen("ui_mp_map_select", PAUSE_MENU_TIER) -- [RFA] the sections' dropdowns, buying and equipping
+
+	elseif current_id == RFA_CAMOS_ID then -- [RFA] (a loader without that screen: the weapons with camos you own)
+		Rfa_camo_weapon = 0 -- [RFA]
+		Rfa_camo_page = 1 -- [RFA]
+		ui_pause_menu_change_tier(RFA_CAMOS_TIER, 1) -- [RFA]
+
+	elseif current_id >= RFA_CAMO_WEAPON_ID and current_id <= RFA_CAMO_WEAPON_ID + 64 then -- [RFA] a weapon: its camos
+		Rfa_camo_weapon = current_id - RFA_CAMO_WEAPON_ID -- [RFA]
+		Rfa_camo_page = 1 -- [RFA]
+		ui_pause_menu_rfa_redraw_camos(ui_pause_menu_rfa_equipped_line()) -- [RFA]
+
+	elseif current_id == RFA_CAMO_MORE_ID then -- [RFA] the next page (after the last, the first)
+		Rfa_camo_page = Rfa_camo_page + 1 -- [RFA]
+		ui_pause_menu_rfa_redraw_camos(1) -- [RFA]
+
+	elseif current_id >= RFA_CAMO_ITEM_ID and current_id <= RFA_CAMO_ITEM_ID + 64 then -- [RFA] a camo: equipped
+		local rfa_camo_equip_for = _GetAnyGlobalSilent("rfa_anarchy_camo_equip_for") -- [RFA] (at once, on that weapon)
+		if rfa_camo_equip_for ~= nil and Rfa_camo_weapon > 0 then -- [RFA]
+			rfa_camo_equip_for(Rfa_camo_weapon, current_id - RFA_CAMO_ITEM_ID) -- [RFA]
+		end -- [RFA]
+		ui_pause_menu_rfa_redraw_camos(Sub_list:get_selection()) -- [RFA]
 		
 	elseif current_id == PLAYER_STATS_ID then
 		set_next_screen("ui_sp_stats", PAUSE_MENU_TIER)
@@ -605,7 +676,12 @@ end
 function ui_pause_menu_button_b(event, acceleration)
 	if Tween_done == true then
 		play_ui_sound( "INT_BACK" )
-		if Global_last_pause_tier ~= PAUSE_MENU_TIER then
+		if Global_last_pause_tier == RFA_CAMOS_TIER and Rfa_camo_weapon > 0 then -- [RFA] a weapon's camos: back to the weapons
+			local weapon = Rfa_camo_weapon -- [RFA]
+			Rfa_camo_weapon = 0 -- [RFA]
+			Rfa_camo_page = 1 -- [RFA]
+			ui_pause_menu_rfa_redraw_camos(ui_pause_menu_rfa_weapon_line(weapon)) -- [RFA]
+		elseif Global_last_pause_tier ~= PAUSE_MENU_TIER then
 			ui_pause_menu_change_tier(PAUSE_MENU_TIER, Global_last_pause_option)
 		else
 			pause_menu_reset_selections()
@@ -674,6 +750,12 @@ function ui_pause_menu_change_tier(new_tier, current_option)
 		elseif Global_last_pause_tier == EXTRAS_TIER then
 			current_option = ui_pause_menu_get_option_from_infos(Top_menu_infos, EXTRAS_ID)
 			sub_infos = MENU_INFOS.EXTRAS_SUBMENU
+		elseif Global_last_pause_tier == RFA_CAMOS_TIER then -- [RFA]
+			current_option = ui_pause_menu_get_option_from_infos(Top_menu_infos, RFA_CUSTOMIZE_ID) -- [RFA]
+			sub_infos = ui_pause_menu_rfa_camo_infos() -- [RFA]
+		elseif Global_last_pause_tier == RFA_CUSTOMIZE_TIER then -- [RFA]
+			current_option = ui_pause_menu_get_option_from_infos(Top_menu_infos, RFA_CUSTOMIZE_ID) -- [RFA]
+			sub_infos = ui_pause_menu_rfa_customize_infos() -- [RFA]
 		else
 			sub_infos = Top_menu_infos
 		end
@@ -711,6 +793,10 @@ function ui_pause_menu_change_tier(new_tier, current_option)
 			sub_infos = MENU_INFOS.OPTIONS_SUBMENU
 		elseif new_tier == EXTRAS_TIER then
 			sub_infos = MENU_INFOS.EXTRAS_SUBMENU
+		elseif new_tier == RFA_CAMOS_TIER then -- [RFA]
+			sub_infos = ui_pause_menu_rfa_camo_infos() -- [RFA]
+		elseif new_tier == RFA_CUSTOMIZE_TIER then -- [RFA]
+			sub_infos = ui_pause_menu_rfa_customize_infos() -- [RFA]
 		end
 
 		Sub_list:set_property("scale", 1.0, 1.0)
@@ -823,3 +909,134 @@ function ui_pause_menu_reset_mask_size( list_num )
 		mask_bg2:set_property( "scale", Sub_list.w - mask_pad, -1*( Sub_list.h + mask_pad - corner_w ) )
 	end
 end
+
+-- [RFA] CAMOS in an Anarchy match (the loader's rfa_anarchy, rfa_anarchy_camo_weapon, _info, _equip_for): the weapons
+-- [RFA] you own camos for (bought in the Anarchy lobby's CAMOS), each with the camo it shows; a weapon selected, NONE and
+-- [RFA] each camo you own for it, the one equipped marked; selecting one equips it on that weapon, and the guns you hold
+-- [RFA] take it at once (the loader paints them; the other players see it too). A long list comes a page at a time
+-- [RFA] (MORE, last, shows the next). Back from a weapon's camos goes to the weapons.
+-- [RFA] Camos are game wide (the loader paints the player's guns in every mode): CAMOS shows wherever the loader has
+-- [RFA] them (bought in the Anarchy lobby's CAMOS, with Anarchy's salvage).
+function ui_pause_menu_rfa_camos_here() -- [RFA]
+	return _GetAnyGlobalSilent("rfa_anarchy_camo_info") ~= nil -- [RFA]
+end -- [RFA]
+
+function ui_pause_menu_rfa_anarchy() -- [RFA]
+	local rfa_anarchy = _GetAnyGlobalSilent("rfa_anarchy") -- [RFA]
+	return mp_is_multiplayer() and rfa_anarchy ~= nil and rfa_anarchy() == 1 and _GetAnyGlobalSilent("rfa_anarchy_camo_info") ~= nil -- [RFA]
+end -- [RFA]
+
+-- [RFA] Every line of the list now shown (the weapons, or a weapon's camos), before it's cut into pages.
+function ui_pause_menu_rfa_camo_lines() -- [RFA]
+	local lines = {} -- [RFA]
+	local rfa_weapon = _GetAnyGlobalSilent("rfa_anarchy_camo_weapon") -- [RFA]
+	local rfa_info = _GetAnyGlobalSilent("rfa_anarchy_camo_info") -- [RFA]
+	if rfa_weapon == nil or rfa_info == nil then -- [RFA]
+		return lines -- [RFA]
+	end -- [RFA]
+	if Rfa_camo_weapon == 0 then -- [RFA]
+		local name, equipped, weapons, owned = rfa_weapon(1) -- [RFA]
+		for weapon = 1, weapons do -- [RFA]
+			name, equipped, weapons, owned = rfa_weapon(weapon) -- [RFA]
+			if owned > 0 then -- [RFA]
+				lines[#lines + 1] = {label = name .. ":  " .. equipped, id = RFA_CAMO_WEAPON_ID + weapon} -- [RFA]
+			end -- [RFA]
+		end -- [RFA]
+		if #lines == 0 then -- [RFA]
+			lines[1] = {label = "NO CAMOS OWNED", id = RFA_CAMO_NOTHING_ID} -- [RFA]
+		end -- [RFA]
+	else -- [RFA]
+		local name, section, price, owned, equipped, count = rfa_info(Rfa_camo_weapon, 0) -- [RFA]
+		for camo = 0, count do -- [RFA]
+			name, section, price, owned, equipped = rfa_info(Rfa_camo_weapon, camo) -- [RFA]
+			if owned then -- [RFA]
+				local label = name -- [RFA]
+				if equipped then -- [RFA]
+					label = name .. "   EQUIPPED" -- [RFA]
+				end -- [RFA]
+				lines[#lines + 1] = {label = label, id = RFA_CAMO_ITEM_ID + camo} -- [RFA]
+			end -- [RFA]
+		end -- [RFA]
+	end -- [RFA]
+	return lines -- [RFA]
+end -- [RFA]
+
+-- [RFA] The page of it shown (Rfa_camo_page; past the last, the first again), MORE last when there are more.
+function ui_pause_menu_rfa_customize_infos() -- [RFA] CUSTOMIZATION's list: CAMOS, and RETICLES with a loader that has them
+	local infos = { {label = "CAMOS", id = RFA_CAMOS_ID} } -- [RFA]
+	if _GetAnyGlobalSilent("rfa_reticle_screen") ~= nil then -- [RFA]
+		infos[2] = {label = "RETICLES", id = RFA_RETICLES_ID} -- [RFA]
+	end -- [RFA]
+	return infos -- [RFA]
+end -- [RFA]
+
+function ui_pause_menu_rfa_camo_infos() -- [RFA]
+	local lines = ui_pause_menu_rfa_camo_lines() -- [RFA]
+	if #lines <= RFA_CAMO_PAGE + 1 then -- [RFA]
+		Rfa_camo_page = 1 -- [RFA]
+		return lines -- [RFA]
+	end -- [RFA]
+	local pages = floor((#lines + RFA_CAMO_PAGE - 1) / RFA_CAMO_PAGE) -- [RFA]
+	if Rfa_camo_page > pages or Rfa_camo_page < 1 then -- [RFA]
+		Rfa_camo_page = 1 -- [RFA]
+	end -- [RFA]
+	local infos = {} -- [RFA]
+	local first = (Rfa_camo_page - 1) * RFA_CAMO_PAGE -- [RFA]
+	for i = first + 1, first + RFA_CAMO_PAGE do -- [RFA]
+		if lines[i] ~= nil then -- [RFA]
+			infos[#infos + 1] = lines[i] -- [RFA]
+		end -- [RFA]
+	end -- [RFA]
+	infos[#infos + 1] = {label = "MORE (" .. Rfa_camo_page .. " OF " .. pages .. ")", id = RFA_CAMO_MORE_ID} -- [RFA]
+	return infos -- [RFA]
+end -- [RFA]
+
+-- [RFA] A weapon's camo list opened on the camo equipped: its page, and its line there (1 for NONE).
+function ui_pause_menu_rfa_equipped_line() -- [RFA]
+	local lines = ui_pause_menu_rfa_camo_lines() -- [RFA]
+	local rfa_info = _GetAnyGlobalSilent("rfa_anarchy_camo_info") -- [RFA]
+	for i, info in ipairs(lines) do -- [RFA]
+		local name, section, price, owned, equipped = rfa_info(Rfa_camo_weapon, info.id - RFA_CAMO_ITEM_ID) -- [RFA]
+		if equipped then -- [RFA]
+			return ui_pause_menu_rfa_page_to(lines, i) -- [RFA]
+		end -- [RFA]
+	end -- [RFA]
+	return 1 -- [RFA]
+end -- [RFA]
+
+-- [RFA] The weapons' list opened on a weapon: its page, and its line there.
+function ui_pause_menu_rfa_weapon_line(weapon) -- [RFA]
+	local lines = ui_pause_menu_rfa_camo_lines() -- [RFA]
+	for i, info in ipairs(lines) do -- [RFA]
+		if info.id == RFA_CAMO_WEAPON_ID + weapon then -- [RFA]
+			return ui_pause_menu_rfa_page_to(lines, i) -- [RFA]
+		end -- [RFA]
+	end -- [RFA]
+	return 1 -- [RFA]
+end -- [RFA]
+
+-- [RFA] Turns to the page line i of all the lines is on; its line on that page.
+function ui_pause_menu_rfa_page_to(lines, i) -- [RFA]
+	if #lines <= RFA_CAMO_PAGE + 1 then -- [RFA]
+		Rfa_camo_page = 1 -- [RFA]
+		return i -- [RFA]
+	end -- [RFA]
+	Rfa_camo_page = floor((i - 1) / RFA_CAMO_PAGE) + 1 -- [RFA]
+	return i - (Rfa_camo_page - 1) * RFA_CAMO_PAGE -- [RFA]
+end -- [RFA]
+
+-- [RFA] The list drawn again (a camo equipped, another weapon or page), the line given selected.
+function ui_pause_menu_rfa_redraw_camos(selection) -- [RFA]
+	if selection == nil or selection < 1 then -- [RFA]
+		selection = 1 -- [RFA]
+	end -- [RFA]
+	Sub_list:draw_items(ui_pause_menu_rfa_camo_infos(), selection) -- [RFA]
+	Sub_list:set_highlight(true) -- [RFA]
+	Sub_list.w, Sub_list.h = Sub_list:get_property("screen_size") -- [RFA] (another length: the backdrop fitted again)
+	ui_pause_menu_reset_mask_size(2) -- [RFA]
+	Global_last_pause_option = selection -- [RFA]
+	Mouse_input_tracker:remove_all() -- [RFA]
+	Sub_list:add_mouse_input("ui_pause_menu", Mouse_input_tracker) -- [RFA]
+	Hint_bar:add_mouse_input("ui_pause_menu", Mouse_input_tracker) -- [RFA]
+	Mouse_input_tracker:subscribe(true) -- [RFA]
+end -- [RFA]

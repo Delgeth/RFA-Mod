@@ -87,6 +87,12 @@ function Vdo_player_list:move_cursor( direction, is_index_set )
 		return
 	end
 
+	-- RFA-Mod: Team Anarchy: up and down go through the cards in the grouped order (Red Faction's players and bots,
+	-- then the Cultists'), the list scrolling to keep the one highlighted in view
+	if direction ~= 0 and not is_index_set and self:rfa_group_move(direction) then
+		return
+	end
+
 	-- RFA-Mod: Anarchy's bots come after the players: down past the last player moves onto them (rfa_bot_cursor, 1 the
 	-- first bot), and the list scrolls to keep the one highlighted in view
 	if self.rfa_bots ~= nil and #self.rfa_bots > 0 and direction ~= 0 and not is_index_set then
@@ -372,10 +378,17 @@ function Vdo_player_list:arrange_players()
 	-- Sort the slots
 	self:sort_slots()
 	
+	-- RFA-Mod: Team Anarchy groups the cards by team (rfa_team_colors): each card's place from its team
+	local player_places, bot_places = self:rfa_group_places(#self.slots, #rfa_bots)
+
 	-- Redraw the player list	
 	for idx, slot in ipairs(self.slots) do
-		self.slots[idx].graphic:set_anchor( x, y + ( item_spacing * (idx - 1) ) )
-		self.slots[idx].graphic:set_visible( idx >= first_shown and idx <= last_shown )
+		local place = idx
+		if player_places ~= nil and player_places[idx] ~= nil then
+			place = player_places[idx]
+		end
+		self.slots[idx].graphic:set_anchor( x, y + ( item_spacing * (place - 1) ) )
+		self.slots[idx].graphic:set_visible( place >= first_shown and place <= last_shown )
 	end	
 	
 	-- Draw any clones
@@ -391,8 +404,12 @@ function Vdo_player_list:arrange_players()
 
 	-- RFA-Mod: Anarchy's bots after the players
 	for i, line in ipairs( rfa_bots ) do
-		line:set_anchor( x, y + ( item_spacing * (current_slot - 1) ) )
-		line:set_visible( current_slot >= first_shown and current_slot <= last_shown )
+		local place = current_slot
+		if bot_places ~= nil and bot_places[i] ~= nil then
+			place = bot_places[i]
+		end
+		line:set_anchor( x, y + ( item_spacing * (place - 1) ) )
+		line:set_visible( place >= first_shown and place <= last_shown )
 		current_slot = current_slot + 1
 	end
 
@@ -473,13 +490,8 @@ function Vdo_player_list:add_mouse_input(func_prefix, Input_tracker, priority)
 			Input_tracker:add_mouse_input("mouse_move", mouse_move_function, priority, data.graphic.handle)
 		end
 	end
-	-- RFA-Mod: and Anarchy's bots (hover and click, as the players)
-	if self.rfa_bots then
-		for i, line in ipairs(self.rfa_bots) do
-			Input_tracker:add_mouse_input("mouse_click", mouse_click_function, priority, line.handle)
-			Input_tracker:add_mouse_input("mouse_move", mouse_move_function, priority, line.handle)
-		end
-	end
+	-- RFA-Mod: Anarchy's bots get no mouse inputs (they're shown only, not selectable): the game has a fixed number of
+	-- input subscriptions, and 24 bots' clicks and hovers used them all up ("vint out of input subscriptions", 2026-12-24).
 end
 
 ------------------- [[ RFA-Mod: Anarchy's bots ]] -----------------------
@@ -495,6 +507,22 @@ function Vdo_player_list:rfa_clear_bots()
 	self.rfa_bots = {}
 end
 
+-- RFA-Mod: the empty slots read SEARCHING FOR A PLAYER, with dots that come and go (dots: 0 to 4), lighter than the
+-- game's near-black EMPTY so they can be read.
+function Vdo_player_list:rfa_searching(dots)
+	if self.empty_clones == nil then
+		return
+	end
+	local text = "SEARCHING FOR A PLAYER"
+	for i = 1, dots do
+		text = text .. "."
+	end
+	for i, clone in ipairs(self.empty_clones) do
+		clone.name_text:set_text(text)
+		clone.name_text:set_color(140, 140, 140)
+	end
+end
+
 function Vdo_player_list:rfa_set_bots(bots)
 	self:rfa_clear_bots()
 	for i, bot in ipairs(bots) do
@@ -505,7 +533,8 @@ function Vdo_player_list:rfa_set_bots(bots)
 		line.badge_tech:set_visible(true)
 		line.headset_icon:set_visible(false)
 		line.host_icon:set_visible(false)
-		line.name_text:set_text( "[color:#3CDC46](BOT)[color:#FFFFFF] " .. bot.name )	-- (a bot, not a player; not in square brackets: the text's markup)
+		line.rfa_name_base = "[color:#3CDC46](BOT)[color:#FFFFFF] " .. bot.name
+		line.name_text:set_text( line.rfa_name_base )	-- (a bot, not a player; not in square brackets: the text's markup)
 		if bot.portrait ~= nil and bot.portrait ~= "" then
 			line.portrait:set_image( bot.portrait )
 			line.portrait:set_visible(true)
@@ -554,10 +583,270 @@ end
 -- RFA-Mod: the last Anarchy match's kills and deaths (rfa_anarchy_last_match) right beside a slot's emblem, "Previous Match:
 -- K/D: n.nn" over "KILLS: n   DEATHS: n", in two copies of the slot's name text; hidden when that player or bot wasn't in it (or there's been no
 -- match yet). line: a Vdo_player_line; name: the player's or bot's; is_bot: a bot's slot.
+-- RFA-Mod: Team Anarchy: each card's background in its team's colour, and the cards grouped by team: Red's players,
+-- Red's bots, then Blue's players and Blue's bots. The teams are the loader's (the host decides, from each player's
+-- TEAM pick: rfa_anarchy_lobby_team, rfa_anarchy_lobby_bot_team); before it has said, the players Red, Blue, Red...
+-- and the bots each to the team with fewer. Off (team_mode false), the cards as they were, in the game's order.
+-- Returns the players' names in the game's order (the loader's lobby order, rfa_anarchy_lobby_order: not the grouped one).
+-- RFA-Mod: a team's logo (the team modes) for a text's markup: Red Faction's star and fist, the blue team's EDF badge
+-- (Armageddon's own white badge pictures, as the loader's rfa_anarchy_logos names them), in the team's colour.
+function vdo_player_list_rfa_logo(team, scale)
+	local logos = _GetAnyGlobalSilent("rfa_anarchy_logos")
+	if logos == nil or (team ~= 0 and team ~= 1) then
+		return ""
+	end
+	local red, blue, size = logos()
+	if red == nil or blue == nil then
+		return ""
+	end
+	scale = (scale or 0.5) * (size or 1)
+	local picture = blue
+	local colour = "#4090FF"
+	if team == 0 then
+		picture = red
+		colour = "#FF5040"
+	end
+	return "[color:" .. colour .. "][format][scale:" .. (scale or 0.5) .. "][image:" .. picture .. "][/format][color:#FFFFFF] "
+end
+
+RFA_TEAM_TINTS = {{170, 30, 24}, {28, 70, 190}}
+-- (the card's background is its "bar", which the game sets black on every highlight change: Vdo_player_line's
+-- set_highlight, wrapped once here to colour it again by the line's team)
+function vdo_player_list_rfa_bar_colour(line)
+	local team = line.rfa_team
+	if team ~= 0 and team ~= 1 then
+		return
+	end
+	local bar = Vdo_base_object:new("bar", line.handle)
+	local c = RFA_TEAM_TINTS[team + 1]
+	bar:set_color(c[1], c[2], c[3])
+	if line.rfa_highlit then
+		bar:set_alpha(0.95)
+	else
+		bar:set_alpha(0.7)
+	end
+end
+function vdo_player_list_rfa_wrap_highlight()
+	if Vdo_player_line == nil or Vdo_player_line.rfa_set_highlight_game ~= nil then
+		return
+	end
+	Vdo_player_line.rfa_set_highlight_game = Vdo_player_line.set_highlight
+	Vdo_player_line.set_highlight = function(self, on_off)
+		Vdo_player_line.rfa_set_highlight_game(self, on_off)
+		self.rfa_highlit = on_off
+		vdo_player_list_rfa_bar_colour(self)
+	end
+end
+-- RFA-Mod: the team's logo on a card: a picture of its own (a copy of the card's leader icon, its picture the team's
+-- logo, RFA_CARD_LOGO across in the card's own units, about half a screen pixel each), under the bar to the right of
+-- the portraits and the level (RFA_CARD_LOGO_DX / _DY from the name's place). (In the name's own text it came out
+-- tiny, and the name text is too short for the markup.)
+RFA_CARD_LOGO = 60
+RFA_CARD_LOGO_DX = 210
+RFA_CARD_LOGO_DY = 33	-- (the picture's middle: the logo whole between its bar and the next card's, in the portrait row)
+function Vdo_player_list:rfa_card_logo(line, team)
+	if line.name_text == nil then
+		return
+	end
+	if line.rfa_name_xy == nil then
+		local x, y = line.name_text:get_anchor()
+		line.rfa_name_xy = {x, y}
+	end
+	local nx, ny = line.rfa_name_xy[1], line.rfa_name_xy[2]
+	local logos = _GetAnyGlobalSilent("rfa_anarchy_logos")
+	local red, blue = nil, nil
+	if logos ~= nil then
+		red, blue = logos()
+	end
+	if (team ~= 0 and team ~= 1) or red == nil or blue == nil or line.host_icon == nil then
+		if line.rfa_logo ~= nil then
+			line.rfa_logo:set_visible(false)
+		end
+		return
+	end
+	if line.rfa_logo == nil then
+		line.rfa_logo = Vdo_base_object:clone(line.host_icon.handle, line.handle)
+	end
+	local logo = line.rfa_logo
+	local picture = blue
+	if team == 0 then
+		picture = red
+	end
+	if line.rfa_logo_picture ~= picture then
+		logo:set_image(picture)
+		line.rfa_logo_picture = picture
+	end
+	logo:set_actual_size(RFA_CARD_LOGO, RFA_CARD_LOGO)
+	logo:set_color(255, 255, 255)
+	logo:set_anchor(nx + RFA_CARD_LOGO_DX, ny + RFA_CARD_LOGO_DY)
+	logo:set_visible(true)
+	line.name_text:set_anchor(nx, ny)	-- (where the game has it: the logo's no longer in front of it)
+end
+function Vdo_player_list:rfa_tint_card(line, team, name)
+	vdo_player_list_rfa_wrap_highlight()
+	self:rfa_card_logo(line, team)
+	if team ~= 0 and team ~= 1 then
+		team = -1
+	end
+	local was = line.rfa_team or -1
+	line.rfa_team = team
+	if team ~= -1 then
+		vdo_player_list_rfa_bar_colour(line)
+	elseif was ~= -1 then
+		line:set_highlight(line.rfa_highlit == true)	-- (the game's black bar again)
+	end
+end
+function Vdo_player_list:rfa_team_colors(team_mode)
+	local names = {}
+	local count = {0, 0}
+	local team_of = _GetAnyGlobalSilent("rfa_anarchy_lobby_team")
+	local bot_team_of = _GetAnyGlobalSilent("rfa_anarchy_lobby_bot_team")
+	local player_teams = {}
+	local bot_teams = {}
+	for idx, slot in ipairs(self.slots or {}) do
+		local team = -1
+		local name = nil
+		if slot.info ~= nil and slot.info.name ~= nil then
+			name = slot.info.name
+			names[#names + 1] = name
+		end
+		if team_mode then
+			if team_of ~= nil and name ~= nil then
+				team = team_of(name)
+			end
+			if team ~= 0 and team ~= 1 then
+				team = (idx - 1) % 2
+			end
+			count[team + 1] = count[team + 1] + 1
+		end
+		player_teams[idx] = team
+		self:rfa_tint_card(slot.graphic, team, name)
+	end
+	for i, line in ipairs(self.rfa_bots or {}) do
+		local team = -1
+		if team_mode then
+			if bot_team_of ~= nil then
+				team = bot_team_of(i)
+			end
+			if team ~= 0 and team ~= 1 then
+				team = 0
+				if count[2] < count[1] then
+					team = 1
+				end
+			end
+			count[team + 1] = count[team + 1] + 1
+		end
+		bot_teams[i] = team
+		self:rfa_tint_card(line, team, line.rfa_name_base)
+	end
+	-- (grouped: redrawn only when the teams change)
+	local key = ""
+	if team_mode then
+		key = "T"
+		for idx, team in ipairs(player_teams) do
+			key = key .. team
+		end
+		key = key .. "/"
+		for i, team in ipairs(bot_teams) do
+			key = key .. team
+		end
+		self.rfa_group = {players = player_teams, bots = bot_teams}
+	else
+		self.rfa_group = nil
+	end
+	if key ~= (self.rfa_group_key or "") then
+		self.rfa_group_key = key
+		self:arrange_players()
+	end
+	return names
+end
+
+-- RFA-Mod: Team Anarchy: the highlight one card up (-1) or down (1) in the grouped order; false when not grouped.
+function Vdo_player_list:rfa_group_move(direction)
+	local bots = self.rfa_bots or {}
+	local player_places, bot_places = self:rfa_group_places(#(self.slots or {}), #bots)
+	if player_places == nil then
+		return false
+	end
+	local total = #self.slots + #bots
+	if total < 1 then
+		return false
+	end
+	local place = 1
+	local bot = self.rfa_bot_cursor or 0
+	if bot > 0 and bot_places[bot] ~= nil then
+		place = bot_places[bot]
+	elseif player_places[self.current_player or 1] ~= nil then
+		place = player_places[self.current_player or 1]
+	end
+	local new_place = place + direction
+	if new_place < 1 then
+		new_place = total
+	elseif new_place > total then
+		new_place = 1
+	end
+	for idx, at in pairs(player_places) do
+		if at == new_place then
+			self.current_player = idx
+			self.rfa_bot_cursor = 0
+		end
+	end
+	for i, at in pairs(bot_places) do
+		if at == new_place then
+			self.rfa_bot_cursor = i
+		end
+	end
+	if new_place ~= place then
+		play_ui_sound( "INT_TOGGLE_UD" )
+	end
+	self.rfa_scroll = self.rfa_scroll or 0
+	if new_place > self.rfa_scroll + RFA_VISIBLE_SLOTS then
+		self.rfa_scroll = new_place - RFA_VISIBLE_SLOTS
+	elseif new_place <= self.rfa_scroll then
+		self.rfa_scroll = new_place - 1
+	end
+	self:arrange_players()
+	if (self.rfa_bot_cursor or 0) == 0 then
+		for idx, val in pairs( self.slots ) do
+			self.slots[idx].graphic:set_highlight(false)
+		end
+		self:draw_cursor(self.cursor_enabled)
+	end
+	return true
+end
+
+-- RFA-Mod: Team Anarchy's grouped places: each player's (by slot) and bot's place in the list (1 the top), Red's
+-- players, Red's bots, Blue's players, Blue's bots; nil when not grouped (or the teams are for other slots).
+function Vdo_player_list:rfa_group_places(num_slots, num_bots)
+	local group = self.rfa_group
+	if group == nil or #group.players ~= num_slots or #group.bots ~= num_bots then
+		return nil
+	end
+	local player_places = {}
+	local bot_places = {}
+	local place = 1
+	for t = 0, 1 do
+		for idx = 1, num_slots do
+			if group.players[idx] == t then
+				player_places[idx] = place
+				place = place + 1
+			end
+		end
+		for i = 1, num_bots do
+			if group.bots[i] == t then
+				bot_places[i] = place
+				place = place + 1
+			end
+		end
+	end
+	return player_places, bot_places
+end
+
+RFA_CARDS_LAST_MATCH = false	-- (the previous match's kills and deaths on the lobby's cards: off, at the user's asking)
 function Vdo_player_list:rfa_last_match(line, name, is_bot)
 	local kills = -1
 	local deaths = -1
-	if rfa_anarchy_last_match ~= nil and name ~= nil then
+	if RFA_CARDS_LAST_MATCH and rfa_anarchy_last_match ~= nil and name ~= nil then
 		kills, deaths = rfa_anarchy_last_match(name, is_bot)
 	end
 	if kills == nil or kills < 0 then
@@ -645,6 +934,8 @@ function Vdo_player_list:rfa_scroll_piece()
 	return piece
 end
 
+RFA_SCROLLBAR_COLOR = {30, 150, 255}	-- RFA-Mod: the scrollbar's blue
+
 function Vdo_player_list:rfa_scrollbar(total, first, x, y, spacing)
 	if total <= RFA_VISIBLE_SLOTS then
 		if self.rfa_rail ~= nil then
@@ -658,9 +949,9 @@ function Vdo_player_list:rfa_scrollbar(total, first, x, y, spacing)
 		self.rfa_thumb = self:rfa_scroll_piece()
 	end
 	local height = spacing * (RFA_VISIBLE_SLOTS - 1) + 65
-	local bar_x = x + 395	-- (clear of the slots' bars and the highlight's line under them)
+	local bar_x = x + 420	-- (clear of the slots' bars and the highlight's line under them, a little further out)
 	self.rfa_rail.square:set_property("screen_size", 6, height)
-	self.rfa_rail.square:set_color(COLOR_HIGHLIGHT_BAR.R, COLOR_HIGHLIGHT_BAR.G, COLOR_HIGHLIGHT_BAR.B)
+	self.rfa_rail.square:set_color(RFA_SCROLLBAR_COLOR[1], RFA_SCROLLBAR_COLOR[2], RFA_SCROLLBAR_COLOR[3])
 	self.rfa_rail:set_anchor(bar_x, y)
 	self.rfa_rail:set_alpha(0.3)
 	self.rfa_rail:set_visible(true)
@@ -673,7 +964,7 @@ function Vdo_player_list:rfa_scrollbar(total, first, x, y, spacing)
 		place = (height - tab) * (first - 1) / (total - RFA_VISIBLE_SLOTS)
 	end
 	self.rfa_thumb.square:set_property("screen_size", 6, tab)
-	self.rfa_thumb.square:set_color(COLOR_HIGHLIGHT_BAR.R, COLOR_HIGHLIGHT_BAR.G, COLOR_HIGHLIGHT_BAR.B)
+	self.rfa_thumb.square:set_color(RFA_SCROLLBAR_COLOR[1], RFA_SCROLLBAR_COLOR[2], RFA_SCROLLBAR_COLOR[3])
 	self.rfa_thumb:set_anchor(bar_x, y + place)
 	self.rfa_thumb:set_alpha(1)
 	self.rfa_thumb:set_visible(true)

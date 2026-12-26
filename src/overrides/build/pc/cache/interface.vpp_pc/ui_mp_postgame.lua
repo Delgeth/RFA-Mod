@@ -44,9 +44,14 @@ local function ui_mp_postgame_match_over()
 end
 
 function ui_mp_postgame_init()
-	Extermination = rfa_is_extermination_level ~= nil and rfa_is_extermination_level() == true
-	Extermination_won = Extermination and rfa_extermination_won ~= nil and rfa_extermination_won() == true
+	local rfa_log_fn = _GetAnyGlobalSilent("rfa_log")	-- RFA-Mod (dep289): the screen's start, said (the scoreboard didn't come up)
+	if rfa_log_fn ~= nil then
+		rfa_log_fn("ui_mp_postgame: init")
+	end
 	Anarchy = rfa_anarchy ~= nil and rfa_anarchy() == 1
+	-- (an Anarchy match on an Extermination level is Anarchy's: its kills counted, the mode's name on top)
+	Extermination = not Anarchy and rfa_is_extermination_level ~= nil and rfa_is_extermination_level() == true
+	Extermination_won = Extermination and rfa_extermination_won ~= nil and rfa_extermination_won() == true
 	Scoreboard = Anarchy and rfa_anarchy_scoreboard ~= nil and rfa_anarchy_scoreboard() == true
 	Rfa_player = nil
 	Rfa_xp_phase = Anarchy and not Scoreboard and rfa_anarchy_progress ~= nil and rfa_anarchy_xp_level ~= nil	-- RFA-Mod: the XP first
@@ -115,6 +120,9 @@ function ui_mp_postgame_init()
 	
 	if Anarchy then
 		ui_mp_postgame_rfa_board()	-- RFA-Mod: the bots too (and the player even if the game sent none)
+	end
+	if rfa_log_fn ~= nil then
+		rfa_log_fn("ui_mp_postgame: rows made (scoreboard " .. (Scoreboard and "yes" or "no") .. ")")
 	end
 	if Scoreboard then
 		Optional_buttons:set_visible(false)
@@ -226,6 +234,14 @@ function ui_mp_postgame_populate_info(map, status, newly_unlocked_tier, new_leve
 	local mission_status_text = Vdo_base_object:new("mission_status_text")
 
 	-- populate this with the right data
+	if Anarchy and rfa_is_extermination_level ~= nil and rfa_is_extermination_level() == true then
+		map = "ANARCHY"	-- (the level's own title is EXTERMINATION, the mode it was made for: not this match's)
+		local team = _GetAnyGlobalSilent("rfa_anarchy_team")
+		if team ~= nil then
+			local names = {[0] = "ANARCHY", [1] = "TEAM ANARCHY", [2] = "DAMAGE CONTROL", [3] = "CAPTURE THE FLAG"}
+			map = names[team() or 0] or "ANARCHY"
+		end
+	end
 	map_name_text:set_text(map)
 	map_name_text_glow:set_text(map)
 	mission_status_text:set_text(status)
@@ -687,25 +703,75 @@ function ui_mp_postgame_mouse_move(event, target_handle)
 	end
 end
 
+-- RFA-Mod: a team's logo (the team modes) for a text's markup: Red Faction's star and fist, the blue team's EDF badge
+-- (Armageddon's own white badge pictures, as the loader's rfa_anarchy_logos names them), in the team's colour.
+function ui_mp_postgame_rfa_logo(team, scale)
+	local logos = _GetAnyGlobalSilent("rfa_anarchy_logos")
+	if logos == nil or (team ~= 0 and team ~= 1) then
+		return ""
+	end
+	local red, blue, size = logos()
+	if red == nil or blue == nil then
+		return ""
+	end
+	scale = (scale or 0.5) * (size or 1)
+	local picture = blue
+	local colour = "#4090FF"
+	if team == 0 then
+		picture = red
+		colour = "#FF5040"
+	end
+	return "[color:" .. colour .. "][format][scale:" .. (scale or 0.5) .. "][image:" .. picture .. "][/format][color:#FFFFFF] "
+end
+
 -- RFA-Mod: Anarchy's status line: the time left while it's the scoreboard, else who won.
 function ui_mp_postgame_rfa_status()
 	local playing, kills, limit, seconds = rfa_anarchy_hud()
 	local entries = ui_mp_postgame_rfa_entries()
+	local mode, my_team, red, blue = 0, -1, 0, 0
+	if rfa_anarchy_team ~= nil then
+		mode, my_team, red, blue = rfa_anarchy_team()
+	end
+	local scores = ui_mp_postgame_rfa_logo(0, 1.0) .. "[color:#FF5040]RED FACTION " .. red .. "[color:#FFFFFF]  " .. ui_mp_postgame_rfa_logo(1, 1.0) .. "[color:#4090FF]CULTISTS " .. blue .. "[color:#FFFFFF]"
 	if Scoreboard then
+		-- (short enough for the line: the teams by their logos and colours, the time, the limit)
+		scores = ui_mp_postgame_rfa_logo(0, 1.0) .. "[color:#FF5040]" .. red .. "[color:#FFFFFF]    " .. ui_mp_postgame_rfa_logo(1, 1.0) .. "[color:#4090FF]" .. blue .. "[color:#FFFFFF]"
 		local text = "ANARCHY"
+		local unit = " KILLS"
+		if mode == 1 then
+			text = "TEAM ANARCHY   " .. scores
+		elseif mode == 2 then
+			text = "DAMAGE CONTROL   " .. scores
+			unit = " POINTS"
+		elseif mode == 3 then
+			text = "CAPTURE THE FLAG   " .. scores
+			unit = " CAPTURES"
+		end
 		if seconds ~= nil and seconds >= 0 then
 			local s = seconds % 60
 			local m = (seconds - s) / 60
-			text = text .. "   " .. m .. (s < 10 and ":0" or ":") .. s .. " LEFT"
+			text = text .. "    " .. m .. (s < 10 and ":0" or ":") .. s
 		end
 		if limit > 0 then
-			text = text .. "   FIRST TO " .. limit .. " KILLS"
+			text = text .. "    TO " .. limit
 		end
 		return text
 	end
 	local first = entries[1]
 	if first == nil then
 		return "ANARCHY"
+	end
+	local playing2, kills2, limit2, seconds2, deaths2, bot_kills2, ended = rfa_anarchy_hud()
+	if ended == false then
+		return "MATCH ENDED"	-- (the host took everyone back to the lobby before anyone won: no winner)
+	end
+	if mode >= 1 and mode <= 3 then	-- (the team modes: the teams' scores and which won)
+		if red == blue then
+			return "MATCH TIED   " .. scores
+		elseif red > blue then
+			return "[color:#FF5040]RED FACTION WINS[color:#FFFFFF]   " .. scores
+		end
+		return "[color:#4090FF]CULTISTS WIN[color:#FFFFFF]   " .. scores
 	end
 	if entries[2] ~= nil and entries[2].score == first.score then
 		return "MATCH TIED"
@@ -737,16 +803,26 @@ function ui_mp_postgame_rfa_entries()
 			me_name = lobby_name
 		end
 	end
-	entries[1] = { name = me_name, score = kills, kills = kills + (suicides or 0), deaths = deaths, dead = Rfa_player ~= nil and Rfa_player.dead == true, me = true }
+	local my_team = -1
+	if rfa_anarchy_team ~= nil then
+		local mode, team = rfa_anarchy_team()
+		if mode >= 1 and mode <= 3 then
+			my_team = team
+		end
+	end
+	entries[1] = { name = me_name, score = kills, kills = kills + (suicides or 0), deaths = deaths, dead = Rfa_player ~= nil and Rfa_player.dead == true, me = true, team = my_team }
 	if rfa_anarchy_bot ~= nil then
 		local n1, p1, s1, k1, d1, a1, count = rfa_anarchy_bot(0)
 		for i = 1, count or 0 do
-			local name, portrait, score, bot_kills, bot_deaths, alive, total, is_bot = rfa_anarchy_bot(i)
-			entries[#entries + 1] = { name = name, score = score, kills = bot_kills, deaths = bot_deaths, dead = not alive, me = false, slot = i, bot = is_bot ~= false }
+			local name, portrait, score, bot_kills, bot_deaths, alive, total, is_bot, team = rfa_anarchy_bot(i)
+			entries[#entries + 1] = { name = name, score = score, kills = bot_kills, deaths = bot_deaths, dead = not alive, me = false, slot = i, bot = is_bot ~= false, team = team or -1 }
 		end
 	end
 	-- (an insertion sort: the game's Lua has no table library)
 	local function before(a, b)
+		if (a.team == 0 or a.team == 1) and (b.team == 0 or b.team == 1) and a.team ~= b.team then
+			return a.team < b.team	-- (Team Anarchy: Red Faction's rows first, then the Cultists')
+		end
 		if a.score ~= b.score then return a.score > b.score end
 		if a.kills ~= b.kills then return a.kills > b.kills end
 		if a.deaths ~= b.deaths then return a.deaths < b.deaths end
@@ -762,6 +838,25 @@ function ui_mp_postgame_rfa_entries()
 		entries[j + 1] = entry
 	end
 	return entries
+end
+
+-- RFA-Mod: Team Anarchy: a row's card (its dark background) in its team's colour; else as it was.
+RFA_ROW_TINTS = {{120, 28, 22}, {24, 58, 130}}
+function ui_mp_postgame_rfa_tint_row(line, team)
+	local object = vint_object_find("bg_black", line.handle)
+	if object == nil or object == 0 then
+		return
+	end
+	if line.rfa_tint == nil then
+		local r, g, b = vint_get_property(object, "tint")
+		line.rfa_tint = {r or 255, g or 255, b or 255}
+	end
+	if team == 0 or team == 1 then
+		local c = RFA_ROW_TINTS[team + 1]
+		vint_set_property(object, "tint", c[1], c[2], c[3])
+	else
+		vint_set_property(object, "tint", line.rfa_tint[1], line.rfa_tint[2], line.rfa_tint[3])
+	end
 end
 
 -- RFA-Mod: a K/D ratio, "1.50" (deaths 0 counts as 1; Anarchy's kills less suicides can be below 0: 0.00). No math
@@ -828,7 +923,14 @@ function ui_mp_postgame_rfa_board()
 				level_label = "[color:#3C8CFF]LV " .. Rfa_level .. "[color:#FFFFFF]  "	-- (the player's Anarchy level)
 			end
 		end
-		line.player_name_text:set_text(i .. ".  " .. (entry.bot and "[color:#3CDC46](BOT)[color:#FFFFFF] " or "") .. level_label .. entry.name)
+		local team_label = ""	-- (Team Anarchy: the name in its team's colour)
+		if entry.team == 0 then
+			team_label = "[color:#FF5040]"
+		elseif entry.team == 1 then
+			team_label = "[color:#4090FF]"
+		end
+		line.player_name_text:set_text(i .. ".  " .. ui_mp_postgame_rfa_logo(entry.team, 0.8) .. (entry.bot and "[color:#3CDC46](BOT)[color:#FFFFFF] " or "") .. level_label .. team_label .. entry.name .. (team_label ~= "" and "[color:#FFFFFF]" or ""))
+		ui_mp_postgame_rfa_tint_row(line, entry.team)
 		-- (only kills and deaths: the kills less suicides, as the HUD counts them, in the first column)
 		line.salvage_text:set_text("KILLS: " .. entry.score)	-- (the number right after the label)
 		line.salvage_amt_text:set_visible(false)
@@ -937,8 +1039,59 @@ end
 -- came from (kills, finishing, winning). Then the rows come in as the results (the leaderboard), with a countdown
 -- back to the lobby on a row under them: at 0 the host takes everyone back (offline the player is the host), as B and
 -- accept would. The button tips move down under the countdown.
+-- RFA-Mod: the match's XP on a screen of its own first (ui_wrecking_crew_end_score.lua's Anarchy part: the XP counted
+-- up, the level's bar, LEVEL UP! and its rewards), once a match (the loader's rfa_anarchy_xp_screen): the results wait,
+-- their inputs off, until it's closed, then bring the scoreboard in. False if it couldn't be shown (the XP shows on the
+-- rows, as before).
+function ui_mp_postgame_rfa_xp_screen(checked)
+	local xp_screen = _GetAnyGlobalSilent("rfa_anarchy_xp_screen")
+	if xp_screen == nil or _GetAnyGlobalSilent("rfa_anarchy_match_xp") == nil then
+		return false
+	end
+	-- (rfa_anarchy_xp_screen() answers whether it was shown and marks it shown: asked once only; checked: the caller
+	-- asked already, and it wasn't. Asking twice kept the card from ever showing, 2026-12-24.)
+	if not checked and xp_screen() then
+		return true	-- (shown already: these results are made again after it)
+	end
+	Input_tracker:subscribe(false)
+	if Mouse_input_tracker ~= nil then
+		Mouse_input_tracker:subscribe(false)
+	end
+	rf4_push_ui("ui_wrecking_crew_end_score")
+	local waited = 0
+	while vint_document_find("ui_wrecking_crew_end_score") == 0 and waited < 3 do
+		delay(0.1)
+		waited = waited + 0.1
+	end
+	local shown = vint_document_find("ui_wrecking_crew_end_score") ~= 0
+	while vint_document_find("ui_wrecking_crew_end_score") ~= 0 do
+		delay(0.1)
+	end
+	Input_tracker:subscribe(true)
+	if Mouse_input_tracker ~= nil then
+		Mouse_input_tracker:subscribe(true)
+	end
+	return shown
+end
+
 function ui_mp_postgame_rfa_xp_thread()
-	delay(1)
+	-- (2026-12-24's clip: the results showed for a second, empty, before the XP card, and again, empty, for a second
+	-- after it. Now: made again after the card, the rows come at once; the first time, the card comes after a few
+	-- frames, the results hidden meanwhile. The card always comes, +0 or not.)
+	local xp_screen = _GetAnyGlobalSilent("rfa_anarchy_xp_screen")
+	if xp_screen ~= nil and xp_screen() then
+		ui_mp_postgame_rfa_results()
+		return
+	end
+	ui_mp_postgame_rfa_hide_results(true)
+	for i = 1, 6 do
+		thread_yield()
+	end
+	if ui_mp_postgame_rfa_xp_screen(true) then
+		ui_mp_postgame_rfa_results()
+		return
+	end
+	ui_mp_postgame_rfa_hide_results(false)
 	Rfa_xp_lines[1] = ui_mp_postgame_rfa_xp_row(1)
 	Rfa_xp_lines[2] = ui_mp_postgame_rfa_xp_row(2)
 	local level, into, need, salvage, up_age, up_to, match_xp, total = rfa_anarchy_progress()
@@ -985,7 +1138,23 @@ function ui_mp_postgame_rfa_xp_thread()
 		delay(0.06)
 	end
 	delay(2)
-	-- the results
+	ui_mp_postgame_rfa_results()
+end
+
+-- RFA-Mod: the results' texts hidden (or shown again) while the XP card is about to come.
+function ui_mp_postgame_rfa_hide_results(hide)
+	local names = {"map_name_text", "map_name_text_glow", "mission_status_text", "player_lines_grp", "button_tips_grp", "nano_ring_group"}
+	for i, name in ipairs(names) do
+		local object = Vdo_base_object:new(name)
+		if object.handle ~= 0 then
+			object:set_visible(not hide)
+		end
+	end
+end
+
+-- RFA-Mod: the results' second part: the rows come in (the leaderboard) with a countdown back to the lobby under them.
+function ui_mp_postgame_rfa_results()
+	ui_mp_postgame_rfa_hide_results(false)
 	for i, line in pairs(Rfa_xp_lines) do
 		line:object_destroy()
 	end

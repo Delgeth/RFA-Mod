@@ -146,10 +146,9 @@ local MENU_DATA = {
 	}, -- [RFA]
 
 	ANARCHY_SUB_MENU = { -- [RFA]
-		{label = "ANARCHY (ONLINE)",		id = ANARCHY_ONLINE_ID}, -- [RFA]
-		{label = "ANARCHY (LAN)",			id = ANARCHY_LAN_ID}, -- [RFA]
-		{label = "ANARCHY (OFFLINE, BOTS)",	id = ANARCHY_OFFLINE_ID}, -- [RFA]
-		{label = "BUILD RUIN MAPS",			id = ANARCHY_RUIN_MAPS_ID}, -- [RFA]
+		{label = "MULTIPLAYER (ONLINE)",	id = ANARCHY_ONLINE_ID}, -- [RFA]
+		{label = "MULTIPLAYER (LAN)",		id = ANARCHY_LAN_ID}, -- [RFA]
+		{label = "MULTIPLAYER (OFFLINE, BOTS)",	id = ANARCHY_OFFLINE_ID}, -- [RFA]
 	}, -- [RFA]
 
 	GUERRILLA_SUB_MENU = { -- [RFA]
@@ -694,7 +693,7 @@ function ui_main_menu_set_screen_hint(new_tier)
 		Hint_bar:set_value("MENU_DESC_RUIN")
 
 	elseif current_id == ANARCHY_MP_ID then -- [RFA]
-		Hint_bar:set_value("Red Faction: Guerrilla's Anarchy: everyone for themselves. Online through Steam, on a LAN, or offline against bots") -- [RFA]
+		Hint_bar:set_value("RED FACTION: GUERRILLA'S MULTIPLAYER MODES: ONLINE, ON A LAN, OR OFFLINE AGAINST BOTS") -- [RFA]
 
 	elseif current_id == OPTIONS_ID then
 		Hint_bar:set_value("MENU_DESC_OPTIONS")
@@ -718,19 +717,19 @@ function ui_main_menu_set_screen_hint(new_tier)
 		Hint_bar:set_value("MENU_DESC_DLC")
 	
 	elseif current_id == CAMPAIGN_ID then -- [RFA]
-		Hint_bar:set_value("Armageddon's story, its downloadable content, Infestation and Ruin") -- [RFA]
+		Hint_bar:set_value("ARMAGEDDON'S STORY, ITS DOWNLOADABLE CONTENT, INFESTATION AND RUIN") -- [RFA]
 
 	elseif current_id == GUERRILLA_ID then -- [RFA]
-		Hint_bar:set_value("Red Faction: Guerrilla's world, built from your own copy of Guerrilla") -- [RFA]
+		Hint_bar:set_value("RED FACTION: GUERRILLA'S WORLD, BUILT FROM YOUR OWN COPY OF GUERRILLA") -- [RFA]
 
 	elseif current_id == CUSTOM_MISSIONS_ID then -- [RFA]
-		Hint_bar:set_value("Play missions made with RFA-Mod on levels made with the level editor") -- [RFA]
+		Hint_bar:set_value("PLAY MISSIONS MADE WITH RFA-MOD ON LEVELS MADE WITH THE LEVEL EDITOR") -- [RFA]
 
 	elseif current_id == LEVEL_EDITOR_ID then -- [RFA]
-		Hint_bar:set_value("Make your own Ruin levels in RFA-Mod's level editor, or delete the ones you made") -- [RFA]
+		Hint_bar:set_value("MAKE YOUR OWN RUIN LEVELS IN RFA-MOD'S LEVEL EDITOR, OR DELETE THE ONES YOU MADE") -- [RFA]
 
 	elseif current_id == LEVEL_LAUNCH_ID then -- [RFA]
-		Hint_bar:set_value("Open RFA-Mod's level editor with the game docked in it, to edit any level or table") -- [RFA]
+		Hint_bar:set_value("OPEN RFA-MOD'S LEVEL EDITOR WITH THE GAME DOCKED IN IT, TO EDIT ANY LEVEL OR TABLE") -- [RFA]
 
 	elseif current_id == QUIT_GAME_ID then
 		Hint_bar:set_value("MENU_DESC_QUIT")

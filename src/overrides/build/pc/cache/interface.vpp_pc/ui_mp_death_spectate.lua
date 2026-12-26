@@ -25,22 +25,136 @@ local function ui_mp_death_spectate_rfa_anarchy()
 	return rfa_anarchy ~= nil and rfa_anarchy() == 1 and rfa_anarchy_respawn ~= nil
 end
 
+-- The wait's screen, in the HUD's own look (the death screen's heading and text, and copies of its text under it):
+--   YOU DIED
+--   KILLED BY <killer>			(the killer in his team's colour: the other team's in the team modes)
+--   <the match: RED FACTION 3   CULTISTS 1, or your kills of the limit; the flags' or points' state>
+--   <a tip for the mode, one a death>
+--   RESPAWN IN... 5			(the wave countdown, each second)
+RFA_TEAM_COLOURS = {[0] = "[color:#FF5040]", [1] = "[color:#4090FF]"}
+RFA_DEATH_LINE_GAP = 30	-- (between the lines under the killer's)
+local Rfa_status_text = false
+local Rfa_tip_text = false
+local Rfa_tip = ""
+
+local function ui_mp_death_spectate_rfa_lines()
+	if Rfa_status_text ~= false then
+		return
+	end
+	local text = Vdo_base_object:new("fail_text")
+	if text.handle == 0 then
+		return
+	end
+	local x, y = text:get_anchor()
+	local w, h = text:get_screen_size()
+	h = h or 20
+	Rfa_status_text = Vdo_base_object:clone(text.handle)
+	Rfa_status_text:set_anchor(x, y + RFA_DEATH_LINE_GAP)
+	Rfa_tip_text = Vdo_base_object:clone(text.handle)
+	Rfa_tip_text:set_anchor(x, y + RFA_DEATH_LINE_GAP * 2)
+	Rfa_tip_text:set_scale(0.8, 0.8)
+	Rfa_tip_text:set_alpha(0.75)
+end
+
+-- The match line: the teams' scores (and Capture the Flag's flags, Damage Control's points); in Anarchy your kills.
+local function ui_mp_death_spectate_rfa_match()
+	local team_fn = _GetAnyGlobalSilent("rfa_anarchy_team")
+	local hud_fn = _GetAnyGlobalSilent("rfa_anarchy_hud")
+	if team_fn == nil then
+		return "", 0, -1
+	end
+	local mode, team, red, blue = team_fn()
+	if mode == nil or mode < 1 or mode > 3 then
+		if hud_fn ~= nil then
+			local playing, kills, limit = hud_fn()
+			if kills ~= nil and limit ~= nil then
+				return "YOUR KILLS  [color:#FFD040]" .. kills .. "[color:#FFFFFF] / " .. limit, mode or 0, -1
+			end
+		end
+		return "", mode or 0, -1
+	end
+	local line = RFA_TEAM_COLOURS[0] .. "RED FACTION  " .. red .. "[color:#FFFFFF]      " .. RFA_TEAM_COLOURS[1] .. "CULTISTS  " .. blue .. "[color:#FFFFFF]"
+	if mode == 3 then
+		local flags = _GetAnyGlobalSilent("rfa_anarchy_flags")
+		if flags ~= nil then
+			local s0, m0, t0, s1, m1, t1 = flags()
+			local function state(s, t)
+				if s == 1 then
+					return "TAKEN"
+				elseif s == 2 then
+					return "DROPPED"
+				end
+				return "HOME"
+			end
+			if s0 ~= nil and s0 >= 0 then
+				line = line .. "      FLAGS  " .. RFA_TEAM_COLOURS[0] .. state(s0, t0) .. "[color:#FFFFFF]  " .. RFA_TEAM_COLOURS[1] .. state(s1, t1) .. "[color:#FFFFFF]"
+			end
+		end
+	elseif mode == 2 then
+		local points = _GetAnyGlobalSilent("rfa_anarchy_points")
+		if points ~= nil then
+			local count, mine, o1, p1, o2, p2, o3, p3 = points()
+			local owners = {o1, o2, o3}
+			local letters = {"A", "B", "C"}
+			if count ~= nil and count > 0 then
+				line = line .. "     "
+				for i = 1, count do
+					line = line .. " " .. (RFA_TEAM_COLOURS[owners[i]] or "[color:#FFFFFF]") .. letters[i]
+				end
+				line = line .. "[color:#FFFFFF]"
+			end
+		end
+	end
+	return line, mode, team
+end
+
 function ui_mp_death_spectate_rfa_respawn_thread()
+	local shown = -1	-- (the countdown's number last given it: it blips each time it's given one, so only when it changes)
+	local waiting = false
 	while true do
 		local seconds, killer = rfa_anarchy_respawn()
+		local match, mode, team = ui_mp_death_spectate_rfa_match()
 		local line = Rfa_killed_message
 		if killer ~= nil and killer ~= "" then
-			line = "KILLED BY " .. killer
+			local colour = "[color:#FF5040]"
+			if team == 0 or team == 1 then
+				colour = RFA_TEAM_COLOURS[1 - team]
+			end
+			line = "KILLED BY " .. colour .. killer .. "[color:#FFFFFF]"
 		end
 		if seconds ~= nil and seconds > 0 then
 			-- the wave start timer's countdown, as the respawn wait (the loader puts this screen up for it)
-			Countdown:update(0, seconds, "RESPAWN IN... ")
+			seconds = ceil(seconds)
+			if seconds ~= shown then
+				Countdown:update(0, seconds, "RESPAWN IN... ")
+				shown = seconds
+			end
+			if not waiting then	-- (a new death: a new tip)
+				waiting = true
+				local hints = _GetAnyGlobalSilent("RFA_MODE_HINTS")
+				Rfa_tip = ""
+				if hints ~= nil and hints[mode] ~= nil and #hints[mode] > 0 then
+					Rfa_tip = "[color:#C8C8C8]TIP: " .. hints[mode][rand_int(1, #hints[mode])] .. "[color:#FFFFFF]"
+				end
+			end
 			Fail_group:set_visible(true)
 			Vdo_base_object:new("fail_heading"):set_text("MENU_YOU_DIED")
 		else
-			Countdown:update(-1, 0, "")
+			waiting = false
+			if shown ~= 0 then
+				Countdown:update(-1, 0, "")
+				Countdown.anim_in_played = false	-- (the next wait's blip on entering)
+				shown = 0
+			end
 		end
 		Vdo_base_object:new("fail_text"):set_text(line)
+		ui_mp_death_spectate_rfa_lines()
+		if Rfa_status_text ~= false then
+			Rfa_status_text:set_text(match)
+			Rfa_status_text:set_visible(waiting and match ~= "")
+			Rfa_tip_text:set_text(Rfa_tip)
+			Rfa_tip_text:set_visible(waiting and Rfa_tip ~= "")
+		end
 		delay(0.2)
 	end
 end
